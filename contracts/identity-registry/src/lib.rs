@@ -3057,6 +3057,49 @@ mod tests {
         assert_eq!(result, Err(Ok(ContractError::DidNotFound)));
     }
 
+    /// #1511 BUG-58: `transfer_ownership` must require the current owner's
+    /// authorization; an unauthorized caller is rejected.
+    #[test]
+    fn test_transfer_ownership_unauthorized_caller_is_rejected() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, IdentityRegistry);
+        let client = IdentityRegistryClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let new_owner = Address::generate(&env);
+        let did = String::from_str(&env, "did:stellar:GOWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNER");
+
+        env.mock_all_auths();
+        client.initialize(&admin);
+        client.create_identity(&owner, &did, &sample_hash(&env, 1));
+
+        // No auths mocked: the current owner's signature is missing.
+        env.set_auths(&[]);
+        let result = client.try_transfer_ownership(&attacker, &did, &new_owner);
+        assert!(result.is_err());
+
+        // Ownership is unchanged.
+        env.mock_all_auths();
+        let record = client.resolve_identity(&did);
+        assert_eq!(record.owner, owner);
+    }
+
+    /// #1511 BUG-58: the legitimate current owner can transfer ownership.
+    #[test]
+    fn test_transfer_ownership_by_current_owner_succeeds() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let new_owner = Address::generate(&env);
+        let did = String::from_str(&env, "did:stellar:GOWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNER");
+
+        client.create_identity(&owner, &did, &sample_hash(&env, 1));
+        client.transfer_ownership(&owner, &did, &new_owner);
+
+        let record = client.resolve_identity(&did);
+        assert_eq!(record.owner, new_owner);
+    }
+
     /// #866: an access only extends the TTL once it has dropped below
     /// `TTL_BUMP_THRESHOLD`, instead of on every call.
     #[test]

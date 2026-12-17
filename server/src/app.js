@@ -59,7 +59,7 @@ import {
   negotiateSessionKey,
   wrapResponseEncryption,
 } from "./response-encryption.js";
-import { normalizeCspReports, setSecurityHeaders } from "./security-headers.js";
+import { normalizeCspReports, setSecurityHeaders, setBadgeSecurityHeaders } from "./security-headers.js";
 import {
   CREDENTIAL_STATUS_TYPE,
   createVcSerializer,
@@ -500,6 +500,32 @@ export function createApp({
     // Distributed Tracing with OpenTelemetry (#801)
     openTelemetryHttpMiddleware()(req, res);
 
+    // #1510: embeddable badge requests are served from a dedicated badge
+    // subdomain (e.g. `badge.<domain>`) with a permissive CSP so third-party
+    // sites can embed the badge in an iframe. Detect them before the main
+    // app's strict CSP is applied and short-circuit the rest of the pipeline
+    // (auth, rate limiting, signing) which would otherwise block iframe loads.
+    const badgeHost = String(config.badgeHost ?? config.badgeSubdomain ?? "").toLowerCase();
+    const requestHost = String(req.headers.host ?? "").split(":")[0].toLowerCase();
+    const isBadgeHost = Boolean(badgeHost) && requestHost === badgeHost;
+    const isBadgePath = pathname === "/badge" || pathname.startsWith("/badge/");
+    if (isBadgeHost || isBadgePath) {
+      req.cspNonce = setBadgeSecurityHeaders(req, res, config);
+      if (req.method === "GET" || req.method === "HEAD") {
+        const badgeSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="20" role="img" aria-label="Verified"><rect width="120" height="20" rx="3" fill="#2f855a"/><text x="60" y="14" font-family="sans-serif" font-size="11" fill="#fff" text-anchor="middle">Verified</text></svg>`;
+        res.writeHead(200, {
+          "content-type": "image/svg+xml; charset=utf-8",
+          "cache-control": "public, max-age=300",
+        });
+        return res.end(req.method === "HEAD" ? undefined : badgeSvg);
+      }
+      return sendJson(res, 405, {
+        error: "method_not_allowed",
+        code: "METHOD_NOT_ALLOWED",
+        message: "Badge endpoint only supports GET and HEAD.",
+      });
+    }
+
     // CSP and companion security headers (#754). Set before any branch that
     // can produce a response, so an early return still carries them. The
     // nonce is stashed on the request for the one HTML page we render.
@@ -768,13 +794,15 @@ export function createApp({
     const deprecationRule = deprecation.match(req.method, pathname);
     if (deprecationRule) deprecation.handle(req, res, deprecationRule);
 
-    // Rate limiting check (exempt /info, /health, /metrics)
-    const isExempt = ["/info", "/health", "/ready", "/live", "/metrics"].includes(url.pathname);
+    // Rate limiting check (exempt /info, /health, /metrics, and the
+    // embeddable badge endpoint so third-party iframe loads are never blocked)
+    const isExempt = ["/info", "/health", "/ready", "/live", "/metrics"].includes(url.pathname) ||
+      pathname === "/badge" || pathname.startsWith("/badge/");
 
     // #1052: replay prevention. Only state-changing methods are checked, and
     // operational endpoints (plus the browser-posted CSP report) are exempt
     // because they cannot carry client credentials.
-    const isNonceExempt = isExempt || pathname === "/csp-report" || pathname === "/account-links" || pathname.startsWith("/account-links/");
+    const isNonceExempt = isExempt || pathname === "/csp-report" || pathname === "/account-links" || pathname.startsWith("/account-links/") || pathname === "/badge" || pathname.startsWith("/badge/");
     const isStateChanging = !["GET", "HEAD", "OPTIONS"].includes(req.method);
     if (!isNonceExempt && isStateChanging) {
       const nonceResult = await checkNonce(req, res);
@@ -803,7 +831,7 @@ export function createApp({
     // probe has to work without client credentials.
     // A CSP violation report is posted by the browser itself, which has no
     // API key and no signing secret, so it can never carry a signature.
-    const isSigningExempt = isExempt || pathname === "/csp-report" || pathname === "/account-links" || pathname.startsWith("/account-links/");
+    const isSigningExempt = isExempt || pathname === "/csp-report" || pathname === "/account-links" || pathname.startsWith("/account-links/") || pathname === "/badge" || pathname.startsWith("/badge/");
 
     if (config.requestSigningEnabled && !isSigningExempt) {
       const mustBeSigned =
