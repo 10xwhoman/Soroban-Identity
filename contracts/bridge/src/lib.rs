@@ -29,6 +29,7 @@ pub enum BridgeError {
     RateLimited = 6,
     RootExpired = 7,
     CacheMiss = 8,
+    InvalidInput = 9,
 }
 
 #[contracttype]
@@ -120,8 +121,14 @@ impl DidBridge {
     ) -> Result<Bytes, BridgeError> {
         resolver.require_auth();
         Self::require_chain(&env, chain_id)?;
-        if siblings.len() > MAX_PROOF_DEPTH || siblings.len() != sibling_on_left.len() {
+        // Validate the DID identifier before touching storage or hashing so
+        // malformed input is rejected with a typed error instead of trapping.
+        Self::validate_did(&env, &did_identifier)?;
+        if siblings.len() > MAX_PROOF_DEPTH {
             return Err(BridgeError::ProofTooDeep);
+        }
+        if siblings.len() != sibling_on_left.len() {
+            return Err(BridgeError::InvalidProof);
         }
         Self::check_rate(&env, &resolver)?;
         let cache_key = (CACHE, chain_id, did_identifier.clone());
@@ -153,6 +160,9 @@ impl DidBridge {
 
     /// Fresh cache entry for `did_identifier`, if one is still inside its TTL.
     pub fn get_cached_did(env: Env, chain_id: u32, did_identifier: String) -> Option<CachedDid> {
+        if Self::validate_did(&env, &did_identifier).is_err() {
+            return None;
+        }
         let cached: CachedDid = env.storage().persistent().get(&(CACHE, chain_id, did_identifier))?;
         if cached.cached_until <= env.ledger().timestamp() {
             return None;
@@ -179,6 +189,35 @@ impl DidBridge {
         Ok(())
     }
 
+    fn validate_did(env: &Env, did_identifier: &String) -> Result<(), BridgeError> {
+        // A DID must be a non-empty, bounded-length string with the `did:`
+        // prefix and at least one method segment. Anything else is malformed
+        // input and must not reach hashing or storage.
+        let len = did_identifier.len();
+        if len == 0 || len > 256 {
+            return Err(BridgeError::InvalidInput);
+        }
+        let bytes = did_identifier.to_bytes();
+        if bytes.len() < 5 {
+            return Err(BridgeError::InvalidInput);
+        }
+        let prefix = [b'd', b'i', b'd', b':'];
+        for (i, expected) in prefix.iter().enumerate() {
+            if bytes.get(i as u32) != Some(*expected) {
+                return Err(BridgeError::InvalidInput);
+            }
+        }
+        // Reject control characters and whitespace that could confuse adapters.
+        for i in 0..bytes.len() {
+            let b = bytes.get(i).ok_or(BridgeError::InvalidInput)?;
+            if b <= 0x20 || b == 0x7f {
+                return Err(BridgeError::InvalidInput);
+            }
+        }
+        let _ = env;
+        Ok(())
+    }
+
     fn check_rate(env: &Env, resolver: &Address) -> Result<(), BridgeError> {
         let key = (RATE, resolver.clone());
         let now = env.ledger().timestamp();
@@ -190,7 +229,7 @@ impl DidBridge {
             window = RateWindow { started_at: now, calls: 0 };
         }
         if window.calls >= MAX_CALLS_PER_WINDOW { return Err(BridgeError::RateLimited); }
-        window.calls += 1;
+        window.calls = window.calls.saturating_add(1);
         env.storage().persistent().set(&key, &window);
         Ok(())
     }
@@ -300,5 +339,80 @@ mod test {
             client.try_resolve_external_did(&resolver, &137, &did, &document, &Vec::new(&env), &Vec::new(&env), &Vec::new(&env)),
             Err(Ok(BridgeError::RateLimited))
         );
+    }
+
+    #[test]
+    fn malformed_inputs_return_errors_without_trapping() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let oracle = Address::generate(&env);
+        let resolver = Address::generate(&env);
+        let id = env.register_contract(None, DidBridge);
+        let client = DidBridgeClient::new(&env, &id);
+        client.initialize(&admin, &oracle);
+        client.set_chain(&admin, &1, &String::from_str(&env, "Ethereum"), &true);
+
+        let document = Bytes::from_slice(&env, b"doc");
+
+        // Empty DID string.
+        let empty = String::from_str(&env, "");
+        assert_eq!(
+            client.try_resolve_external_did(&resolver, &1, &empty, &document, &Vec::new(&env), &Vec::new(&env), &Vec::new(&env)),
+            Err(Ok(BridgeError::InvalidInput))
+        );
+        assert!(client.get_cached_did(&1, &empty).is_none());
+
+        // Missing `did:` prefix.
+        let bad = String::from_str(&env, "ethr:0xabc");
+        assert_eq!(
+            client.try_resolve_external_did(&resolver, &1, &bad, &document, &Vec::new(&env), &Vec::new(&env), &Vec::new(&env)),
+            Err(Ok(BridgeError::InvalidInput))
+        );
+        assert!(client.get_cached_did(&1, &bad).is_none());
+
+        // Mismatched sibling / on_left lengths.
+        let did = String::from_str(&env, "did:ethr:0xabc");
+        let mut siblings = Vec::new(&env);
+        siblings.push_back(BytesN::from_array(&env, &[1u8; 32]));
+        assert_eq!(
+            client.try_resolve_external_did(&resolver, &1, &did, &document, &siblings, &Vec::new(&env), &Vec::new(&env)),
+            Err(Ok(BridgeError::InvalidProof))
+        );
+        assert!(client.get_cached_did(&1, &did).is_none());
+
+        // Proof deeper than MAX_PROOF_DEPTH.
+        let mut deep = Vec::new(&env);
+        let mut deep_left = Vec::new(&env);
+        for _ in 0..(MAX_PROOF_DEPTH + 1) {
+            deep.push_back(BytesN::from_array(&env, &[2u8; 32]));
+            deep_left.push_back(false);
+        }
+        assert_eq!(
+            client.try_resolve_external_did(&resolver, &1, &did, &document, &deep, &deep_left, &Vec::new(&env)),
+            Err(Ok(BridgeError::ProofTooDeep))
+        );
+        assert!(client.get_cached_did(&1, &did).is_none());
+
+        // Unsupported chain.
+        assert_eq!(
+            client.try_resolve_external_did(&resolver, &56, &did, &document, &Vec::new(&env), &Vec::new(&env), &Vec::new(&env)),
+            Err(Ok(BridgeError::ChainNotSupported))
+        );
+
+        // Missing / expired root.
+        assert_eq!(
+            client.try_resolve_external_did(&resolver, &1, &did, &document, &Vec::new(&env), &Vec::new(&env), &Vec::new(&env)),
+            Err(Ok(BridgeError::RootExpired))
+        );
+        let root = leaf(&env, &did, &document);
+        client.publish_state_root(&oracle, &1, &root, &50_000);
+        use soroban_sdk::testutils::Ledger as _;
+        env.ledger().with_mut(|l| l.timestamp = 60_000);
+        assert_eq!(
+            client.try_resolve_external_did(&resolver, &1, &did, &document, &Vec::new(&env), &Vec::new(&env), &Vec::new(&env)),
+            Err(Ok(BridgeError::RootExpired))
+        );
+        assert!(client.get_cached_did(&1, &did).is_none());
     }
 }

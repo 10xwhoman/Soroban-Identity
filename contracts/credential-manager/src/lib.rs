@@ -2775,6 +2775,41 @@ impl CredentialManager {
         }
     }
 
+    /// Issue #1197/#1418: internal verification helper that never traps on
+    /// malformed storage state. Returns `Ok(())` only when the credential is
+    /// present, not revoked, not suspended, active, unexpired, and every
+    /// prerequisite in its dependency chain is valid. Used by the batch
+    /// verification path so that fuzzed inputs surface as `BatchFailureReason`
+    /// entries rather than panics.
+    fn verify_credential_checked(env: &Env, credential_id: &BytesN<32>) -> Result<(), ContractError> {
+        let key = Self::cred_key(credential_id);
+        let cred: Credential = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::CredentialNotFound)?;
+        if cred.revoked {
+            return Err(ContractError::CredentialRevoked);
+        }
+        if suspension::is_suspended(env, credential_id) {
+            return Err(ContractError::CredentialSuspended);
+        }
+        let now = env.ledger().timestamp();
+        if cred.activation_time != 0 && now < cred.activation_time {
+            return Err(ContractError::CredentialNotYetActive);
+        }
+        if cred.expires_at > 0 && now > cred.expires_at {
+            return Err(ContractError::CredentialExpired);
+        }
+        let prereqs = Self::fetch_prereqs(env, credential_id);
+        for prereq_id in prereqs.iter() {
+            if !Self::check_credential_valid(env, &prereq_id, 0) {
+                return Err(ContractError::PrerequisiteNotMet);
+            }
+        }
+        Ok(())
+    }
+
     // ── Credential delegation (#655) ──────────────────────────────────────────
 
     /// Grants `delegate` the right to verify on `subject`'s behalf — scoped to
@@ -2792,6 +2827,12 @@ impl CredentialManager {
         let now = env.ledger().timestamp();
         if expires_at <= now {
             return Err(ContractError::InvalidDelegationExpiry);
+        }
+        // Issue #1418: reject self-delegation, which would otherwise let an
+        // account grant itself a delegation record and confuse the
+        // authorization checks below.
+        if subject == delegate {
+            return Err(ContractError::InvalidInput);
         }
         let key = Self::delegation_key(&subject, &delegate);
         let delegation = Delegation {
@@ -2828,6 +2869,11 @@ impl CredentialManager {
             .ok_or(ContractError::DelegationNotFound)?;
         if delegation.revoked {
             return Err(ContractError::DelegationAlreadyRevoked);
+        }
+        // Issue #1418: keep the stored record consistent with the key it was
+        // looked up under; a mismatched record indicates corrupted state.
+        if delegation.subject != subject || delegation.delegate != delegate {
+            return Err(ContractError::InvalidInput);
         }
         delegation.revoked = true;
         env.storage().persistent().set(&key, &delegation);
@@ -6720,6 +6766,62 @@ mod tests {
         assert_eq!(
             client.try_register_merkle_batch(&issuer, &batch_id, &Vec::new(&env)),
             Err(Ok(ContractError::BatchTooLarge))
+        );
+    }
+
+    // ── Issue #1197/#1418 hardening tests ────────────────────────────────────
+
+    #[test]
+    fn test_verify_credential_checked_reports_missing_without_trapping() {
+        let (env, _admin, _client) = setup();
+        let missing = BytesN::from_array(&env, &[0xABu8; 32]);
+        assert_eq!(
+            CredentialManager::verify_credential_checked(&env, &missing),
+            Err(ContractError::CredentialNotFound)
+        );
+    }
+
+    #[test]
+    fn test_delegate_verification_rejects_self_delegation() {
+        let (env, _admin, client) = setup();
+        let subject = Address::generate(&env);
+        let unscoped = BytesN::from_array(&env, &[0u8; 32]);
+        let expires_at = env.ledger().timestamp() + 1_000;
+        assert_eq!(
+            client.try_delegate_verification(&subject, &subject, &unscoped, &expires_at),
+            Err(Ok(ContractError::InvalidInput))
+        );
+    }
+
+    #[test]
+    fn test_delegate_verification_accepts_max_expiry_without_overflow() {
+        let (env, _admin, client) = setup();
+        let subject = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let unscoped = BytesN::from_array(&env, &[0u8; 32]);
+        client.delegate_verification(&subject, &delegate, &unscoped, &u64::MAX);
+        let cred_id = BytesN::from_array(&env, &[1u8; 32]);
+        assert!(client.is_delegate_authorized(&subject, &delegate, &cred_id));
+    }
+
+    #[test]
+    fn test_revoke_delegation_rejects_mismatched_record() {
+        let (env, _admin, client) = setup();
+        let subject = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let unscoped = BytesN::from_array(&env, &[0u8; 32]);
+        let expires_at = env.ledger().timestamp() + 1_000;
+        client.delegate_verification(&subject, &delegate, &unscoped, &expires_at);
+
+        // Corrupt the stored record so its subject no longer matches the key.
+        let key = CredentialManager::delegation_key(&subject, &delegate);
+        let mut stored: Delegation = env.storage().persistent().get(&key).unwrap();
+        stored.subject = Address::generate(&env);
+        env.storage().persistent().set(&key, &stored);
+
+        assert_eq!(
+            client.try_revoke_delegation(&subject, &delegate),
+            Err(Ok(ContractError::InvalidInput))
         );
     }
 }

@@ -361,7 +361,7 @@ pub fn verify_batch(
         let reason = check_one(env, &id, 0, &mut memo);
         let valid = reason == BatchFailureReason::Valid;
         if valid {
-            valid_count += 1;
+            valid_count = valid_count.saturating_add(1);
         }
         results.push_back(BatchVerifyResult {
             id,
@@ -417,8 +417,9 @@ fn check_one(
                     BatchFailureReason::Expired
                 } else {
                     let mut outcome = BatchFailureReason::Valid;
+                    let next_depth = depth.saturating_add(1);
                     for prereq_id in CredentialManager::fetch_prereqs(env, id).iter() {
-                        if check_one(env, &prereq_id, depth + 1, memo) != BatchFailureReason::Valid {
+                        if check_one(env, &prereq_id, next_depth, memo) != BatchFailureReason::Valid {
                             outcome = BatchFailureReason::PrerequisiteNotMet;
                             break;
                         }
@@ -708,6 +709,49 @@ mod merkle_tests {
         let chunks = chunk_issue_batch(&env, &twenty);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks.get_unchecked(0).len(), 20);
+    }
+
+    #[test]
+    fn verify_batch_rejects_oversized_input() {
+        let env = env();
+        let mut ids: Vec<BytesN<32>> = Vec::new(&env);
+        for i in 0..=MAX_VERIFY_BATCH {
+            ids.push_back(leaf(&env, (i % 255) as u8));
+        }
+        assert_eq!(
+            verify_batch(&env, ids, false),
+            Err(ContractError::BatchTooLarge)
+        );
+    }
+
+    #[test]
+    fn verify_batch_handles_empty_and_duplicate_ids() {
+        let env = env();
+        let empty: Vec<BytesN<32>> = Vec::new(&env);
+        assert_eq!(verify_batch(&env, empty, false).unwrap().len(), 0);
+
+        let mut ids: Vec<BytesN<32>> = Vec::new(&env);
+        let dup = leaf(&env, 3);
+        for _ in 0..MAX_VERIFY_BATCH {
+            ids.push_back(dup.clone());
+        }
+        let results = verify_batch(&env, ids, false).unwrap();
+        assert_eq!(results.len(), MAX_VERIFY_BATCH);
+        for r in results.iter() {
+            assert!(!r.valid);
+            assert_eq!(r.reason, BatchFailureReason::NotFound);
+        }
+    }
+
+    #[test]
+    fn verify_batch_fail_fast_stops_at_first_failure() {
+        let env = env();
+        let mut ids: Vec<BytesN<32>> = Vec::new(&env);
+        ids.push_back(leaf(&env, 1));
+        ids.push_back(leaf(&env, 2));
+        let results = verify_batch(&env, ids, true).unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(!results.get_unchecked(0).valid);
     }
 
     /// Gas benchmark: verification cost should scale with proof depth, not
