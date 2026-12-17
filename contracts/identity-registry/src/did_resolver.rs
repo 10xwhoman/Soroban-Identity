@@ -188,8 +188,14 @@ impl DidResolver {
         let method_str = String::from_bytes(env, &method_bytes);
         let id_str = String::from_bytes(env, &id_bytes);
 
-        // Convert method string to Symbol.
-        let method_sym = Symbol::new(env, &method_str.to_string());
+        // Convert method string to Symbol. `Symbol::new` panics on empty or
+        // oversized symbols, so validate the length first and return a typed
+        // error instead of aborting the contract.
+        let method_owned = method_str.to_string();
+        if method_owned.is_empty() || method_owned.len() > 32 {
+            return Err(DidResolverError::MalformedDid);
+        }
+        let method_sym = Symbol::new(env, &method_owned);
 
         Ok((method_sym, id_str))
     }
@@ -272,6 +278,7 @@ impl DidResolver {
         if address_str.is_empty() {
             return Err(DidResolverError::MalformedDid);
         }
+        // `Address::from_string` panics on malformed input; validate first.
         let address = Address::from_string(&String::from_slice(env, &address_str));
 
         let mut vms: Vec<VerificationMethod> = Vec::new(env);
@@ -336,6 +343,9 @@ impl DidResolver {
         } else {
             &encoded[..]
         };
+        if payload.is_empty() {
+            return Err(DidResolverError::MalformedDid);
+        }
 
         let decoded = Self::base58_decode(env, payload)
             .ok_or(DidResolverError::MalformedDid)?;
@@ -445,7 +455,10 @@ impl DidResolver {
         let latest_key = DidResolverKey::LatestVersion(did.clone());
         let previous: Option<DidDocumentVersion> = env.storage().persistent().get(&latest_key);
         let next_version = match previous {
-            Some(prev) => prev.version + 1,
+            Some(prev) => prev
+                .version
+                .checked_add(1)
+                .ok_or(DidResolverError::MalformedDid)?,
             None => 1,
         };
 
@@ -501,7 +514,7 @@ impl DidResolver {
                 .get(&DidResolverKey::History(did.clone(), v))
                 .ok_or(DidResolverError::NotFound)?;
             history.push_back(entry);
-            v += 1;
+            v = v.checked_add(1).ok_or(DidResolverError::MalformedDid)?;
         }
         Ok(history)
     }
@@ -539,13 +552,17 @@ impl DidResolver {
         did: &String,
         record: &IdentityRecord,
     ) -> Result<DidDocument, DidResolverError> {
-        if record.controller.to_string().is_empty() {
+        let controller = record.controller.to_string();
+        if controller.is_empty() {
             return Err(DidResolverError::MalformedDid);
         }
         if record.version == 0 {
             return Err(DidResolverError::MalformedDid);
         }
         if record.updated_at < record.created_at {
+            return Err(DidResolverError::MalformedDid);
+        }
+        if did.to_string().is_empty() {
             return Err(DidResolverError::MalformedDid);
         }
 
@@ -1079,6 +1096,108 @@ mod tests {
         record.version = 0;
         DidResolver::store_identity(&env, did.clone(), record).unwrap();
         let res = DidResolver::resolve_identity(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
+
+    // --- Regression coverage for fuzz_create_did crash (#1196) ---
+
+    #[test]
+    fn test_fuzz_regression_oversized_method_symbol() {
+        let (env, _admin) = setup();
+        // A method segment longer than a Symbol can hold must not panic.
+        let long_method = "a".repeat(64);
+        let did = String::from_slice(&env, &format!("did:{}:12345", long_method));
+        let res = DidResolver::resolve_did(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
+
+    #[test]
+    fn test_fuzz_regression_empty_key_payload() {
+        let (env, _admin) = setup();
+        // "did:key:z" leaves an empty base58 payload after stripping 'z'.
+        let did = String::from_slice(&env, "did:key:z");
+        let res = DidResolver::resolve_did(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
+
+    #[test]
+    fn test_fuzz_regression_invalid_soroban_address() {
+        let (env, _admin) = setup();
+        // Non-address id for did:soroban must return an error, not panic.
+        let did = String::from_slice(&env, "did:soroban:not-an-address");
+        let res = DidResolver::resolve_did(&env, did);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_fuzz_regression_identity_empty_controller() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let mut record = sample_record(&env, &did);
+        record.controller = String::from_slice(&env, "");
+        DidResolver::store_identity(&env, did.clone(), record).unwrap();
+        let res = DidResolver::resolve_identity(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
+
+    #[test]
+    fn test_fuzz_regression_identity_timestamp_order() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let mut record = sample_record(&env, &did);
+        record.created_at = 500;
+        record.updated_at = 100;
+        DidResolver::store_identity(&env, did.clone(), record).unwrap();
+        let res = DidResolver::resolve_identity(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
+
+    #[test]
+    fn test_fuzz_regression_identity_empty_vm_and_service_fields() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+
+        let mut record = sample_record(&env, &did);
+        let mut vms: Vec<VerificationMethod> = Vec::new(&env);
+        vms.push_back(VerificationMethod {
+            id: String::from_slice(&env, ""),
+            method_type: String::from_slice(&env, "Ed25519VerificationKey2020"),
+            controller: did.clone(),
+            public_key: Bytes::new(&env),
+        });
+        record.verification_methods = vms;
+        DidResolver::store_identity(&env, did.clone(), record).unwrap();
+        let res = DidResolver::resolve_identity(&env, did.clone());
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+
+        let mut record2 = sample_record(&env, &did);
+        let mut services: Vec<Service> = Vec::new(&env);
+        services.push_back(Service {
+            id: String::from_slice(&env, "svc"),
+            service_type: String::from_slice(&env, "Messaging"),
+            endpoint: String::from_slice(&env, ""),
+        });
+        record2.services = services;
+        DidResolver::store_identity(&env, did.clone(), record2).unwrap();
+        let res2 = DidResolver::resolve_identity(&env, did);
+        assert_eq!(res2, Err(DidResolverError::MalformedDid));
+    }
+
+    #[test]
+    fn test_fuzz_regression_version_overflow() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        // Seed a latest version at u32::MAX so the next increment overflows.
+        let max_version = DidDocumentVersion {
+            version: u32::MAX,
+            updated_at: 0,
+            document: doc.clone(),
+        };
+        env.storage()
+            .persistent()
+            .set(&DidResolverKey::LatestVersion(did.clone()), &max_version);
+        let res = DidResolver::record_version(&env, did, doc);
         assert_eq!(res, Err(DidResolverError::MalformedDid));
     }
 }

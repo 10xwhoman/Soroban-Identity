@@ -23,6 +23,7 @@ export default defineConfig({
     nav: [
       { text: 'Guide', link: '/getting-started' },
       { text: 'API', link: '/api-server' },
+      { text: 'Deployment', link: '/deployment/playbook' },
       { text: 'Migrations', link: '/migrations/' },
       { text: 'GitHub', link: 'https://github.com/El-Chapo-Npm/Soroban-Identity' },
     ],
@@ -36,6 +37,10 @@ export default defineConfig({
           { text: 'Security', link: '/security/incident-response' },
           { text: 'Documentation style guide', link: '/DOCUMENTATION_STYLE' },
         ],
+      },
+      {
+        text: 'Deployment',
+        items: [{ text: 'Deployment playbook', link: '/deployment/playbook' }],
       },
       {
         text: 'Migrations',
