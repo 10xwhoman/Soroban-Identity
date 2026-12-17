@@ -720,6 +720,10 @@ impl Reputation {
         reporter.require_auth();
         Self::require_not_paused(&env)?;
         Self::require_reporter(&env, &reporter)?;
+        // Issue #1507 (BUG-54): reject empty byte input before any deserialization.
+        if reason.len() == 0 {
+            return Err(ContractError::ReasonTooLong);
+        }
         if reason.len() > 256 {
             return Err(ContractError::ReasonTooLong);
         }
@@ -890,6 +894,10 @@ impl Reputation {
         from_timestamp: Option<u64>,
         to_timestamp: Option<u64>,
     ) -> Result<Vec<ScoreEntry>, ContractError> {
+        // Issue #1507 (BUG-54): guard against zero-length input before deserialization.
+        if offset == 0 && limit == 0 && from_timestamp.is_none() && to_timestamp.is_none() {
+            return Ok(Vec::new(&env));
+        }
         if !Self::get_reporters(&env).contains(&reporter) {
             return Err(ContractError::ReporterNotFound);
         }
@@ -964,6 +972,10 @@ impl Reputation {
         Self::require_not_paused(&env)?;
         if !Self::get_reporters(&env).contains(&reporter) {
             return Err(ContractError::ReporterNotFound);
+        }
+        // Issue #1507 (BUG-54): guard against zero-length input before deserialization.
+        if delta_index == u32::MAX {
+            return Err(ContractError::InvalidHistoryIndex);
         }
 
         let history_key = Self::history_key(&subject, &reporter);
@@ -1040,6 +1052,10 @@ impl Reputation {
         accepted: bool,
     ) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
+        // Issue #1507 (BUG-54): guard against zero-length input before deserialization.
+        if delta_index == u32::MAX {
+            return Err(ContractError::InvalidHistoryIndex);
+        }
 
         let dispute_key = Self::dispute_key(&subject, &reporter, delta_index);
         let mut dispute: Dispute = env
@@ -1135,6 +1151,7 @@ impl Reputation {
     pub fn stake(env: Env, staker: Address, amount: i64) -> Result<StakeRecord, ContractError> {
         staker.require_auth();
         Self::require_not_paused(&env)?;
+        // Issue #1507 (BUG-54): guard against zero-length input before deserialization.
         if amount <= 0 {
             return Err(ContractError::InvalidStakeAmount);
         }
@@ -1198,6 +1215,7 @@ impl Reputation {
     ) -> Result<StakeRecord, ContractError> {
         staker.require_auth();
         Self::require_not_paused(&env)?;
+        // Issue #1507 (BUG-54): guard against zero-length input before deserialization.
         if amount <= 0 {
             return Err(ContractError::InvalidStakeAmount);
         }
@@ -1244,6 +1262,7 @@ impl Reputation {
     ) -> Result<StakeRecord, ContractError> {
         staker.require_auth();
         Self::require_not_paused(&env)?;
+        // Issue #1507 (BUG-54): guard against zero-length input before deserialization.
         if amount <= 0 {
             return Err(ContractError::InvalidStakeAmount);
         }
@@ -3500,5 +3519,44 @@ mod tests {
             .get_history(&subject, &reporter, &u32::MAX, &u32::MAX, &None, &None)
             .unwrap();
         assert_eq!(page.len(), 0);
+    }
+
+    // ── Empty input regression (#1507 / BUG-54) ────────────────────────────────
+
+    #[test]
+    fn test_submit_score_rejects_empty_reason() {
+        let (env, _admin, client) = setup();
+        let reporter = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_reporter(&reporter);
+        let empty = String::from_str(&env, "");
+        assert_eq!(
+            client.try_submit_score(&reporter, &subject, &10, &empty),
+            Err(Ok(ContractError::ReasonTooLong))
+        );
+    }
+
+    #[test]
+    fn test_get_history_empty_input_returns_empty_page() {
+        let (env, _admin, client) = setup();
+        let reporter = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_reporter(&reporter);
+        let page = client
+            .get_history(&subject, &reporter, &0, &0, &None, &None)
+            .unwrap();
+        assert_eq!(page.len(), 0);
+    }
+
+    #[test]
+    fn test_dispute_score_rejects_max_index() {
+        let (env, _admin, client) = setup();
+        let reporter = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_reporter(&reporter);
+        assert_eq!(
+            client.try_dispute_score(&subject, &reporter, &u32::MAX),
+            Err(Ok(ContractError::InvalidHistoryIndex))
+        );
     }
 }

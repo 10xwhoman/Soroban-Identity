@@ -991,6 +991,9 @@ impl IdentityRegistry {
     ) -> Result<String, ContractError> {
         owner.require_auth();
         Self::require_not_paused(&env)?;
+        if did.len() == 0 {
+            return Err(ContractError::InvalidDid);
+        }
         Self::validate_identity_did(&env, &did)?;
 
         let storage = env.storage().persistent();
@@ -1042,6 +1045,9 @@ impl IdentityRegistry {
     ) -> Result<(), ContractError> {
         owner.require_auth();
         Self::require_not_paused(&env)?;
+        if did.len() == 0 {
+            return Err(ContractError::InvalidDid);
+        }
         Self::validate_identity_did(&env, &did)?;
 
         let storage = env.storage().persistent();
@@ -1074,6 +1080,9 @@ impl IdentityRegistry {
     /// Returns [`ContractError::InvalidDid`] if `did` is empty or malformed.
     /// Returns [`ContractError::DidNotFound`] if the DID is not registered.
     pub fn resolve_identity(env: Env, did: String) -> Result<DidRecord, ContractError> {
+        if did.len() == 0 {
+            return Err(ContractError::InvalidDid);
+        }
         Self::validate_identity_did(&env, &did)?;
         let key = Self::identity_key(&env, &did);
         let record: DidRecord = env
@@ -1122,6 +1131,9 @@ impl IdentityRegistry {
     /// Returns [`ContractError::DidNotFound`] / [`ContractError::DidDeactivated`]
     /// depending on the resolved document's state.
     pub fn resolve_did_string(env: Env, did: String) -> Result<ResolvedDid, ContractError> {
+        if did.len() == 0 {
+            return Err(ContractError::InvalidDid);
+        }
         // `did_resolver::resolve` returns `Result` and never panics on an
         // unknown DID; propagate the error to the caller instead of trapping.
         did_resolver::resolve(&env, &did)
@@ -1303,6 +1315,9 @@ impl IdentityRegistry {
     /// document fails validation, or [`ContractError::DidNotFound`] if every
     /// resolver in the fallback chain fails.
     pub fn resolve_did_universal(env: Env, did: String) -> Result<resolver::ResolvedDid, ContractError> {
+        if did.len() == 0 {
+            return Err(ContractError::InvalidDid);
+        }
         // `resolver::resolve_universal` returns `Result` and never panics on an
         // unknown DID; propagate the error to the caller instead of trapping.
         resolver::resolve_universal(&env, &did)
@@ -1319,6 +1334,9 @@ impl IdentityRegistry {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
         Self::require_not_paused(&env)?;
+        if method.len() == 0 {
+            return Err(ContractError::InvalidDid);
+        }
         resolver::register_plugin(&env, &method, &handler)
     }
 
@@ -1328,18 +1346,27 @@ impl IdentityRegistry {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
         Self::require_not_paused(&env)?;
+        if chain.is_empty() {
+            return Err(ContractError::InvalidFallbackChain);
+        }
         resolver::set_fallback_chain(&env, &chain)
     }
 
     /// Returns the cached resolution for `did`, or [`ContractError::CacheMiss`]
     /// if it is absent or expired.
     pub fn get_cached_did(env: Env, did: String) -> Result<resolver::ResolvedDid, ContractError> {
+        if did.len() == 0 {
+            return Err(ContractError::InvalidDid);
+        }
         resolver::get_cached(&env, &did)
     }
 
     /// Validates a DID document against the required-field rules. Returns
     /// [`ContractError::InvalidDidDocument`] when the document is malformed.
     pub fn validate_did_document(env: Env, doc: resolver::ResolvedDid) -> Result<(), ContractError> {
+        if doc.did.len() == 0 {
+            return Err(ContractError::InvalidDidDocument);
+        }
         resolver::validate_document(&env, &doc)
     }
 
@@ -1347,6 +1374,9 @@ impl IdentityRegistry {
     pub fn remove_service(env: Env, controller: Address, service_id: String) -> Result<(), ContractError> {
         controller.require_auth();
         Self::require_not_paused(&env)?;
+        if service_id.len() == 0 {
+            return Err(ContractError::InvalidDid);
+        }
         let key = Self::did_key(&env, &controller);
         let mut doc: DidDocument = env.storage().persistent().get(&key).ok_or(ContractError::DidNotFound)?;
         if !doc.active {
@@ -1493,6 +1523,9 @@ impl IdentityRegistry {
             return Err(ContractError::MetadataTooLarge);
         }
         for (k, v) in metadata.iter() {
+            if k.len() == 0 {
+                return Err(ContractError::EmptyMetadata);
+            }
             if k.len() > 64 || v.len() > 256 {
                 return Err(ContractError::MetadataTooLong);
             }
@@ -1541,7 +1574,7 @@ impl IdentityRegistry {
 
     /// Validates that `did` is non-empty and uses the supported `did:stellar:` method.
     fn validate_identity_did(env: &Env, did: &String) -> Result<(), ContractError> {
-        if did.is_empty() {
+        if did.is_empty() || did.len() == 0 {
             return Err(ContractError::InvalidDid);
         }
         let did_bytes = Self::string_to_bytes(env, did);
@@ -1559,7 +1592,10 @@ impl IdentityRegistry {
     fn build_did_string(env: &Env, controller: &Address) -> String {
         let addr_str = controller.to_string();
         let mut addr_bytes = [0u8; 56];
-        addr_str.copy_into_slice(&mut addr_bytes);
+        let addr_len = core::cmp::min(addr_str.len() as usize, addr_bytes.len());
+        if addr_len > 0 {
+            addr_str.copy_into_slice(&mut addr_bytes[..addr_len]);
+        }
         let prefix_len = DID_STELLAR_PREFIX.len();
         let mut result = [0u8; 68];
         result[..prefix_len].copy_from_slice(DID_STELLAR_PREFIX);
@@ -1568,19 +1604,24 @@ impl IdentityRegistry {
     }
 
     fn validate_did_format(env: &Env, did: &String) -> bool {
-        if did.len() != 68 { return false; }
+        if did.len() == 0 || did.len() != 68 { return false; }
         let did_bytes = Self::string_to_bytes(env, did);
         for (i, expected) in DID_STELLAR_PREFIX.iter().enumerate() {
-            if did_bytes.get(i as u32).unwrap() != *expected { return false; }
+            if did_bytes.get(i as u32) != Some(*expected) { return false; }
         }
         true
     }
 
     fn string_to_bytes(env: &Env, value: &String) -> Bytes {
         let mut result = Bytes::new(env);
+        let len = value.len() as usize;
+        if len == 0 {
+            return result;
+        }
         let mut buffer = [0u8; 68];
-        value.copy_into_slice(&mut buffer[..value.len() as usize]);
-        result.extend_from_slice(&buffer[..value.len() as usize]);
+        let copy_len = core::cmp::min(len, buffer.len());
+        value.copy_into_slice(&mut buffer[..copy_len]);
+        result.extend_from_slice(&buffer[..copy_len]);
         result
     }
 }

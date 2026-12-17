@@ -83,7 +83,9 @@ export async function storePage(db, contractId, events, cursor) {
           events.map((e) => e.observedAt),
         ],
       );
-      inserted = result?.rowCount ?? events.length;
+      // `rowCount` reflects rows actually inserted; ON CONFLICT DO NOTHING
+      // skips already-indexed events so replays stay idempotent.
+      inserted = result?.rowCount ?? 0;
     }
     if (cursor) {
       await client.query(

@@ -1524,6 +1524,9 @@ impl CredentialManager {
         issuer.require_auth();
         Self::require_not_paused(&env)?;
         Self::require_issuer(&env, &issuer)?;
+        if batch_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         if credential_ids.len() == 0 || credential_ids.len() > MAX_MERKLE_LEAVES {
             return Err(ContractError::BatchTooLarge);
         }
@@ -1556,6 +1559,9 @@ impl CredentialManager {
     /// Returns the stored Merkle root for `batch_id`, or the all-zero hash when
     /// no batch has been registered under that id.
     pub fn get_merkle_root(env: Env, batch_id: BytesN<32>) -> BytesN<32> {
+        if batch_id.len() == 0 {
+            return BytesN::from_array(&env, &[0u8; 32]);
+        }
         env.storage()
             .persistent()
             .get(&(MERKLE_ROOT, batch_id))
@@ -1564,6 +1570,9 @@ impl CredentialManager {
 
     /// Returns the full stored batch metadata (root, leaf count, leaves).
     pub fn get_merkle_batch(env: Env, batch_id: BytesN<32>) -> Result<MerkleBatch, ContractError> {
+        if batch_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         env.storage()
             .persistent()
             .get(&(MERKLE_BATCH, batch_id))
@@ -1578,6 +1587,9 @@ impl CredentialManager {
         batch_id: BytesN<32>,
         credential_id: BytesN<32>,
     ) -> Result<MerkleProof, ContractError> {
+        if batch_id.len() == 0 || credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         let batch: MerkleBatch = env
             .storage()
             .persistent()
@@ -1593,6 +1605,9 @@ impl CredentialManager {
     /// proof shape is malformed, or the recomputed root does not match. This is
     /// a pure read: no storage is written, keeping verification cheap.
     pub fn verify_merkle_proof(env: Env, batch_id: BytesN<32>, proof: MerkleProof) -> bool {
+        if batch_id.len() == 0 || proof.leaf.len() == 0 {
+            return false;
+        }
         let stored_root: BytesN<32> = match env.storage().persistent().get(&(MERKLE_ROOT, batch_id))
         {
             Some(root) => root,
@@ -1612,6 +1627,9 @@ impl CredentialManager {
     ) -> Result<BytesN<32>, ContractError> {
         issuer.require_auth();
         Self::require_not_paused(&env)?;
+        if batch_id.len() == 0 || credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         let batch_key = (MERKLE_BATCH, batch_id.clone());
         let mut batch: MerkleBatch = env
             .storage()
@@ -1664,6 +1682,9 @@ impl CredentialManager {
         credential_id: BytesN<32>,
         timestamp: u64,
     ) -> Result<RevocationMerkleProof, ContractError> {
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         let period = Self::crl_period(timestamp);
         let leaves: Vec<BytesN<32>> = env
             .storage()
@@ -1722,6 +1743,9 @@ impl CredentialManager {
         timestamp: u64,
         proof: RevocationMerkleProof,
     ) -> bool {
+        if proof.leaf.len() == 0 {
+            return false;
+        }
         if proof.siblings.len() != proof.sibling_on_left.len() {
             return false;
         }
@@ -1799,6 +1823,9 @@ impl CredentialManager {
         issuer: Address,
         credential_id: BytesN<32>,
     ) -> bool {
+        if credential_id.len() == 0 {
+            return false;
+        }
         revocation::is_revoked(&env, &issuer, &credential_id).unwrap_or(false)
     }
 
@@ -1809,6 +1836,9 @@ impl CredentialManager {
         issuer: Address,
         credential_id: BytesN<32>,
     ) -> Result<RevocationProof, ContractError> {
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         revocation::build_proof(&env, &issuer, &credential_id)?
             .ok_or(ContractError::RevocationProofNotFound)
     }
@@ -1819,6 +1849,9 @@ impl CredentialManager {
         issuer: Address,
         proof: RevocationProof,
     ) -> bool {
+        if proof.credential_id.len() == 0 {
+            return false;
+        }
         revocation::verify_proof(&env, &issuer, &proof).unwrap_or(false)
     }
 
@@ -1883,6 +1916,9 @@ impl CredentialManager {
         env: Env,
         presentation_id: BytesN<32>,
     ) -> Result<PresentationRecord, ContractError> {
+        if presentation_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         presentation::get(&env, &presentation_id).ok_or(ContractError::PresentationNotFound)
     }
 
@@ -1895,6 +1931,9 @@ impl CredentialManager {
         presentation_id: BytesN<32>,
         challenge: Option<BytesN<32>>,
     ) -> Result<PresentationVerificationResult, ContractError> {
+        if presentation_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         let result = presentation::verify(&env, &presentation_id, challenge)?;
         env.events().publish(
             (CRED, symbol_short!("presvrfy")),
@@ -1917,6 +1956,9 @@ impl CredentialManager {
     ) -> Result<(), ContractError> {
         holder.require_auth();
         Self::require_not_paused(&env)?;
+        if template_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         presentation::register_template(
             &env,
             &holder,
@@ -1938,6 +1980,9 @@ impl CredentialManager {
         env: Env,
         template_id: BytesN<32>,
     ) -> Result<PresentationTemplate, ContractError> {
+        if template_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         presentation::get_template(&env, &template_id)
             .ok_or(ContractError::PresentationTemplateNotFound)
     }
@@ -1950,6 +1995,9 @@ impl CredentialManager {
         credential_id: BytesN<32>,
         reason: RevocationReason,
     ) -> Result<(), ContractError> {
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         Self::revoke_credential_with_reason(env, issuer, credential_id, reason)
     }
 
@@ -1962,6 +2010,9 @@ impl CredentialManager {
     ) -> Result<(), ContractError> {
         issuer.require_auth();
         Self::require_not_paused(&env)?;
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
 
         let key = Self::cred_key(&credential_id);
         let mut cred: Credential = env
@@ -2102,6 +2153,9 @@ impl CredentialManager {
     ) -> Result<(), ContractError> {
         subject.require_auth();
         Self::require_not_paused(&env)?;
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
 
         let cred: Credential = env
             .storage()
@@ -2153,6 +2207,9 @@ impl CredentialManager {
         credential_id: BytesN<32>,
         new_subject: Address,
     ) -> Result<(), ContractError> {
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         Self::initiate_transfer(env, subject, credential_id, new_subject)
     }
 
@@ -2166,6 +2223,9 @@ impl CredentialManager {
     ) -> Result<(), ContractError> {
         recipient.require_auth();
         Self::require_not_paused(&env)?;
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
 
         let key = Self::transfer_key(&credential_id);
         let mut request: CredentialTransferRequest = env
@@ -2207,6 +2267,9 @@ impl CredentialManager {
     ) -> Result<(), ContractError> {
         recipient.require_auth();
         Self::require_not_paused(&env)?;
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
 
         let key = Self::transfer_key(&credential_id);
         let mut request: CredentialTransferRequest = env
@@ -2241,6 +2304,9 @@ impl CredentialManager {
     ) -> Result<(), ContractError> {
         issuer.require_auth();
         Self::require_not_paused(&env)?;
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
 
         let key = Self::transfer_key(&credential_id);
         let mut request: CredentialTransferRequest = env
@@ -2295,6 +2361,9 @@ impl CredentialManager {
     ) -> Result<(), ContractError> {
         subject.require_auth();
         Self::require_not_paused(&env)?;
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
         let auto_approve = env
             .storage()
             .instance()
@@ -2344,6 +2413,9 @@ impl CredentialManager {
         env: Env,
         credential_id: BytesN<32>,
     ) -> Option<CredentialTransferRequest> {
+        if credential_id.len() == 0 {
+            return None;
+        }
         env.storage()
             .persistent()
             .get(&Self::transfer_key(&credential_id))
@@ -2354,6 +2426,9 @@ impl CredentialManager {
         env: Env,
         credential_id: BytesN<32>,
     ) -> Vec<CredentialTransferRecord> {
+        if credential_id.len() == 0 {
+            return Vec::new(&env);
+        }
         env.storage()
             .persistent()
             .get(&Self::transfer_history_key(&credential_id))
@@ -6865,6 +6940,50 @@ mod tests {
             client.try_register_merkle_batch(&issuer, &batch_id, &Vec::new(&env)),
             Err(Ok(ContractError::BatchTooLarge))
         );
+    }
+
+    /// Issue #1507 (BUG-54): zero-length byte input must be rejected before
+    /// any deserialization so fuzz targets observe an error instead of a panic.
+    #[test]
+    fn test_empty_byte_input_returns_error() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let empty = BytesN::from_array(&env, &[0u8; 0]);
+        assert_eq!(
+            client.try_revoke_credential(&issuer, &empty, &RevocationReason::Other),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert_eq!(
+            client.try_get_merkle_batch(&empty),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert_eq!(
+            client.try_get_presentation(&empty),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert_eq!(
+            client.try_get_presentation_template(&empty),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert_eq!(
+            client.try_get_revocation_proof(&issuer, &empty),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert_eq!(
+            client.try_initiate_transfer(&subject, &empty, &subject),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert!(!client.verify_merkle_proof(
+            &empty,
+            &MerkleProof {
+                leaf: empty.clone(),
+                siblings: Vec::new(&env),
+                sibling_on_left: Vec::new(&env),
+            }
+        ));
     }
 
     /// Issue #1195: regression test for the `fuzz_issue_credential` crash.
