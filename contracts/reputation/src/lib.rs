@@ -769,7 +769,7 @@ impl Reputation {
         for rep in all_reporters.iter() {
             let rep_history_key = Self::history_key(&subject, &rep);
             if env.storage().persistent().has(&rep_history_key) {
-                reporter_count += 1;
+                reporter_count = reporter_count.saturating_add(1);
                 let rep_history: Vec<ScoreEntry> = env
                     .storage()
                     .persistent()
@@ -820,7 +820,9 @@ impl Reputation {
         // Update subject count only on first submission
         if is_new_subject {
             let cnt: u32 = env.storage().instance().get(&SUBJECT_CNT).unwrap_or(0);
-            env.storage().instance().set(&SUBJECT_CNT, &(cnt + 1));
+            env.storage()
+                .instance()
+                .set(&SUBJECT_CNT, &cnt.saturating_add(1));
         }
 
         // Note: SCORE_CNT is intentionally NOT incremented atomically as it's just a stat
@@ -930,7 +932,9 @@ impl Reputation {
         let end = start.saturating_add(effective_limit).min(len);
         let mut page = Vec::new(&env);
         for i in start..end {
-            page.push_back(filtered.get(i).unwrap());
+            if let Some(entry) = filtered.get(i) {
+                page.push_back(entry);
+            }
         }
         Ok(page)
     }
@@ -980,8 +984,15 @@ impl Reputation {
             }
         }
 
-        let entry = history.get(delta_index).unwrap();
-        let dispute_id: u32 = env.storage().instance().get(&DISPUTE_CNT).unwrap_or(0) + 1;
+        let entry = history
+            .get(delta_index)
+            .ok_or(ContractError::InvalidHistoryIndex)?;
+        let dispute_id: u32 = env
+            .storage()
+            .instance()
+            .get(&DISPUTE_CNT)
+            .unwrap_or(0)
+            .saturating_add(1);
         env.storage().instance().set(&DISPUTE_CNT, &dispute_id);
 
         let dispute = Dispute {
@@ -1054,7 +1065,10 @@ impl Reputation {
                 .unwrap_or_else(|| Vec::new(&env));
 
             if delta_index < history.len() {
-                let disputed_delta = history.get(delta_index).unwrap().delta;
+                let disputed_delta = match history.get(delta_index) {
+                    Some(entry) => entry.delta,
+                    None => return Err(ContractError::InvalidHistoryIndex),
+                };
                 history.remove(delta_index);
                 let now = env.ledger().timestamp();
 
@@ -3429,5 +3443,62 @@ mod tests {
             client.deposit_stake(&staker, &1);
         }
         assert_eq!(client.get_stake_history(&staker).len(), MAX_STAKE_HISTORY);
+    }
+
+    // ── Fuzz regression (#1415) ────────────────────────────────────────────────
+
+    #[test]
+    fn test_submit_score_extreme_deltas_do_not_panic() {
+        let (env, _admin, client) = setup();
+        let reporter = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_reporter(&reporter);
+        let reason = String::from_str(&env, "fuzz");
+
+        // Extreme deltas must never panic; score stays clamped to [0, i64::MAX].
+        client.submit_score(&reporter, &subject, &i64::MAX, &reason);
+        assert_eq!(client.get_reputation(&subject).score, i64::MAX);
+
+        env.ledger().with_mut(|li| li.sequence_number += 101);
+        client.submit_score(&reporter, &subject, &i64::MIN, &reason);
+        let score = client.get_reputation(&subject).score;
+        assert!(score >= 0);
+
+        env.ledger().with_mut(|li| li.sequence_number += 101);
+        client.submit_score(&reporter, &subject, &i64::MIN, &reason);
+        let score = client.get_reputation(&subject).score;
+        assert!(score >= 0);
+    }
+
+    #[test]
+    fn test_submit_score_many_extreme_deltas_accumulate_safely() {
+        let (env, _admin, client) = setup();
+        let reporter = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_reporter(&reporter);
+        let reason = String::from_str(&env, "fuzz");
+
+        for i in 0..MAX_HISTORY {
+            env.ledger().with_mut(|li| li.sequence_number += 101);
+            let delta = if i % 2 == 0 { i64::MAX } else { i64::MIN };
+            client.submit_score(&reporter, &subject, &delta, &reason);
+            let score = client.get_reputation(&subject).score;
+            assert!(score >= 0);
+        }
+    }
+
+    #[test]
+    fn test_get_history_pagination_with_extreme_offset() {
+        let (env, _admin, client) = setup();
+        let reporter = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_reporter(&reporter);
+        let reason = String::from_str(&env, "fuzz");
+        client.submit_score(&reporter, &subject, &i64::MIN, &reason);
+
+        let page = client
+            .get_history(&subject, &reporter, &u32::MAX, &u32::MAX, &None, &None)
+            .unwrap();
+        assert_eq!(page.len(), 0);
     }
 }
