@@ -29,6 +29,8 @@ const PAGE_CAP: u32 = 100;
 const MAX_SCHEMA_FIELDS: u32 = 50;
 const MAX_FIELD_NAME_LEN: u32 = 128;
 const MAX_FIELD_DESC_LEN: u32 = 512;
+/// Allowed characters for schema field names: `[a-zA-Z0-9_-]`.
+const FIELD_NAME_ALLOWED_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
 
 #[contracterror]
 #[derive(Clone, Debug, PartialEq, Copy)]
@@ -195,6 +197,7 @@ impl SchemaRegistry {
             if field.description.len() > MAX_FIELD_DESC_LEN {
                 return Err(ContractError::FieldDescriptionTooLong);
             }
+            Self::validate_field_name(&field.name)?;
         }
 
         let schema_id = Self::derive_schema_id(&env, &issuer, &schema_hash);
@@ -293,6 +296,7 @@ impl SchemaRegistry {
             if field.description.len() > MAX_FIELD_DESC_LEN {
                 return Err(ContractError::FieldDescriptionTooLong);
             }
+            Self::validate_field_name(&field.name)?;
         }
 
         Self::check_backward_compatibility(&env, &prev_schema.fields, &fields)?;
@@ -540,6 +544,23 @@ impl SchemaRegistry {
         (SCHEMA, id.clone())
     }
 
+    /// Validate that a field name is non-empty and only contains characters
+    /// from `[a-zA-Z0-9_-]`.
+    fn validate_field_name(name: &String) -> Result<(), ContractError> {
+        if name.len() == 0 {
+            return Err(ContractError::InvalidSchemaData);
+        }
+        let mut buf = [0u8; MAX_FIELD_NAME_LEN as usize];
+        let len = name.len() as usize;
+        name.copy_into_slice(&mut buf[..len]);
+        for b in buf[..len].iter() {
+            if !FIELD_NAME_ALLOWED_CHARS.contains(b) {
+                return Err(ContractError::InvalidSchemaData);
+            }
+        }
+        Ok(())
+    }
+
     fn issuer_schemas_key(issuer: &Address) -> (Symbol, Address) {
         (ISSUER_SCH, issuer.clone())
     }
@@ -690,6 +711,65 @@ mod tests {
         let claims: Map<String, String> = Map::new(&env);
         let result = client.validate_claims(&schema_id, &claims);
         assert!(!result.valid);
+    }
+
+    #[test]
+    fn test_register_schema_accepts_hyphenated_and_underscored_field_names() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+
+        let mut fields: Vec<SchemaField> = Vec::new(&env);
+        fields.push_back(make_field(&env, "first-name", true));
+        fields.push_back(make_field(&env, "last_name", true));
+        fields.push_back(make_field(&env, "date-of-birth", false));
+        fields.push_back(make_field(&env, "id_Number-2", false));
+
+        let schema_hash = BytesN::from_array(&env, &[2u8; 32]);
+        let schema_id = client.register_schema(
+            &issuer,
+            &String::from_str(&env, "Hyphen Schema"),
+            &fields,
+            &schema_hash,
+        );
+
+        let schema = client.get_schema(&schema_id);
+        assert_eq!(schema.fields.len(), 4);
+        assert_eq!(
+            schema.fields.get(0).unwrap().name,
+            String::from_str(&env, "first-name")
+        );
+
+        let mut claims: Map<String, String> = Map::new(&env);
+        claims.set(
+            String::from_str(&env, "first-name"),
+            String::from_str(&env, "Alice"),
+        );
+        claims.set(
+            String::from_str(&env, "last_name"),
+            String::from_str(&env, "Smith"),
+        );
+        let result = client.validate_claims(&schema_id, &claims);
+        assert!(result.valid);
+    }
+
+    #[test]
+    fn test_register_schema_rejects_invalid_field_names() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+
+        let mut fields: Vec<SchemaField> = Vec::new(&env);
+        fields.push_back(make_field(&env, "bad name", true));
+
+        let schema_hash = BytesN::from_array(&env, &[3u8; 32]);
+        assert_eq!(
+            client.try_register_schema(
+                &issuer,
+                &String::from_str(&env, "Bad Schema"),
+                &fields,
+                &schema_hash,
+            ),
+            Err(Ok(ContractError::InvalidSchemaData))
+        );
     }
 
     #[test]

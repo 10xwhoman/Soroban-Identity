@@ -470,6 +470,9 @@ export function attachProof(document, { privateKey, verificationMethod, proofPur
   const proofDigest = crypto.createHash('sha256').update(canonicalize(proofOptions)).digest();
   const documentDigest = crypto.createHash('sha256').update(canonicalize(unsigned)).digest();
 
+  // Ed25519 signing: Node's crypto.sign takes a null algorithm for Ed25519
+  // keys, which is what Stellar keys are. The key is an Ed25519 KeyObject
+  // built from the PKCS#8-wrapped seed in loadProofKey.
   const signature = crypto.sign(
     null,
     Buffer.concat([proofDigest, documentDigest]),
