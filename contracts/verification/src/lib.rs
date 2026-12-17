@@ -80,3 +80,17 @@ pub fn atomically<S: Clone, T>(state: &mut S, f: impl FnOnce(&mut S) -> CallResu
 pub(crate) fn valid_addr(a: Addr) -> bool {
     (a as usize) < ADDRS
 }
+
+/// Rejects zero-length raw byte input before any deserialization happens.
+///
+/// Fuzzing (#1507, BUG-54) found that empty byte slices reach the
+/// deserializers of the contract entry points and panic there. Every entry
+/// point that accepts raw `Bytes`/`BytesN` input must call this guard first
+/// and return the error it produces.
+pub fn reject_empty_input(input: &[u8]) -> CallResult<()> {
+    if input.is_empty() {
+        Err(Abort::Error("EmptyInput"))
+    } else {
+        Ok(())
+    }
+}

@@ -2878,6 +2878,50 @@ export function createApp({
           return;
         }
 
+        // SPA history-mode fallback (#1506): direct navigation / hard refresh to
+        // client-side routes (e.g. /identity/:did/attestation/:id) must return
+        // the built frontend index.html instead of a 404. API prefixes are
+        // excluded so unknown API routes still 404.
+        const apiPrefixes = [
+          "/api",
+          "/credentials",
+          "/dids",
+          "/did",
+          "/webhooks",
+          "/admin",
+          "/oauth",
+          "/graphql",
+          "/events",
+          "/encryption",
+          "/account-links",
+          "/tenants",
+          "/billing",
+          "/health",
+          "/ready",
+          "/live",
+          "/metrics",
+          "/quota",
+          "/csp-report",
+          "/openapi.json",
+          "/api-docs",
+          "/api/docs",
+        ];
+        const isApiPath = apiPrefixes.some(
+          (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+        );
+        if (req.method === "GET" && !isApiPath) {
+          const frontendDistDir = config.frontendDistDir
+            ?? path.resolve(process.cwd(), "frontend/dist");
+          const indexHtmlPath = path.resolve(frontendDistDir, "index.html");
+          try {
+            await fs.access(indexHtmlPath);
+            res.setHeader("Content-Type", "text/html; charset=utf-8");
+            return res.sendFile(indexHtmlPath);
+          } catch {
+            // No built frontend available; fall through to the JSON 404.
+          }
+        }
+
         console.log("DEBUG_NOT_FOUND", req.method, pathname);
         return notFound(res);
     };
