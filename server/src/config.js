@@ -680,6 +680,11 @@ export function loadConfig(env = process.env) {
     // #1325 BUG-28: session timezone applied to every DB connection so all
     // stored timestamps are UTC regardless of the server's local timezone.
     dbTimezone: resolveDbTimezone(env),
+    // #1503 BUG-50: PgBouncer in transaction mode drops prepared statements,
+    // which breaks the ORM's default prepared-statement usage. Disabled by
+    // default so connections work behind a transaction-mode pooler; set
+    // DB_PREPARED_STATEMENTS=true only when talking directly to PostgreSQL.
+    dbPreparedStatements: parseBoolean(env.DB_PREPARED_STATEMENTS, false),
     // Job queue for async processing (#716)
     jobQueueEnabled: parseBoolean(env.JOB_QUEUE_ENABLED, true),
     jobQueueConcurrency: parseInteger(env.JOB_QUEUE_CONCURRENCY, 4),
@@ -999,6 +1004,15 @@ export function validateConfig(env = process.env) {
     }
   }
 
+  // #1503 BUG-50: prepared statements must be explicitly true/false when set.
+  if (env.DB_PREPARED_STATEMENTS !== undefined && env.DB_PREPARED_STATEMENTS !== "") {
+    const normalized = String(env.DB_PREPARED_STATEMENTS).trim().toLowerCase();
+    const known = ["true", "1", "yes", "on", "false", "0", "no", "off"];
+    if (!known.includes(normalized)) {
+      invalid.push("DB_PREPARED_STATEMENTS: must be one of true/false/1/0/yes/no/on/off");
+    }
+  }
+
   const cronSchedule = env.EXPIRY_CRON_SCHEDULE;
   if (cronSchedule !== undefined && cronSchedule !== "") {
     try {
@@ -1119,6 +1133,7 @@ export function logDefaultValues(env = process.env) {
     { key: "DB_PASSWORD", defaultVal: "''" },
     { key: "DB_POOL_MAX", defaultVal: "10" },
     { key: "DB_CONNECTION_TIMEOUT_MS", defaultVal: "5000" },
+    { key: "DB_PREPARED_STATEMENTS", defaultVal: "false" },
     { key: "LONG_POLL_DEFAULT_TIMEOUT_MS", defaultVal: "30000" },
     { key: "LONG_POLL_MAX_TIMEOUT_MS", defaultVal: "60000" },
     { key: "QUOTA_OVERAGE_MODE", defaultVal: "'block'" },

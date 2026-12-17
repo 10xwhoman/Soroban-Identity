@@ -21,6 +21,9 @@ export class ConnectionPool {
     this.inUse = new Set(); // In-use connections
     this.metrics = options.metrics ?? null;
     this.connectionFactory = options.connectionFactory ?? null;
+    // PgBouncer transaction pooling does not support prepared statements,
+    // so disable them by default (can be overridden via options).
+    this.preparedStatements = options.preparedStatements ?? false;
     
     this.poolStats = {
       totalConnections: 0,
@@ -173,7 +176,9 @@ export class ConnectionPool {
    */
   async _createConnection() {
     const id = `conn-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    const conn = await this.connectionFactory(id);
+    const conn = await this.connectionFactory(id, {
+      preparedStatements: this.preparedStatements,
+    });
     return {
       id,
       ...conn,

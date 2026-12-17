@@ -31,6 +31,7 @@ function readPreferences(): NotificationPreferences {
 export default function NotificationPreferences() {
   const [preferences, setPreferences] = useState(readPreferences);
   const [saveError, setSaveError] = useState(false);
+  const [markingAllRead, setMarkingAllRead] = useState(false);
 
   function updatePreference(key: keyof NotificationPreferences, checked: boolean) {
     const next = { ...preferences, [key]: checked };
@@ -40,6 +41,16 @@ export default function NotificationPreferences() {
       setSaveError(false);
     } catch {
       setSaveError(true);
+    }
+  }
+
+  async function handleMarkAllRead() {
+    if (markingAllRead) return;
+    setMarkingAllRead(true);
+    try {
+      await markAllRead();
+    } finally {
+      setMarkingAllRead(false);
     }
   }
 
@@ -74,6 +85,14 @@ export default function NotificationPreferences() {
           <label htmlFor="notification-preference-in-app">In-app notifications</label>
         </div>
       </fieldset>
+      <button
+        type="button"
+        onClick={handleMarkAllRead}
+        disabled={markingAllRead}
+        aria-busy={markingAllRead}
+      >
+        {markingAllRead ? "Marking all as read…" : "Mark all as read"}
+      </button>
       <p role={saveError ? "alert" : "status"} aria-live={saveError ? "assertive" : "polite"}>
         {saveError
           ? "Could not save preferences in this browser."
