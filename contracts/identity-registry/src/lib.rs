@@ -459,6 +459,7 @@ impl IdentityRegistry {
     pub fn create_did(env: Env, controller: Address, metadata: Map<String, String>) -> Result<String, ContractError> {
         controller.require_auth();
         Self::require_not_paused(&env)?;
+        Self::validate_metadata(&metadata)?;
         let now = env.ledger().timestamp();
         Self::create_did_unchecked(&env, &controller, metadata, now)
     }
@@ -2595,6 +2596,29 @@ mod tests {
         assert_eq!(did_id.len(), 68);
         let doc = client.resolve_did(&user);
         assert!(doc.metadata.is_empty());
+    }
+
+    /// Regression test for #1196: `create_did` must validate metadata and
+    /// return a `ContractError` instead of panicking on oversized input.
+    #[test]
+    fn test_create_did_rejects_oversized_metadata_without_panicking() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+        let mut metadata: Map<String, String> = Map::new(&env);
+        for i in 0..11u32 {
+            let mut buf = [b'k', b'0', b'0'];
+            buf[1] = b'0' + (i / 10) as u8;
+            buf[2] = b'0' + (i % 10) as u8;
+            metadata.set(
+                String::from_bytes(&env, &buf),
+                String::from_str(&env, "v"),
+            );
+        }
+        assert_eq!(
+            client.try_create_did(&user, &metadata),
+            Err(Ok(ContractError::MetadataTooLarge))
+        );
+        assert!(!client.did_exists(&user));
     }
 
     /// `create_did` with too many metadata entries returns MetadataTooLarge.

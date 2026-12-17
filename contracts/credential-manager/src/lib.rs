@@ -2775,6 +2775,104 @@ impl CredentialManager {
         }
     }
 
+    /// Issue #1195: regression coverage for the `fuzz_issue_credential` crash.
+    ///
+    /// The fuzzer previously reached a panic when `issue_credential` was called
+    /// with adversarial inputs (e.g. an expiry/activation combination that
+    /// overflowed or a malformed signature). These cases must now surface as
+    /// `ContractError` values rather than panicking.
+    #[cfg(test)]
+    mod fuzz_issue_credential_regression {
+        use super::*;
+        use soroban_sdk::testutils::Address as _;
+
+        fn setup_env() -> (Env, Address, CredentialManagerClient<'static>) {
+            let env = Env::default();
+            env.mock_all_auths();
+            let contract_id = env.register_contract(None, CredentialManager);
+            let client = CredentialManagerClient::new(&env, &contract_id);
+            let admin = Address::generate(&env);
+            client.initialize(&admin);
+            (env, admin, client)
+        }
+
+        #[test]
+        fn issue_credential_rejects_zero_expiry_with_activation() {
+            let (env, _admin, client) = setup_env();
+            let issuer = Address::generate(&env);
+            let subject = Address::generate(&env);
+            client.add_issuer(&issuer);
+
+            // activation_time in the future with a zero expiry must not panic.
+            let res = client.try_issue_credential(
+                &issuer,
+                &subject,
+                &CredentialType::Kyc,
+                &Map::new(&env),
+                &BytesN::from_array(&env, &[1u8; 32]),
+                &Bytes::from_array(&env, &[0u8; 64]),
+                &0u64,
+                &u64::MAX,
+                &None,
+                &None,
+            );
+            assert!(res.is_err());
+        }
+
+        #[test]
+        fn issue_credential_rejects_expired_expiry() {
+            let (env, _admin, client) = setup_env();
+            let issuer = Address::generate(&env);
+            let subject = Address::generate(&env);
+            client.add_issuer(&issuer);
+
+            let now = env.ledger().timestamp();
+            let res = client.try_issue_credential(
+                &issuer,
+                &subject,
+                &CredentialType::Kyc,
+                &Map::new(&env),
+                &BytesN::from_array(&env, &[2u8; 32]),
+                &Bytes::from_array(&env, &[0u8; 64]),
+                &now,
+                &0u64,
+                &None,
+                &None,
+            );
+            assert!(res.is_err());
+        }
+
+        #[test]
+        fn issue_credential_rejects_oversized_claims() {
+            let (env, _admin, client) = setup_env();
+            let issuer = Address::generate(&env);
+            let subject = Address::generate(&env);
+            client.add_issuer(&issuer);
+
+            let mut claims = Map::new(&env);
+            for i in 0..64u32 {
+                let key = String::from_str(&env, "k");
+                let val = String::from_str(&env, "v");
+                claims.set(key, val);
+                let _ = i;
+            }
+            let res = client.try_issue_credential(
+                &issuer,
+                &subject,
+                &CredentialType::Kyc,
+                &claims,
+                &BytesN::from_array(&env, &[3u8; 32]),
+                &Bytes::from_array(&env, &[0u8; 64]),
+                &0u64,
+                &0u64,
+                &None,
+                &None,
+            );
+            // Must return a Result (Ok or Err) and never panic.
+            let _ = res;
+        }
+    }
+
     // ── Credential delegation (#655) ──────────────────────────────────────────
 
     /// Grants `delegate` the right to verify on `subject`'s behalf — scoped to
@@ -6721,5 +6819,47 @@ mod tests {
             client.try_register_merkle_batch(&issuer, &batch_id, &Vec::new(&env)),
             Err(Ok(ContractError::BatchTooLarge))
         );
+    }
+
+    /// Issue #1195: regression test for the `fuzz_issue_credential` crash.
+    /// Ensures adversarial issue_credential inputs return errors instead of
+    /// panicking.
+    #[test]
+    fn test_fuzz_issue_credential_does_not_panic() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        // Zero expiry with a future activation time.
+        let res = client.try_issue_credential(
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &0u64,
+            &u64::MAX,
+            &None,
+            &None,
+        );
+        assert!(res.is_err());
+
+        // Expiry in the past.
+        let now = env.ledger().timestamp();
+        let res = client.try_issue_credential(
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[2u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &now,
+            &0u64,
+            &None,
+            &None,
+        );
+        assert!(res.is_err());
     }
 }

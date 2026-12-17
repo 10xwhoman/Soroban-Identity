@@ -57,6 +57,10 @@ soroban-sdk = { version = "21.0.0", features = ["testutils"] }
 name = "integration"
 path = "tests/integration/mod.rs"
 
+[[test]]
+name = "upgrade"
+path = "tests/upgrade/mod.rs"
+
 [profile.release]
 opt-level = "z"
 lto = true
