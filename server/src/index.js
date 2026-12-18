@@ -18,6 +18,7 @@ import { QueryResultCache } from './query-cache.js';
 import { DdosProtection } from './ddos-protection.js';
 import { createBatchVerificationQueue, createCredentialIssueQueue } from './job-queue.js';
 import { HorizonIndexer } from './indexer.js';
+import { IndexerFailoverMonitor, indexerActiveAtBoot } from './indexer-failover.js';
 import { createRpcEventFetcher, replayIfEmpty } from './indexer-replay.js';
 
 // Load secrets before validation so existing config consumers see the same
@@ -111,6 +112,7 @@ const apiKeyService = new ApiKeyService(config);
 // Horizon event indexer (#1272). Opt-in via INDEXER_ENABLED; a failure to
 // start must not prevent the API server from serving traffic.
 let horizonIndexer = null;
+let indexerFailoverMonitor = null;
 if (config.indexerEnabled) {
   try {
     horizonIndexer = new HorizonIndexer(config, { pool: config.dbPool ?? null });
@@ -233,13 +235,36 @@ server.on('connection', (socket) => {
 server.listen(config.port, () => {
   logger.info({ port: config.port }, `Soroban Identity server listening on :${config.port}`);
 
-  if (horizonIndexer) {
+  // #1488: active-passive geographic redundancy. A passive-region instance
+  // must not index while the primary is healthy (split-brain writers); it
+  // monitors the primary health endpoint and promotes itself only after
+  // repeated failures. Route53 health checks handle DNS switchover.
+  if (horizonIndexer && indexerActiveAtBoot(config.indexerRole)) {
     try {
       horizonIndexer.start();
-      logger.info('Horizon event indexer started');
+      logger.info({ role: config.indexerRole, region: config.indexerRegion }, 'Horizon event indexer started');
     } catch (error) {
       logger.error({ error: error.message }, 'Failed to start Horizon event indexer');
     }
+  } else if (horizonIndexer) {
+    logger.info(
+      { region: config.indexerRegion, primaryRegion: config.indexerPrimaryRegion },
+      'Indexer in passive region; waiting for primary failure before indexing',
+    );
+  }
+  if (horizonIndexer) {
+    indexerFailoverMonitor = new IndexerFailoverMonitor(config, {
+      logger,
+      onPromote: () => {
+        horizonIndexer.start();
+        logger.warn('Passive indexer promoted to active after primary failure');
+      },
+      onDemote: async () => {
+        await horizonIndexer.stop();
+        logger.info('Indexer demoted to passive after primary recovery');
+      },
+    });
+    indexerFailoverMonitor.start();
   }
 
   // #1360: rebuild indexer state from historical events when the store is
@@ -289,6 +314,7 @@ function shutdown(signal) {
       }
 
       // Stop Horizon event indexer
+      indexerFailoverMonitor?.stop();
       if (horizonIndexer) {
         logger.info('Stopping Horizon event indexer');
         try {
