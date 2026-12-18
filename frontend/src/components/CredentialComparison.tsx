@@ -22,7 +22,9 @@ export interface CredentialVersionSnapshot {
 }
 
 export interface CredentialComparisonProps {
-  credentials: Credential[];
+  credentials?: Credential[];
+  /** IDs may be supplied by a shared comparison link before attestations load. */
+  credentialIds?: string[];
   onRemoveCredential?: (id: string) => void;
   onAddCredential?: (credential: Credential) => void;
   onClose?: () => void;
@@ -207,7 +209,7 @@ export function buildComparisonLink(credentialIds: string[]): string {
 }
 
 export const CredentialComparison: React.FC<CredentialComparisonProps> = ({
-  credentials,
+  credentials = [],
   onRemoveCredential,
   versions,
   onRestoreVersion,
