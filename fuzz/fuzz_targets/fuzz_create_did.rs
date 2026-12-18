@@ -64,7 +64,10 @@ libfuzzer_sys::fuzz_target!(|input: CreateDidInput| {
 
     // Build metadata from fuzz input
     let mut metadata: Map<SorobanString, SorobanString> = Map::new(&env);
-    for (k, v) in input.entries.iter().take(15) {
+    // Keep generated maps within the contract's ten-entry limit so this
+    // target exercises metadata values without turning every oversized map
+    // into an expected rejection path.
+    for (k, v) in input.entries.iter().take(10) {
         metadata.set(k.to_soroban(&env), v.to_soroban(&env));
     }
 

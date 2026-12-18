@@ -17,7 +17,7 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use credential_manager::{CredentialManager, CredentialManagerClient};
+use credential_manager::{CredentialManager, CredentialManagerClient, RevocationReason};
 use identity_registry::{IdentityRegistry, IdentityRegistryClient};
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
@@ -107,12 +107,20 @@ libfuzzer_sys::fuzz_target!(|input: RevokeAndDelegateInput| {
             let _ = cred_client.try_delegate_verification(
                 &subject, &delegate, &unscoped_id, &expires_at,
             );
-            let _ = cred_client.try_revoke_credential(&issuer, &cred_id);
+            let _ = cred_client.try_revoke_credential(
+                &issuer,
+                &cred_id,
+                &RevocationReason::Compromised,
+            );
             // After revocation, delegate verification should fail.
             let _ = cred_client.try_verify_credential_as_delegate(&delegate, &subject, &cred_id);
         }
         OperationOrder::RevokeThenDelegate => {
-            let _ = cred_client.try_revoke_credential(&issuer, &cred_id);
+            let _ = cred_client.try_revoke_credential(
+                &issuer,
+                &cred_id,
+                &RevocationReason::Compromised,
+            );
             let _ = cred_client.try_delegate_verification(
                 &subject, &delegate, &unscoped_id, &expires_at,
             );
