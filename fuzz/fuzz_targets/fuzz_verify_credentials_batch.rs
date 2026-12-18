@@ -16,7 +16,7 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use credential_manager::{CredentialManager, CredentialManagerClient};
+use credential_manager::{CredentialManager, CredentialManagerClient, RevocationReason};
 use identity_registry::{IdentityRegistry, IdentityRegistryClient};
 use soroban_sdk::{
     testutils::Address as _,
@@ -95,14 +95,18 @@ libfuzzer_sys::fuzz_target!(|input: BatchVerifyInput| {
     // Revoke some of the issued credentials (odd indices).
     for (idx, id) in issued_ids.iter().enumerate() {
         if idx % 2 == 1 {
-            let _ = cred_client.try_revoke_credential(&issuer, id);
+            let _ = cred_client.try_revoke_credential(
+                &issuer,
+                id,
+                &RevocationReason::Compromised,
+            );
         }
     }
 
     // ── Build the id batch ─────────────────────────────────────────────────────
     let mut ids: SorobanVec<BytesN<32>> = SorobanVec::new(&env);
-    let sources = if input.id_sources.len() > 55 {
-        &input.id_sources[..55]
+    let sources = if input.id_sources.len() > 50 {
+        &input.id_sources[..50]
     } else {
         &input.id_sources
     };
