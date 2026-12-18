@@ -743,7 +743,7 @@ impl Reputation {
 
         let _is_new_reporter = history.is_empty();
 
-        if history.len() >= MAX_HISTORY as u32 {
+        if history.len() >= MAX_HISTORY as u32 && !history.is_empty() {
             history.remove(0);
         }
         history.push_back(ScoreEntry {
@@ -2430,7 +2430,7 @@ impl Reputation {
             .get(&history_key)
             .unwrap_or_else(|| Vec::new(env));
 
-        if history.len() >= MAX_HISTORY as u32 {
+        if history.len() >= MAX_HISTORY as u32 && !history.is_empty() {
             history.remove(0);
         }
         history.push_back(ScoreEntry {
