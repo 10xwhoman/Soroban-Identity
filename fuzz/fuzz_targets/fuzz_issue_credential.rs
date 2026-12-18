@@ -110,8 +110,6 @@ libfuzzer_sys::fuzz_target!(|input: IssueCredentialInput| {
         &0u64, // activation_time: 0 = immediately active
         &None,
         &None,
-        &0,
-        &None,
     );
 
     if let Ok(Ok(credential_id)) = result {
