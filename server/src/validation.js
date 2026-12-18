@@ -206,20 +206,6 @@ export const schemas = {
   graphql: looseObject({
     body: looseObject({ query: z.string().min(1), variables: z.record(z.string(), z.unknown()).optional(), operationName: optionalText }),
   }),
-  // #1490 BE-57: POST /storage/estimate. Bounds mirror the credential-manager
-  // contract (TTL_MIN 17,280 / TTL_MAX 6,312,000, 64 KiB entry cap); the
-  // storage-cost module re-validates and applies TTL clamping semantics.
-  storageEstimate: looseObject({
-    body: looseObject({
-      operation: z.enum(['create', 'update']),
-      entrySizeBytes: z.number().int().min(1).max(65_536),
-      entryCount: z.number().int().min(1).max(100).optional(),
-      ttlLedgers: z.number().int().min(1).max(6_312_000).optional(),
-      expiresAt: z.union([z.number().int().positive(), z.string().min(1)]).optional(),
-      previousEntrySizeBytes: z.number().int().min(1).max(65_536).optional(),
-      previousTtlLedgers: z.number().int().min(0).max(6_312_000).optional(),
-    }),
-  }),
   addIssuer: looseObject({
     body: looseObject({
       issuer: z.string().transform(sanitizeString).refine((v) => STELLAR_ACCOUNT_RE.test(v), {

@@ -6,24 +6,30 @@ import { ExpiryNotificationJob } from './expiry.js';
 import { MetricsAggregator, MetricsService } from './metrics.js';
 import { AnalyticsService } from './analytics.js';
 import { SorobanClient } from './soroban.js';
+import { logger } from './logger.js';
 import { DidCache } from './did-cache.js';
 import { WebhookDeliveryService } from './webhooks.js';
 import { ApiKeyService } from './api-keys.js';
 import { WebSocketHub } from './websocket.js';
-import { logger } from './logger.js';
 import { RotatingFileSink } from './access-log.js';
 import { VaultLeaseManager } from './vault.js';
 import { initFeatureFlags, getFlag } from './feature-flags.js';
+import { QueryResultCache } from './query-cache.js';
+import { DdosProtection } from './ddos-protection.js';
+import { createBatchVerificationQueue, createCredentialIssueQueue } from './job-queue.js';
+import { HorizonIndexer } from './indexer.js';
+import { IndexerFailoverMonitor, indexerActiveAtBoot } from './indexer-failover.js';
+import { createRpcEventFetcher, replayIfEmpty } from './indexer-replay.js';
 
 // Load secrets before validation so existing config consumers see the same
 // values as environment-backed deployments. Vault is opt-in and fails closed
 // when explicitly configured rather than silently falling back to plaintext.
-const vaultManager = new VaultLeaseManager();
-if (vaultManager.enabled) {
+const secretsManager = new VaultLeaseManager();
+if (secretsManager.enabled) {
   try {
-    await vaultManager.refresh();
+    await secretsManager.refresh();
   } catch (error) {
-    logger.error({ error: error.message }, 'Vault initialization failed');
+    logger.error({ error: error.message }, 'Secret vault initialization failed');
     process.exit(1);
   }
 }
@@ -31,15 +37,15 @@ if (vaultManager.enabled) {
 const validationResult = validateConfig();
 if (!validationResult.isValid) {
   if (validationResult.missing.length > 0) {
-    logger.error({ missing: validationResult.missing }, 'Missing required environment variables');
+    console.error('[config] Missing required environment variables:');
     for (const err of validationResult.missing) {
-      logger.error(`  - ${err}`);
+      console.error(`[config] ${err}`);
     }
   }
   if (validationResult.invalid.length > 0) {
-    logger.error({ invalid: validationResult.invalid }, 'Invalid environment variables');
+    console.error('[config] Invalid environment variables:');
     for (const err of validationResult.invalid) {
-      logger.error(`  - ${err}`);
+      console.error(`[config] ${err}`);
     }
   }
   process.exit(1);
@@ -48,8 +54,8 @@ if (!validationResult.isValid) {
 logDefaultValues();
 
 const config = loadConfig();
-if (vaultManager.enabled) {
-  vaultManager.onSecrets = async () => {
+if (secretsManager.enabled) {
+  secretsManager.onSecrets = async () => {
     Object.assign(config, loadConfig());
     logger.info('Vault secrets applied to live configuration');
   };
@@ -73,12 +79,16 @@ if (!getFlag('new_credential_types')) {
 }
 const metrics = new MetricsService();
 const analytics = new AnalyticsService();
-const soroban = new SorobanClient(config, metrics);
 const didCache = new DidCache(config, { metrics });
-const queryCache = new QueryResultCache(config, { redisClient: didCache.client, metrics });
-const ddosProtection = new DdosProtection(config, { onAlert: async (event) => { metrics.observeDdosEvent(event.type); logger.warn(event, 'DDoS protection event'); } });
 // Connecting never throws: a cache outage must not stop the server booting.
 await didCache.connect();
+const queryCache = new QueryResultCache(config, { redisClient: didCache.client, metrics });
+const ddosProtection = new DdosProtection(config, {
+  onAlert: async (event) => {
+    metrics.observeDdosEvent(event.type);
+    logger.warn(event, 'DDoS protection event');
+  },
+});
 const soroban = new SorobanClient(config, metrics, { didCache, queryCache });
 if (config.queryCacheWarmQueries.length > 0) {
   void queryCache.warm(config.queryCacheWarmQueries, async (query) => {
@@ -86,21 +96,31 @@ if (config.queryCacheWarmQueries.length > 0) {
     return null;
   }).catch((error) => logger.warn({ error: error.message }, 'Query cache warm failed'));
 }
-
 if (config.didCacheWarmList.length > 0) {
-  // Warm in the background so startup is not blocked on RPC round trips.
   void didCache
     .warm(config.didCacheWarmList, (did) => soroban.resolveDid(did))
     .catch((error) => logger.error({ error: error.message }, 'DID cache warm failed'));
 }
 const webhookService = new WebhookDeliveryService(config);
-const metricsAggregator = new MetricsAggregator(soroban, metrics, { startLedger: Number.parseInt(process.env.METRICS_START_LEDGER ?? '0', 10) });
+const metricsAggregator = new MetricsAggregator(soroban, metrics, {
+  startLedger: Number.parseInt(process.env.METRICS_START_LEDGER ?? '0', 10),
+});
 const expiryJob = new ExpiryNotificationJob(config, soroban);
-
 if (process.env.DISABLE_EXPIRY_JOB !== 'true') expiryJob.start();
-
-const server = http.createServer(createApp({ config, soroban, metrics, metricsAggregator, analytics }));
 const apiKeyService = new ApiKeyService(config);
+
+// Horizon event indexer (#1272). Opt-in via INDEXER_ENABLED; a failure to
+// start must not prevent the API server from serving traffic.
+let horizonIndexer = null;
+let indexerFailoverMonitor = null;
+if (config.indexerEnabled) {
+  try {
+    horizonIndexer = new HorizonIndexer(config, { pool: config.dbPool ?? null });
+  } catch (error) {
+    logger.error({ error: error.message }, 'Failed to initialize Horizon indexer');
+    horizonIndexer = null;
+  }
+}
 
 // Initialize job queues for async processing (#716)
 let credentialIssueQueue = null;
@@ -154,32 +174,43 @@ if (config.accessLogEnabled && config.accessLogPath) {
   });
 }
 
+// Identity and attestation REST endpoints (#1273-#1276). The router is built
+// with the same shared services as the rest of the app so authentication,
+// rate limiting, access logging, metrics and error handling behave uniformly.
+const identityRouter = createIdentityRouter({
+  config,
+  soroban,
+  metrics,
+  didCache,
+  apiKeyService,
+  webhookService,
+  realtime,
+});
+
+let dbPool = null;
+if (config.databaseUrl) {
+  const { default: pg } = await import('pg');
+  dbPool = new pg.Pool({ connectionString: config.databaseUrl, max: config.dbPoolMaxSize ?? 10 });
+}
+
 const server = http.createServer(
   createApp({
     config,
     soroban,
+    dbClient: dbPool,
     metrics,
     metricsAggregator,
     didCache,
+    credentialIssueQueue,
+    batchVerificationQueue,
     webhookService,
     apiKeyService,
     accessLogSink,
     realtime,
     ddosProtection,
+    identityRouter,
   }),
 );
-
-// Apply response compression middleware (#721)
-if (config.compressionEnabled) {
-  const compression = createCompressionMiddleware({
-    threshold: config.compressionThreshold,
-    gzipLevel: config.compressionGzipLevel,
-    brotliLevel: config.compressionBrotliLevel,
-    enableBrotli: config.compressionEnableBrotli,
-    metrics,
-  });
-  // Note: Compression is applied in app.js via middleware pattern
-}
 
 if (realtime) {
   realtime.attach(server);
@@ -202,7 +233,59 @@ server.on('connection', (socket) => {
 });
 
 server.listen(config.port, () => {
-  logger.info({ port: config.port }, 'Soroban Identity server listening');
+  logger.info({ port: config.port }, `Soroban Identity server listening on :${config.port}`);
+
+  // #1488: active-passive geographic redundancy. A passive-region instance
+  // must not index while the primary is healthy (split-brain writers); it
+  // monitors the primary health endpoint and promotes itself only after
+  // repeated failures. Route53 health checks handle DNS switchover.
+  if (horizonIndexer && indexerActiveAtBoot(config.indexerRole)) {
+    try {
+      horizonIndexer.start();
+      logger.info({ role: config.indexerRole, region: config.indexerRegion }, 'Horizon event indexer started');
+    } catch (error) {
+      logger.error({ error: error.message }, 'Failed to start Horizon event indexer');
+    }
+  } else if (horizonIndexer) {
+    logger.info(
+      { region: config.indexerRegion, primaryRegion: config.indexerPrimaryRegion },
+      'Indexer in passive region; waiting for primary failure before indexing',
+    );
+  }
+  if (horizonIndexer) {
+    indexerFailoverMonitor = new IndexerFailoverMonitor(config, {
+      logger,
+      onPromote: () => {
+        horizonIndexer.start();
+        logger.warn('Passive indexer promoted to active after primary failure');
+      },
+      onDemote: async () => {
+        await horizonIndexer.stop();
+        logger.info('Indexer demoted to passive after primary recovery');
+      },
+    });
+    indexerFailoverMonitor.start();
+  }
+
+  // #1360: rebuild indexer state from historical events when the store is
+  // empty. Runs in the background so a slow or failing replay never blocks
+  // the API; failures are logged and retried on the next startup.
+  if (config.indexerEnabled && config.indexerReplayOnEmpty && dbPool) {
+    replayIfEmpty({
+      db: dbPool,
+      contractIds: config.indexerContractIds,
+      startLedger: config.indexerReplayStartLedger,
+      pageSize: config.indexerReplayPageSize,
+      fetchEvents: createRpcEventFetcher({ rpcUrl: config.rpcUrl }),
+      shouldStop: () => shuttingDown,
+      logger: {
+        info: (msg) => logger.info(msg),
+        warn: (msg) => logger.warn(msg),
+      },
+    }).catch((error) => {
+      logger.error({ error: error.message }, 'Indexer event replay failed');
+    });
+  }
 });
 
 let shuttingDown = false;
@@ -230,8 +313,19 @@ function shutdown(signal) {
         expiryJob.stop();
       }
 
+      // Stop Horizon event indexer
+      indexerFailoverMonitor?.stop();
+      if (horizonIndexer) {
+        logger.info('Stopping Horizon event indexer');
+        try {
+          await horizonIndexer.stop();
+        } catch (error) {
+          logger.error({ error: error.message }, 'Error stopping Horizon event indexer');
+        }
+      }
+
       // Stop vault manager
-      vaultManager.stop();
+      secretsManager.stop();
 
       // Close WebSocket hub
       if (realtime) {
@@ -245,6 +339,11 @@ function shutdown(signal) {
 
       logger.info('Draining Soroban client');
       await soroban.drain();
+
+      if (dbPool) {
+        logger.info('Closing database pool');
+        await dbPool.end();
+      }
 
       // Close access log sink
       if (accessLogSink) {
@@ -275,18 +374,6 @@ function shutdown(signal) {
   // Don't wait for lingering connections
   server.closeAllConnections?.();
 }
-
-const connections = new Set();
-server.on('connection', (socket) => {
-  connections.add(socket);
-  socket.on('close', () => {
-    connections.delete(socket);
-  });
-});
-
-server.listen(config.port, () => {
-  logger.info({ port: config.port }, 'Soroban Identity server listening');
-});
 
 // Register signal handlers
 process.on('SIGTERM', () => shutdown('SIGTERM'));

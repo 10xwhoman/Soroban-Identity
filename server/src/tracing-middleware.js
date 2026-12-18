@@ -28,13 +28,14 @@ export function tracingMiddleware(tracer) {
       },
     });
 
-    // Store span in AsyncLocalStorage for child operations
+    // Store span in a scoped AsyncLocalStorage context so awaited child
+    // operations, including database queries, retain the active span.
     const store = requestContextStore.getStore() || {};
-    requestContextStore.enterWith({
+    const traceStore = {
       ...store,
       span,
       tracer,
-    });
+    };
 
     // Capture response status code when finished
     const originalEnd = res.end;
@@ -62,7 +63,7 @@ export function tracingMiddleware(tracer) {
       });
     });
 
-    next();
+    requestContextStore.run(traceStore, next);
   };
 }
 

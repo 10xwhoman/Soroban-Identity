@@ -593,17 +593,6 @@ export function loadConfig(env = process.env) {
     // Fee-bump sponsorship is disabled unless a dedicated sponsor seed is set.
     feeBumpSponsorSecret: env.STELLAR_FEE_BUMP_SPONSOR_SECRET ?? "",
     feeBumpMaxFeeStroops: parseInteger(env.STELLAR_FEE_BUMP_MAX_FEE_STROOPS, 500_000),
-    // #1490 BE-57: offline storage-cost estimation constants for
-    // POST /storage/estimate. These mirror Soroban network fee settings,
-    // which validators can change; defaults are published example values,
-    // not a live quote. Override per network from current ledger settings.
-    storageCostFeePerWrite1kbStroops: parseInteger(env.STORAGE_COST_FEE_PER_WRITE_1KB_STROOPS, 11_800),
-    storageCostFeePerWriteEntryStroops: parseInteger(env.STORAGE_COST_FEE_PER_WRITE_ENTRY_STROOPS, 10_000),
-    storageCostPersistentRentRateDenominator: parseInteger(env.STORAGE_COST_PERSISTENT_RENT_RATE_DENOMINATOR, 2_103),
-    storageCostTtlEntrySizeBytes: parseInteger(env.STORAGE_COST_TTL_ENTRY_SIZE_BYTES, 48),
-    storageCostLedgerSeconds: parseInteger(env.STORAGE_COST_LEDGER_SECONDS, 5),
-    storageCostMinTtlLedgers: parseInteger(env.STORAGE_COST_MIN_TTL_LEDGERS, 17_280),
-    storageCostMaxTtlLedgers: parseInteger(env.STORAGE_COST_MAX_TTL_LEDGERS, 6_312_000),
     rpcUrl: env.STELLAR_RPC_URL ?? env.RPC_URL ?? "https://soroban-testnet.stellar.org",
     rpcCacheTtlMs: parseInteger(env.RPC_CACHE_TTL_MS, 5000),
     queryCacheEnabled: parseBoolean(env.QUERY_CACHE_ENABLED, true),
@@ -659,6 +648,36 @@ export function loadConfig(env = process.env) {
     ),
     // #1325 BUG-28: indexer timestamps are stored in UTC as well.
     indexerDbTimezone: resolveDbTimezone(env),
+    // #1488 BE-55: geographic redundancy, active-passive across two AWS
+    // regions. INDEXER_ROLE=passive keeps this instance from indexing
+    // until the primary region's health endpoint fails repeatedly (see
+    // indexer-failover.js); Route53 health checks drive DNS switchover.
+    // Default standalone preserves single-region behaviour.
+    indexerRole: ["standalone", "primary", "passive"].includes(
+      String(env.INDEXER_ROLE ?? "").trim().toLowerCase(),
+    )
+      ? String(env.INDEXER_ROLE).trim().toLowerCase()
+      : "standalone",
+    indexerRegion: (env.INDEXER_REGION ?? env.AWS_REGION ?? "").trim(),
+    indexerPrimaryRegion: (env.INDEXER_PRIMARY_REGION ?? "").trim(),
+    indexerSecondaryRegion: (env.INDEXER_SECONDARY_REGION ?? "").trim(),
+    indexerPrimaryHealthUrl: (env.INDEXER_PRIMARY_HEALTH_URL ?? "").trim(),
+    indexerFailoverFailureThreshold: parseInteger(
+      env.INDEXER_FAILOVER_FAILURE_THRESHOLD,
+      3,
+    ),
+    indexerFailoverRecoveryThreshold: parseInteger(
+      env.INDEXER_FAILOVER_RECOVERY_THRESHOLD,
+      2,
+    ),
+    indexerFailoverCheckIntervalMs: parseInteger(
+      env.INDEXER_FAILOVER_CHECK_INTERVAL_MS,
+      30_000,
+    ),
+    indexerFailoverCheckTimeoutMs: parseInteger(
+      env.INDEXER_FAILOVER_CHECK_TIMEOUT_MS,
+      5_000,
+    ),
     // #750: GET /events/poll long-polling. Timeout is clamped to
     // [1s, longPollMaxTimeoutMs] regardless of what a caller requests.
     longPollDefaultTimeoutMs: parseInteger(env.LONG_POLL_DEFAULT_TIMEOUT_MS, 30_000),
@@ -800,6 +819,10 @@ export function validateConfig(env = process.env) {
     { key: "RPC_RETRY_BACKOFF", desc: "must be a valid integer" },
     { key: "EVENT_POLL_INTERVAL_MS", desc: "must be a valid integer" },
     { key: "INDEXER_POLL_INTERVAL_MS", desc: "must be a valid integer" },
+    { key: "INDEXER_FAILOVER_FAILURE_THRESHOLD", desc: "must be a valid integer" },
+    { key: "INDEXER_FAILOVER_RECOVERY_THRESHOLD", desc: "must be a valid integer" },
+    { key: "INDEXER_FAILOVER_CHECK_INTERVAL_MS", desc: "must be a valid integer" },
+    { key: "INDEXER_FAILOVER_CHECK_TIMEOUT_MS", desc: "must be a valid integer" },
     { key: "DB_PORT", desc: "must be a valid integer" },
     { key: "DB_POOL_MAX", desc: "must be a valid integer" },
     { key: "DB_CONNECTION_TIMEOUT_MS", desc: "must be a valid integer" },
@@ -1011,6 +1034,40 @@ export function validateConfig(env = process.env) {
     } else if (!env.DB_NAME) {
       invalid.push(
         "DATABASE_URL or DB_NAME: required when INDEXER_ENABLED is true",
+      );
+    }
+  }
+
+  // #1488 BE-55: geographic redundancy. A passive instance is useless (and
+  // dangerous: it would never promote, or promote blindly) without knowing
+  // where the primary is and which regions form the pair.
+  const indexerRole = String(env.INDEXER_ROLE ?? "").trim().toLowerCase();
+  if (indexerRole && !["standalone", "primary", "passive"].includes(indexerRole)) {
+    invalid.push("INDEXER_ROLE: must be one of standalone/primary/passive");
+  }
+  const primaryHealthUrl = (env.INDEXER_PRIMARY_HEALTH_URL ?? "").trim();
+  if (primaryHealthUrl) {
+    try {
+      new URL(primaryHealthUrl);
+    } catch {
+      invalid.push("INDEXER_PRIMARY_HEALTH_URL: must be a valid URL");
+    }
+  }
+  if (indexerRole === "passive") {
+    if (!primaryHealthUrl) {
+      invalid.push(
+        "INDEXER_PRIMARY_HEALTH_URL: required when INDEXER_ROLE is passive",
+      );
+    }
+    const primaryRegion = (env.INDEXER_PRIMARY_REGION ?? "").trim();
+    const secondaryRegion = (env.INDEXER_SECONDARY_REGION ?? "").trim();
+    if (!primaryRegion || !secondaryRegion) {
+      invalid.push(
+        "INDEXER_PRIMARY_REGION and INDEXER_SECONDARY_REGION: both required when INDEXER_ROLE is passive",
+      );
+    } else if (primaryRegion === secondaryRegion) {
+      invalid.push(
+        "INDEXER_PRIMARY_REGION and INDEXER_SECONDARY_REGION: must be two different regions",
       );
     }
   }

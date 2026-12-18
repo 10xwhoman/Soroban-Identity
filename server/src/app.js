@@ -186,7 +186,6 @@ import { createIdentityRouter } from "./routes/identity.js";
 import { verifyJwt } from "./jwt-auth.js";
 import { createIpfsStorage } from "./ipfs-storage.js";
 import { AccountLinksError, AccountLinksService } from "./account-links.js";
-import { estimateStorageCost, StorageCostValidationError } from "./storage-cost.js";
 const SERVER_VERSION = "0.1.0";
 const MIN_SDK_VERSION = "0.1.0";
 const SERVER_FEATURES = [
@@ -1607,28 +1606,6 @@ export function createApp({
           }
           recordVerification("verified");
           return sendFormatted(req, res, 200, { verified: true, credential });
-        }
-
-        // Contract storage cost estimation (#1490, BE-57). Read-like
-        // simulation of a create/update: returns the estimated storage
-        // (rent) fee before the user signs, without submitting anything.
-        // Same scope as the credential verify endpoint.
-        if (req.method === "POST" && pathname === "/storage/estimate") {
-          if (!await requireAuth(req, res, config, ['credentials:read'])) return;
-          const body = await readJson(req, config);
-          if (body?.__payloadTooLarge) {
-            return sendJson(res, 413, { code: "PAYLOAD_TOO_LARGE", message: "Request body exceeds the size limit." });
-          }
-          const validated = validateRequest(res, schemas.storageEstimate, { body });
-          if (!validated.ok) return;
-          try {
-            return sendJson(res, 200, estimateStorageCost(validated.data.body, config));
-          } catch (err) {
-            if (err instanceof StorageCostValidationError) {
-              return sendJson(res, err.status, err.toResponseBody());
-            }
-            throw err;
-          }
         }
 
         // Interactive Swagger UI (#830, #1295)

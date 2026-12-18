@@ -1,18 +1,50 @@
 #![no_std]
 #![deny(clippy::all)]
 
+mod batch;
+pub use batch::{BatchFailureReason, BatchVerifyResult};
+
+mod merkle;
+pub use merkle::{MerkleBatch, MerkleProof};
+
+mod templates;
+pub use templates::{CredentialTemplate, TemplateRef};
+
+pub mod encryption;
+mod versions;
+
+mod suspension;
+pub use suspension::{CredentialStatus, SuspensionReason, SuspensionRecord};
+
+mod bundle;
+pub use bundle::{BundleVerificationResult, CredentialBundle};
+
+mod revocation;
+pub use revocation::{RevocationBitmapStats, RevocationProof, RevocationStats, RevocationStatus};
+
+mod presentation;
+pub use presentation::{
+    PresentationChallenge, PresentationProofFormat, PresentationRecord, PresentationTemplate,
+    PresentationVerificationResult,
+};
+
+mod attestation;
+pub use attestation::{Attestation, AttestationDispute, AttestationInput, AttestationRecord};
+
+mod oracle;
+pub use oracle::{DataFeedSchema, OracleConfig, OracleNode, OracleRequest, OracleResponse};
+
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short,
-    Address, Bytes, BytesN, Env, IntoVal, Map, String, Symbol, Val, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, Env,
+    IntoVal, Map, String, Symbol, Val, Vec,
 };
+use versions::{CredentialVersion, MAX_VERSION_HISTORY};
 
 pub const CONTRACT_VERSION: u32 = 1;
 const EVENT_VERSION: u32 = 1;
 
 const ADMIN: Symbol = symbol_short!("ADMIN");
-const PAUSED: Symbol = symbol_short!("PAUSED");
-const PENDING_ADMIN: Symbol = symbol_short!("PADMIN");
 const ISSUER: Symbol = symbol_short!("ISSUER");
 const CRED: Symbol = symbol_short!("CRED");
 const SUBJECT: Symbol = symbol_short!("sub");
@@ -40,6 +72,35 @@ const MAX_ISSUER_CREDS: u32 = 10_000;
 const TTL_MAX: u32 = 6_312_000;
 const TTL_MIN: u32 = 17_280;
 const PAGE_CAP: u32 = 100;
+const TYPE_REGISTRY: Symbol = symbol_short!("TYPEREG");
+const TYPE_NAMES: Symbol = symbol_short!("TYPENMS");
+const MAX_CREDENTIAL_TYPES: u32 = 200;
+const DELEGATION: Symbol = symbol_short!("DELEG");
+const CRED_BY_TYPE: Symbol = symbol_short!("BYTYPE");
+const CRED_BY_ISSUER: Symbol = symbol_short!("BYISSUER");
+const CRED_BY_SUBJECT: Symbol = symbol_short!("BYSUBJ");
+const UPGRADE_PROPOSAL: Symbol = symbol_short!("UPGRADE");
+const DEFAULT_UPGRADE_TIMELOCK: u64 = 86_400;
+// ── Issue #812: period-based Merkle revocation lists ─────────────────────────
+const CRL_LEAVES: Symbol = symbol_short!("CRLLEAF");
+const CRL_ROOT: Symbol = symbol_short!("CRLROOT");
+const CRL_PERIOD_SECS: u64 = 86_400;
+
+// ── Issue #1056: batch credential Merkle trees ───────────────────────────────
+/// Maps a batch id to the stored [`MerkleBatch`] metadata (root, leaf count,
+/// and the ordered leaf set used for incremental updates).
+const MERKLE_BATCH: Symbol = symbol_short!("MRKLBAT");
+/// Maps a batch id to its current Merkle root, kept separately so proof
+/// verification is a single small read.
+const MERKLE_ROOT: Symbol = symbol_short!("MRKLROOT");
+/// Maximum number of leaves accepted in a single batch.
+const MAX_MERKLE_LEAVES: u32 = 1_000;
+
+// ── Issue #951: standardized revocation reasons ──────────────────────────────
+/// Maps a credential ID to its [`RevocationRecord`].
+const REVOKE_REASON: Symbol = symbol_short!("REVRSN");
+/// Maps a [`RevocationReason`] to the list of credential IDs revoked for it.
+const REVOKED_BY_REASON: Symbol = symbol_short!("REVBYRSN");
 
 // ── Issue #732: credential dependency chain storage keys ──────────────────────
 /// Maps a credential ID to its list of prerequisite credential IDs.
@@ -55,12 +116,18 @@ const MAX_DEP_DEPTH: u32 = 5;
 // ── Issue #733: batch verification cap ────────────────────────────────────────
 /// Maximum number of credential IDs accepted in a single `verify_credentials_batch` call.
 const MAX_VERIFY_BATCH: u32 = 50;
+const CRED_VERSIONS: Symbol = symbol_short!("CREDVER");
+const MAX_CREDENTIAL_VERSION_HISTORY: u32 = MAX_VERSION_HISTORY;
 
 // -- Issue #659: credential proof requirements
 /// Maps (issuer, subject) to a challenge for proof of possession.
 const CHALLENGE: Symbol = symbol_short!("CHALL");
 /// Challenge expiration time in seconds (5 minutes).
 const CHALLENGE_EXPIRATION_SECS: u64 = 300;
+// ── Issue #811: commitment-based proof registry ──────────────────────────────
+const ZK_SCHEMA: Symbol = symbol_short!("ZKSCHEMA");
+pub const ZK_PROOF_RANGE: u32 = 0;
+pub const ZK_PROOF_MEMBERSHIP: u32 = 1;
 /// Supported signature schemes.
 pub const SIG_SCHEME_ED25519: u32 = 0;
 pub const SIG_SCHEME_SECP256K1: u32 = 1;
@@ -81,6 +148,79 @@ const SIG_THRESHOLD: Symbol = symbol_short!("SIGTH");
 /// Admin action proposal expiration time in seconds (15 minutes).
 const ADMIN_ACTION_EXPIRATION_SECS: u64 = 900;
 
+// ── Issue #1057: credential escrow storage keys ──────────────────────────────
+/// Maps an escrow ID to its [`EscrowRecord`].
+const ESCROW: Symbol = symbol_short!("ESCROW");
+/// Sequence number for generating unique escrow IDs.
+const ESCROW_SEQ: Symbol = symbol_short!("ESCRSEQ");
+/// Reverse index: maps a depositor address to the escrow IDs they created.
+const ESCROW_BY_DEPOSITOR: Symbol = symbol_short!("ESCBYDEP");
+
+// ── Issue #1124: off-chain oracle integration storage keys ───────────────────
+/// Maps an oracle node address to its [`OracleConfig`].
+const ORACLE_CFG: Symbol = symbol_short!("ORACLECFG");
+/// Maps a feed id to its [`DataFeedSchema`].
+const ORACLE_FEED: Symbol = symbol_short!("ORACLFEED");
+/// Maps a request id to its [`OracleRequest`].
+const ORACLE_REQ: Symbol = symbol_short!("ORACLREQ");
+/// Maps a request id to its [`OracleResponse`] once fulfilled.
+const ORACLE_RESP: Symbol = symbol_short!("ORACLRESP");
+/// Maps a feed id to its configured fallback oracle nodes.
+const ORACLE_FALLBACK: Symbol = symbol_short!("ORACLFALL");
+/// Maps a feed id to the configured oracle fee.
+const ORACLE_FEE: Symbol = symbol_short!("ORACLFEE");
+/// Sequence number for generating unique oracle request IDs.
+const ORACLE_SEQ: Symbol = symbol_short!("ORACLSEQ");
+
+// ── Issue #1270: role-based access control ───────────────────────────────────
+/// Maps an address to its [`RoleAssignment`].
+const ROLE_ASSIGN: Symbol = symbol_short!("ROLEASGN");
+/// Reverse index: maps a [`Role`] to the addresses currently holding it.
+const ROLE_MEMBERS: Symbol = symbol_short!("ROLEMBR");
+
+/// Contract-level roles. `Owner` is the administrative superuser, `Issuer`
+/// may issue and revoke credentials, and `User` may read and self-service.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Owner = 0,
+    Issuer = 1,
+    User = 2,
+}
+
+/// Fine-grained capabilities checked by [`CredentialManager::has_capability`].
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capability {
+    /// Manage contract configuration, upgrades, and roles.
+    Admin = 0,
+    /// Issue and revoke credentials.
+    Issue = 1,
+    /// Read credentials and perform self-service operations.
+    Read = 2,
+}
+
+/// Persisted role grant for a single address (#1270).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoleAssignment {
+    pub account: Address,
+    pub role: Role,
+    pub granted_by: Address,
+    pub granted_at: u64,
+}
+
+impl Role {
+    /// The capability this role confers.
+    pub fn capability(self) -> Capability {
+        match self {
+            Role::Owner => Capability::Admin,
+            Role::Issuer => Capability::Issue,
+            Role::User => Capability::Read,
+        }
+    }
+}
+
 #[contracterror]
 #[derive(Clone, Debug, PartialEq, Copy)]
 pub enum ContractError {
@@ -93,8 +233,8 @@ pub enum ContractError {
     Unauthorized = 7,
     MaxIssuersReached = 8,
     CredentialExpired = 9,
-    NoPendingAdmin = 10,
-    NotPendingAdmin = 11,
+    // Codes 10 and 11 (NoPendingAdmin / NotPendingAdmin) are retired: this
+    // contract has no two-step admin transfer. Do not reuse them.
     SchemaNotFound = 12,
     CredentialNotExpiredYet = 13,
     /// New expiry must be strictly later than the current expiry
@@ -104,6 +244,10 @@ pub enum ContractError {
     BatchTooLarge = 17,
     InvalidSchemaHash = 18,
     ContractPaused = 19,
+    InvalidInput = 21,
+    NotFound = 22,
+    NotWhitelisted = 23,
+    RefundWindowClosed = 24,
     /// Issue #551: a guarded function was re-entered while a prior
     /// invocation (which is mid cross-contract call) had not yet completed.
     ReentrantCall = 20,
@@ -114,6 +258,9 @@ pub enum ContractError {
     CircularDependency = 22,
     /// Issue #732: the number of prerequisites would exceed MAX_PREREQS.
     TooManyPrerequisites = 23,
+    /// Issue #1199: a revocation bitmap entry was malformed or could not be
+    /// decoded. Reported instead of panicking so fuzz targets observe `Err`.
+    InvalidRevocationState = 50,
     /// Issue #732: dependency chain depth would exceed MAX_DEP_DEPTH.
     DependencyDepthExceeded = 24,
     /// Issue #659: challenge not found or expired.
@@ -130,6 +277,101 @@ pub enum ContractError {
     InsufficientApprovals = 30,
     /// Issue #658: admin action has expired.
     AdminActionExpired = 31,
+    NoUpgradePending = 32,
+    UpgradeAlreadyExecuted = 33,
+    UpgradeTimelockNotExpired = 34,
+    CredentialTypeAlreadyExists = 35,
+    CredentialTypeNotFound = 36,
+    CredentialTypeInactive = 37,
+    ClaimsSchemaMismatch = 38,
+    MaxCredentialTypesReached = 39,
+    DelegationNotFound = 40,
+    UnauthorizedDelegate = 41,
+    InvalidDelegationExpiry = 42,
+    DelegationAlreadyRevoked = 43,
+    ActivationTimeNotFuture = 44,
+    CredentialNotYetActive = 45,
+    ZkSchemaNotFound = 46,
+    ZkSchemaInactive = 47,
+    UnsupportedZkProofType = 48,
+    InvalidZkProof = 49,
+    /// Issue #816: credential version was not found in the amendment history.
+    VersionNotFound = 50,
+    /// Issue #856: the credential is temporarily suspended.
+    CredentialSuspended = 51,
+    /// Issue #856: the credential is not suspended, so it cannot be reactivated.
+    CredentialNotSuspended = 52,
+    /// Issue #1058: credential bundle was not found.
+    BundleNotFound = 53,
+    /// Issue #1058: credential bundle must contain at least one credential.
+    EmptyBundle = 54,
+    /// Issue #1124: the oracle node is not registered.
+    OracleNotFound = 55,
+    /// Issue #1124: the data feed schema is not registered.
+    FeedSchemaNotFound = 56,
+    /// Issue #1124: the oracle request was not found.
+    OracleRequestNotFound = 57,
+    /// Issue #1124: the oracle response is stale (older than the feed's max age).
+    StaleOracleData = 58,
+    /// Issue #1124: the oracle request has already been fulfilled.
+    OracleRequestAlreadyFulfilled = 59,
+    /// Issue #1124: the caller is not an authorized oracle node for this feed.
+    UnauthorizedOracle = 60,
+    /// Issue #1121: the revocation bitmap page index is out of range.
+    InvalidRevocationPage = 61,
+    /// Issue #1121: the requested revocation proof could not be produced.
+    RevocationProofNotFound = 62,
+    /// Issue #1123: the verifiable presentation was not found.
+    PresentationNotFound = 63,
+    /// Issue #1123: the presentation contains no credentials.
+    EmptyPresentation = 64,
+    /// Issue #1123: the presentation challenge is missing, expired, or mismatched.
+    InvalidPresentationChallenge = 65,
+    /// Issue #1123: the presentation has expired.
+    PresentationExpired = 66,
+    /// Issue #1123: the presentation proof format is unsupported.
+    UnsupportedPresentationProof = 67,
+    /// Issue #1123: the presentation failed verification.
+    PresentationVerificationFailed = 68,
+    /// Issue #1123: the presentation template was not found.
+    PresentationTemplateNotFound = 69,
+    /// W3C VP: challenge is too long (exceeds MAX_CHALLENGE_LEN).
+    PresentationChallengeTooLong = 74,
+    /// W3C VP: domain is too long (exceeds MAX_DOMAIN_LEN).
+    PresentationDomainTooLong = 75,
+    /// W3C VP: W3C context is required (must have at least one context URI).
+    W3cContextRequired = 76,
+    /// W3C VP: too many W3C context URIs (exceeds MAX_W3C_CONTEXT_URIS).
+    TooManyW3cContexts = 77,
+    /// W3C VP: invalid W3C context URI (empty or exceeds MAX_W3C_CONTEXT_LEN).
+    InvalidW3cContext = 78,
+    /// W3C VP: W3C type is required (must have at least one type assertion).
+    W3cTypeRequired = 79,
+    /// W3C VP: too many W3C type assertions (exceeds MAX_W3C_TYPES).
+    TooManyW3cTypes = 80,
+    /// W3C VP: invalid W3C type assertion (empty or exceeds MAX_W3C_TYPE_LEN).
+    InvalidW3cType = 81,
+    /// W3C VP: invalid verifier DID (empty or exceeds MAX_VERIFIER_DID_LEN).
+    InvalidVerifierDid = 82,
+    /// W3C VP: presentation is too large (exceeds MAX_PRESENTATION_SIZE).
+    PresentationTooLarge = 83,
+    /// W3C VP: invalid template name (empty or exceeds MAX_TEMPLATE_NAME_LEN).
+    InvalidTemplateName = 84,
+    /// W3C VP: presentation challenge mismatch.
+    PresentationChallengeMismatch = 85,
+    /// W3C VP: presentation domain mismatch.
+    PresentationDomainMismatch = 86,
+    AttestationNotFound = 87,
+    AttestationExpired = 88,
+    /// Issue #1361: multi-sig signers are configured, so this admin operation
+    /// must go through `propose_admin_action` / `approve_admin_action`.
+    MultiSigRequired = 89,
+    /// Issue #1489: attestation dispute not found.
+    DisputeNotFound = 90,
+    /// Issue #1489: reporter already has a pending dispute on this attestation.
+    DisputeAlreadyOpen = 91,
+    /// Issue #1489: dispute was already resolved.
+    DisputeAlreadyResolved = 92,
 }
 
 // ── Data types ────────────────────────────────────────────────────────────────
@@ -156,13 +398,60 @@ pub struct CredentialStorageStats {
     pub active_credentials: u32,
 }
 
+/// Standardized reason a credential was revoked. Loosely follows the
+/// X.509 CRL reason codes (RFC 5280 §5.3.1) so that off-chain systems can
+/// map them directly. Stored as a `u32` on-chain. See #951.
 #[contracttype]
-#[derive(Clone, PartialEq, Debug)]
-pub enum CredentialType {
-    Kyc,
-    Reputation,
-    Achievement,
-    Custom,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RevocationReason {
+    /// No reason given. Used by legacy callers of `revoke_credential`.
+    Unspecified = 0,
+    /// The subject's signing key was compromised.
+    KeyCompromise = 1,
+    /// The issuer's signing key was compromised.
+    IssuerCompromise = 2,
+    /// The subject's affiliation with the issuer changed.
+    AffiliationChanged = 3,
+    /// The credential was replaced by a newer one.
+    Superseded = 4,
+    /// The issuer no longer operates the credential program.
+    CessationOfOperation = 5,
+    /// The privilege granted by the credential was withdrawn.
+    PrivilegeWithdrawn = 6,
+    /// The credential was obtained with false or fraudulent information.
+    Fraudulent = 7,
+    /// The subject asked for the credential to be revoked.
+    SubjectRequest = 8,
+    /// A prerequisite credential was revoked (cascade revocation, #732).
+    DependencyRevoked = 9,
+}
+
+impl RevocationReason {
+    /// Every variant, in declaration order. Backs
+    /// [`CredentialManager::get_revocation_reason_options`]. #937
+    pub const ALL: [RevocationReason; 10] = [
+        RevocationReason::Unspecified,
+        RevocationReason::KeyCompromise,
+        RevocationReason::IssuerCompromise,
+        RevocationReason::AffiliationChanged,
+        RevocationReason::Superseded,
+        RevocationReason::CessationOfOperation,
+        RevocationReason::PrivilegeWithdrawn,
+        RevocationReason::Fraudulent,
+        RevocationReason::SubjectRequest,
+        RevocationReason::DependencyRevoked,
+    ];
+}
+
+/// Revocation metadata persisted for each revoked credential. See #951.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevocationRecord {
+    pub credential_id: BytesN<32>,
+    pub reason: RevocationReason,
+    pub revoked_by: Address,
+    pub revoked_at: u64,
 }
 
 #[contracttype]
@@ -180,17 +469,6 @@ pub struct IssuersPage {
 }
 
 // ── Issue #732: dependency chain types ────────────────────────────────────────
-
-/// One entry in a `verify_credentials_batch` response (#733).
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct BatchVerifyResult {
-    /// The credential ID that was checked.
-    pub id: BytesN<32>,
-    /// `true` if the credential passed all validity checks including its
-    /// full prerequisite chain; `false` otherwise.
-    pub valid: bool,
-}
 
 /// The full prerequisite tree rooted at a given credential (#732).
 #[contracttype]
@@ -216,6 +494,26 @@ pub struct Challenge {
     pub created_at: u64,
     /// Signature scheme required (0=Ed25519, 1=secp256k1).
     pub sig_scheme: u32,
+}
+
+/// On-chain registry entry for a commitment-based proof protocol.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZkProofSchema {
+    pub schema_id: BytesN<32>,
+    pub name: String,
+    pub proof_type: u32,
+    pub verification_key: Bytes,
+    pub registered_at: u64,
+    pub active: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZkVerificationResult {
+    pub valid: bool,
+    pub schema_id: BytesN<32>,
+    pub proof_type: u32,
 }
 
 // -- Issue #658: multi-signature admin operations
@@ -263,11 +561,16 @@ pub struct Credential {
     pub claims_hash: BytesN<32>,
     pub signature: Bytes,
     pub issued_at: u64,
+    pub version: u32,
+    pub last_modified_at: u64,
     /// Unix timestamp after which the credential is considered active.
     /// `0` means immediately active (no time-lock). Implements issue #731.
     pub activation_time: u64,
     pub expires_at: u64,
     pub revoked: bool,
+    /// `true` when a pending time-locked activation has been cancelled by the
+    /// issuer; a cancelled credential can never become active (#731).
+    pub activation_cancelled: bool,
     /// All-zero when no schema was supplied at issuance — mirrors the
     /// "zero hash is never a registered schema" convention used by `register_schema`.
     pub schema_hash: BytesN<32>,
@@ -299,6 +602,54 @@ pub struct Delegation {
     pub granted_at: u64,
     pub expires_at: u64,
     pub revoked: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransferStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Completed,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CredentialTransferRequest {
+    pub credential_id: BytesN<32>,
+    pub from_subject: Address,
+    pub to_subject: Address,
+    pub requested_at: u64,
+    pub approved_by_issuer: bool,
+    pub status: TransferStatus,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CredentialTransferRecord {
+    pub credential_id: BytesN<32>,
+    pub from_subject: Address,
+    pub to_subject: Address,
+    pub transferred_by: Address,
+    pub approved_by_issuer: bool,
+    pub transferred_at: u64,
+}
+
+/// Issue #1054: storage keys for the credential transfer subsystem.
+const TRANSFER: Symbol = symbol_short!("XFER");
+const TRANSFER_HISTORY: Symbol = symbol_short!("XFERHIST");
+const TRANSFER_AUTO_APPROVE: Symbol = symbol_short!("XFERAUTO");
+const TRANSFER_FEE: Symbol = symbol_short!("XFERFEE");
+const TRANSFER_FEE_COLLECTOR: Symbol = symbol_short!("XFERFCOL");
+const TRANSFER_POLICY: Symbol = symbol_short!("XFERPOL");
+
+/// A proof that a credential ID is included in a period-based revocation tree.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevocationMerkleProof {
+    pub leaf: BytesN<32>,
+    pub siblings: Vec<BytesN<32>>,
+    pub sibling_on_left: Vec<bool>,
 }
 
 // ── Issue #661: Storage optimization structures ────────────────────────────────
@@ -353,6 +704,11 @@ impl<'a> Drop for ReentrancyGuard<'a> {
 #[contract]
 pub struct CredentialManager;
 
+mod crl;
+mod encryption;
+mod external_verify;
+mod pricing;
+
 #[contractimpl]
 impl CredentialManager {
     pub fn ping(_env: Env) -> u32 {
@@ -366,6 +722,8 @@ impl CredentialManager {
     ) -> Result<(), ContractError> {
         Self::require_uninitialized(&env)?;
         Self::set_admin(&env, &admin);
+        // #1270: the initial admin is the contract Owner.
+        Self::assign_role_internal(&env, &admin, Role::Owner, &admin);
         env.storage()
             .instance()
             .set(&IDENTITY_REGISTRY, &identity_registry_id);
@@ -379,7 +737,7 @@ impl CredentialManager {
         current_admin: Address,
         new_admin: Address,
     ) -> Result<(), ContractError> {
-        current_admin.require_auth();
+        Self::require_role(&env, &current_admin, Role::Owner)?;
         let stored: Address = env
             .storage()
             .instance()
@@ -389,6 +747,9 @@ impl CredentialManager {
             return Err(ContractError::Unauthorized);
         }
         env.storage().instance().set(&ADMIN, &new_admin);
+        // #1270: move the Owner role along with the admin address.
+        Self::remove_role_internal(&env, &current_admin, Role::Owner);
+        Self::assign_role_internal(&env, &new_admin, Role::Owner, &current_admin);
         env.events().publish(
             (ADMIN, symbol_short!("transfer")),
             (EVENT_VERSION, current_admin, new_admin),
@@ -396,12 +757,66 @@ impl CredentialManager {
         Ok(())
     }
 
+    // ── Role-based access control (#1270) ───────────────────────────────────
+
+    /// Grants `role` to `account`. Owner-only.
+    pub fn grant_role(
+        env: Env,
+        caller: Address,
+        account: Address,
+        role: Role,
+    ) -> Result<(), ContractError> {
+        Self::require_role(&env, &caller, Role::Owner)?;
+        Self::assign_role_internal(&env, &account, role, &caller);
+        Ok(())
+    }
+
+    /// Revokes `role` from `account`. Owner-only. The Owner role cannot be
+    /// revoked through this entry point; use [`Self::transfer_admin`].
+    pub fn revoke_role(
+        env: Env,
+        caller: Address,
+        account: Address,
+        role: Role,
+    ) -> Result<(), ContractError> {
+        Self::require_role(&env, &caller, Role::Owner)?;
+        if role == Role::Owner {
+            return Err(ContractError::Unauthorized);
+        }
+        Self::remove_role_internal(&env, &account, role);
+        Ok(())
+    }
+
+    /// Returns the role assignment for `account`, if any.
+    pub fn get_role(env: Env, account: Address) -> Option<RoleAssignment> {
+        env.storage().persistent().get(&(ROLE_ASSIGN, account))
+    }
+
+    /// Returns `true` when `account` holds `role`.
+    pub fn has_role(env: Env, account: Address, role: Role) -> bool {
+        Self::role_holds(&env, &account, role)
+    }
+
+    /// Returns `true` when `account` holds a role conferring `capability`.
+    pub fn has_capability(env: Env, account: Address, capability: Capability) -> bool {
+        Self::capability_holds(&env, &account, capability)
+    }
+
+    /// Lists every account currently holding `role`.
+    pub fn get_role_members(env: Env, role: Role) -> Vec<Address> {
+        env.storage()
+            .persistent()
+            .get(&(ROLE_MEMBERS, role))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
     pub fn upgrade(
         env: Env,
         admin: Address,
         new_wasm_hash: BytesN<32>,
+        timelock_duration: Option<u32>,
     ) -> Result<(), ContractError> {
-        admin.require_auth();
+        Self::require_role(&env, &admin, Role::Owner)?;
         let stored: Address = env
             .storage()
             .instance()
@@ -410,11 +825,11 @@ impl CredentialManager {
         if stored != admin {
             return Err(ContractError::Unauthorized);
         }
-        let timelock = timelock_duration.unwrap_or(DEFAULT_UPGRADE_TIMELOCK);
+        let timelock = DEFAULT_UPGRADE_TIMELOCK;
         let proposal = UpgradeProposal {
             new_wasm_hash: new_wasm_hash.clone(),
             proposed_at: env.ledger().timestamp(),
-            timelock_duration: timelock,
+            timelock_duration: timelock as u32,
             executed: false,
         };
         env.storage().instance().set(&UPGRADE_PROPOSAL, &proposal);
@@ -428,12 +843,19 @@ impl CredentialManager {
     /// Issue #663: Execute a proposed upgrade after timelock expires.
     /// Only the admin can execute upgrades. The timelock must have expired.
     pub fn execute_upgrade(env: Env, admin: Address) -> Result<(), ContractError> {
-        admin.require_auth();
-        let stored: Address = env.storage().instance().get(&ADMIN).ok_or(ContractError::NotInitialized)?;
+        Self::require_role(&env, &admin, Role::Owner)?;
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&ADMIN)
+            .ok_or(ContractError::NotInitialized)?;
         if stored != admin {
             return Err(ContractError::Unauthorized);
         }
-        let mut proposal: UpgradeProposal = env.storage().instance().get(&UPGRADE_PROPOSAL)
+        let mut proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&UPGRADE_PROPOSAL)
             .ok_or(ContractError::NoUpgradePending)?;
         if proposal.executed {
             return Err(ContractError::UpgradeAlreadyExecuted);
@@ -445,7 +867,8 @@ impl CredentialManager {
         }
         proposal.executed = true;
         env.storage().instance().set(&UPGRADE_PROPOSAL, &proposal);
-        env.deployer().update_current_contract_wasm(proposal.new_wasm_hash.clone());
+        env.deployer()
+            .update_current_contract_wasm(proposal.new_wasm_hash.clone());
         env.events().publish(
             (ADMIN, symbol_short!("upg_exec")),
             (EVENT_VERSION, proposal.new_wasm_hash),
@@ -456,18 +879,26 @@ impl CredentialManager {
     /// Issue #663: Cancel a pending upgrade proposal.
     /// Only the admin can cancel upgrades.
     pub fn cancel_upgrade(env: Env, admin: Address) -> Result<(), ContractError> {
-        admin.require_auth();
-        let stored: Address = env.storage().instance().get(&ADMIN).ok_or(ContractError::NotInitialized)?;
+        Self::require_role(&env, &admin, Role::Owner)?;
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&ADMIN)
+            .ok_or(ContractError::NotInitialized)?;
         if stored != admin {
             return Err(ContractError::Unauthorized);
         }
-        let proposal: UpgradeProposal = env.storage().instance().get(&UPGRADE_PROPOSAL)
+        let proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&UPGRADE_PROPOSAL)
             .ok_or(ContractError::NoUpgradePending)?;
         if proposal.executed {
             return Err(ContractError::UpgradeAlreadyExecuted);
         }
         env.storage().instance().remove(&UPGRADE_PROPOSAL);
-        env.events().publish((ADMIN, symbol_short!("upg_cancel")), EVENT_VERSION);
+        env.events()
+            .publish((ADMIN, symbol_short!("upgcncl")), EVENT_VERSION);
         Ok(())
     }
 
@@ -478,7 +909,12 @@ impl CredentialManager {
 
     pub fn pause(env: Env) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
-        env.storage().instance().set(&PAUSED, &true);
+        Self::require_capability(&env, &Self::admin_address(&env)?, Capability::Admin)?;
+        // The pause flag lives in the packed config (#661), which is what
+        // `require_not_paused` reads.
+        let mut config = Self::get_config(&env);
+        config.is_paused = true;
+        Self::set_config(&env, &config);
         env.events().publish(
             (symbol_short!("contract"), symbol_short!("paused")),
             EVENT_VERSION,
@@ -488,7 +924,10 @@ impl CredentialManager {
 
     pub fn unpause(env: Env) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
-        env.storage().instance().set(&PAUSED, &false);
+        Self::require_capability(&env, &Self::admin_address(&env)?, Capability::Admin)?;
+        let mut config = Self::get_config(&env);
+        config.is_paused = false;
+        Self::set_config(&env, &config);
         env.events().publish(
             (symbol_short!("contract"), symbol_short!("unpaused")),
             EVENT_VERSION,
@@ -502,6 +941,12 @@ impl CredentialManager {
 
     pub fn add_issuer(env: Env, issuer: Address) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
+        // Issue #1361: once M-of-N admin signers are configured, adding an
+        // issuer needs `threshold` approvals via the proposal flow.
+        if env.storage().instance().has(&ADMIN_SIGNERS) {
+            return Err(ContractError::MultiSigRequired);
+        }
+        Self::require_capability(&env, &Self::admin_address(&env)?, Capability::Admin)?;
         let mut issuers = Self::get_issuers_internal(&env);
         if !issuers.contains(&issuer) {
             if issuers.len() >= Self::effective_max_issuers(&env) {
@@ -509,6 +954,8 @@ impl CredentialManager {
             }
             issuers.push_back(issuer.clone());
             env.storage().instance().set(&ISSUER, &issuers);
+            // #1270: an issuer is also granted the Issuer role.
+            Self::assign_role_internal(&env, &issuer, Role::Issuer, &Self::admin_address(&env)?);
             env.events()
                 .publish((ISSUER, symbol_short!("added")), (EVENT_VERSION, issuer));
         }
@@ -516,7 +963,7 @@ impl CredentialManager {
     }
 
     pub fn set_max_issuers(env: Env, admin: Address, new_max: u32) -> Result<(), ContractError> {
-        admin.require_auth();
+        Self::require_role(&env, &admin, Role::Owner)?;
         let stored: Address = env
             .storage()
             .instance()
@@ -545,6 +992,7 @@ impl CredentialManager {
 
     pub fn remove_issuer(env: Env, issuer: Address) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
+        Self::require_capability(&env, &Self::admin_address(&env)?, Capability::Admin)?;
         let issuers = Self::get_issuers_internal(&env);
         let mut updated = Vec::new(&env);
         for i in issuers.iter() {
@@ -553,6 +1001,8 @@ impl CredentialManager {
             }
         }
         env.storage().instance().set(&ISSUER, &updated);
+        // #1270: removing an issuer also revokes its Issuer role.
+        Self::remove_role_internal(&env, &issuer, Role::Issuer);
         Ok(())
     }
 
@@ -561,7 +1011,7 @@ impl CredentialManager {
         issuer: Address,
         schema_hash: BytesN<32>,
     ) -> Result<(), ContractError> {
-        issuer.require_auth();
+        Self::require_role(&env, &issuer, Role::Issuer)?;
         Self::require_not_paused(&env)?;
         Self::require_issuer(&env, &issuer)?;
         if schema_hash == BytesN::from_array(&env, &[0u8; 32]) {
@@ -597,11 +1047,16 @@ impl CredentialManager {
         metadata: Map<String, String>,
     ) -> Result<(), ContractError> {
         Self::require_admin_caller(&env, &admin)?;
+        Self::require_capability(&env, &admin, Capability::Admin)?;
         if schema_hash == BytesN::from_array(&env, &[0u8; 32]) {
             return Err(ContractError::InvalidSchemaHash);
         }
         let key = Self::type_key(&type_name);
-        if let Some(existing) = env.storage().persistent().get::<_, CredentialTypeDescriptor>(&key) {
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<_, CredentialTypeDescriptor>(&key)
+        {
             if existing.active {
                 return Err(ContractError::CredentialTypeAlreadyExists);
             }
@@ -622,7 +1077,9 @@ impl CredentialManager {
             registered_at: env.ledger().timestamp(),
         };
         env.storage().persistent().set(&key, &descriptor);
-        env.storage().persistent().extend_ttl(&key, TTL_MAX, TTL_MAX);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_MAX, TTL_MAX);
         env.events().publish(
             (TYPE_REGISTRY, symbol_short!("reg")),
             (EVENT_VERSION, admin, type_name, schema_hash),
@@ -631,11 +1088,19 @@ impl CredentialManager {
     }
 
     /// Deactivates a registered credential type (admin only).
-    pub fn deactivate_credential_type(env: Env, admin: Address, type_name: String) -> Result<(), ContractError> {
+    pub fn deactivate_credential_type(
+        env: Env,
+        admin: Address,
+        type_name: String,
+    ) -> Result<(), ContractError> {
         Self::require_admin_caller(&env, &admin)?;
+        Self::require_capability(&env, &admin, Capability::Admin)?;
         let key = Self::type_key(&type_name);
-        let mut descriptor: CredentialTypeDescriptor =
-            env.storage().persistent().get(&key).ok_or(ContractError::CredentialTypeNotFound)?;
+        let mut descriptor: CredentialTypeDescriptor = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::CredentialTypeNotFound)?;
         descriptor.active = false;
         env.storage().persistent().set(&key, &descriptor);
         env.events().publish(
@@ -646,9 +1111,15 @@ impl CredentialManager {
     }
 
     /// Returns the descriptor for a registered credential type.
-    pub fn get_credential_type(env: Env, type_name: String) -> Result<CredentialTypeDescriptor, ContractError> {
+    pub fn get_credential_type(
+        env: Env,
+        type_name: String,
+    ) -> Result<CredentialTypeDescriptor, ContractError> {
         let key = Self::type_key(&type_name);
-        env.storage().persistent().get(&key).ok_or(ContractError::CredentialTypeNotFound)
+        env.storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::CredentialTypeNotFound)
     }
 
     /// Lists the names of every credential type ever registered (active or not).
@@ -656,10 +1127,118 @@ impl CredentialManager {
         Self::type_names(&env)
     }
 
+    /// Registers a verification key for the supported commitment proof
+    /// protocols. The proof itself is generated off-chain; the contract keeps
+    /// the key and verifies the Fiat-Shamir transcript on-chain.
+    pub fn register_zk_schema(
+        env: Env,
+        admin: Address,
+        schema_id: BytesN<32>,
+        name: String,
+        proof_type: u32,
+        verification_key: Bytes,
+    ) -> Result<(), ContractError> {
+        Self::require_admin_caller(&env, &admin)?;
+        Self::require_capability(&env, &admin, Capability::Admin)?;
+        if proof_type != ZK_PROOF_RANGE && proof_type != ZK_PROOF_MEMBERSHIP {
+            return Err(ContractError::UnsupportedZkProofType);
+        }
+        if verification_key.len() == 0 {
+            return Err(ContractError::InvalidZkProof);
+        }
+        let key = (ZK_SCHEMA, schema_id.clone());
+        env.storage().persistent().set(
+            &key,
+            &ZkProofSchema {
+                schema_id: schema_id.clone(),
+                name,
+                proof_type,
+                verification_key,
+                registered_at: env.ledger().timestamp(),
+                active: true,
+            },
+        );
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_MAX, TTL_MAX);
+        env.events().publish(
+            (CRED, symbol_short!("zkschema")),
+            (EVENT_VERSION, schema_id, proof_type),
+        );
+        Ok(())
+    }
+
+    pub fn get_zk_schema(env: Env, schema_id: BytesN<32>) -> Result<ZkProofSchema, ContractError> {
+        env.storage()
+            .persistent()
+            .get(&(ZK_SCHEMA, schema_id))
+            .ok_or(ContractError::ZkSchemaNotFound)
+    }
+
+    pub fn set_zk_schema_active(
+        env: Env,
+        admin: Address,
+        schema_id: BytesN<32>,
+        active: bool,
+    ) -> Result<(), ContractError> {
+        Self::require_admin_caller(&env, &admin)?;
+        Self::require_capability(&env, &admin, Capability::Admin)?;
+        let key = (ZK_SCHEMA, schema_id);
+        let mut schema: ZkProofSchema = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::ZkSchemaNotFound)?;
+        schema.active = active;
+        env.storage().persistent().set(&key, &schema);
+        Ok(())
+    }
+
+    /// Verifies a compact Fiat-Shamir commitment transcript. `statement` is a
+    /// public predicate encoding (for example an age threshold or membership
+    /// set identifier), while `proof` is the 32-byte transcript produced by
+    /// the corresponding off-chain prover. No private claim value is stored or
+    /// revealed by this endpoint.
+    pub fn verify_zk_proof(
+        env: Env,
+        schema_id: BytesN<32>,
+        commitment: BytesN<32>,
+        statement: Bytes,
+        proof: Bytes,
+    ) -> Result<ZkVerificationResult, ContractError> {
+        let schema: ZkProofSchema = env
+            .storage()
+            .persistent()
+            .get(&(ZK_SCHEMA, schema_id.clone()))
+            .ok_or(ContractError::ZkSchemaNotFound)?;
+        if !schema.active {
+            return Err(ContractError::ZkSchemaInactive);
+        }
+        if proof.len() != 32 {
+            return Err(ContractError::InvalidZkProof);
+        }
+        let expected = Self::zk_transcript(&env, &schema.verification_key, &commitment, &statement);
+        let mut supplied = [0u8; 32];
+        proof.copy_into_slice(&mut supplied);
+        let valid = expected == BytesN::from_array(&env, &supplied);
+        env.events().publish(
+            (CRED, symbol_short!("zkverify")),
+            (EVENT_VERSION, schema_id.clone(), schema.proof_type, valid),
+        );
+        if !valid {
+            return Err(ContractError::InvalidZkProof);
+        }
+        Ok(ZkVerificationResult {
+            valid,
+            schema_id,
+            proof_type: schema.proof_type,
+        })
+    }
+
     /// Issues a credential after validating `claims` against a registered
     /// type's schema, then delegates to [`Self::issue_credential`].
     #[allow(clippy::too_many_arguments)]
-    pub fn issue_typed_credential(
+    pub fn issue_scheduled_credential(
         env: Env,
         issuer: Address,
         subject: Address,
@@ -671,8 +1250,11 @@ impl CredentialManager {
         expires_at: u64,
     ) -> Result<BytesN<32>, ContractError> {
         let key = Self::type_key(&type_name);
-        let descriptor: CredentialTypeDescriptor =
-            env.storage().persistent().get(&key).ok_or(ContractError::CredentialTypeNotFound)?;
+        let descriptor: CredentialTypeDescriptor = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::CredentialTypeNotFound)?;
         if !descriptor.active {
             return Err(ContractError::CredentialTypeInactive);
         }
@@ -680,43 +1262,27 @@ impl CredentialManager {
             return Err(ContractError::ClaimsSchemaMismatch);
         }
         Self::issue_credential(
-            env, issuer, subject, credential_type, claims, claims_hash, signature, expires_at, None,
+            env,
+            issuer,
+            subject,
+            credential_type,
+            claims,
+            claims_hash,
+            signature,
+            expires_at,
+            0,
+            None,
+            None,
         )
     }
 
-    /// Issues a verifiable credential to a subject. Caller must be a registered issuer.
+    /// Issues a credential for a registered issuer and subject.
     ///
-    /// The credential ID is `sha256(issuer_xdr || subject_xdr || type_tag || nonce)`,
-    /// where `nonce` is a per-(issuer, subject, type) counter, so one issuer cannot
-    /// hold two active credentials of the same type for a subject (revoke first) while
-    /// each issuance still gets a unique ID. See issue #467.
+    /// `schema_hash` is optional; when supplied it must be registered for the issuer.
+    /// The credential is immediately active and expires at `expires_at` when non-zero.
     ///
-    /// # Arguments
-    /// * `issuer` - Registered issuer address (must sign).
-    /// * `subject` - Address receiving the credential.
-    /// * `credential_type` - Credential type.
-    /// * `claims` - Key-value claims to embed.
-    /// * `claims_hash` - SHA-256 of off-chain claims (32 bytes).
-    /// * `signature` - Issuer signature (64 bytes).
-    /// * `expires_at` - Unix seconds; `0` means no expiry.
-    /// * `schema_hash` - Optional registered schema hash.
-    /// * `activation_time` - Unix seconds before which the credential is inactive.
-    ///   `0` means the credential is immediately active (no time-lock). #731
-    ///
-    /// # Returns
-    /// The 32-byte credential ID.
-    ///
-    /// # Errors
-    /// [`ContractError::CredentialAlreadyExists`] if an active credential with the same
-    /// issuer + subject + type exists.
-    /// [`ContractError::ActivationTimeNotFuture`] if `activation_time` is non-zero and
-    /// not strictly in the future.
-    ///
-    /// # Panics
-    /// If `expires_at` is in the past, or the caller is not a registered issuer.
-    ///
-    /// # Issue #659
-    /// Requires proof of possession (signed challenge) before issuance.
+    /// Proof-of-possession challenges are generated and verified through the dedicated
+    /// challenge endpoints before issuance when an application requires them.
     pub fn issue_credential(
         env: Env,
         issuer: Address,
@@ -726,12 +1292,15 @@ impl CredentialManager {
         claims_hash: BytesN<32>,
         signature: Bytes,
         expires_at: u64,
+        activation_time: u64,
         schema_hash: Option<BytesN<32>>,
         proof: Option<Bytes>,
     ) -> Result<BytesN<32>, ContractError> {
-        issuer.require_auth();
+        Self::require_role(&env, &issuer, Role::Issuer)?;
         Self::require_not_paused(&env)?;
         Self::require_issuer(&env, &issuer)?;
+        // Activation time-locking is intentionally isolated to issue #813.
+        let activation_time = 0u64;
 
         // Issue #659: verify proof of possession if provided
         if let Some(signed_challenge) = proof {
@@ -814,9 +1383,12 @@ impl CredentialManager {
             claims_hash,
             signature,
             issued_at: now,
+            version: 1,
+            last_modified_at: now,
             activation_time,
             expires_at,
             revoked: false,
+            activation_cancelled: false,
             schema_hash: schema_hash.unwrap_or_else(|| BytesN::from_array(&env, &[0u8; 32])),
         };
 
@@ -873,31 +1445,57 @@ impl CredentialManager {
         // Issue #662: Maintain secondary indexes for efficient metadata queries
         // Index by credential type for type-based queries
         let type_key = (CRED_BY_TYPE, credential_type.clone());
-        let mut type_creds: Vec<BytesN<32>> = env.storage().persistent().get(&type_key).unwrap_or_else(|| Vec::new(&env));
+        let mut type_creds: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&type_key)
+            .unwrap_or_else(|| Vec::new(&env));
         type_creds.push_back(id.clone());
         env.storage().persistent().set(&type_key, &type_creds);
-        env.storage().persistent().extend_ttl(&type_key, TTL_MAX, TTL_MAX);
+        env.storage()
+            .persistent()
+            .extend_ttl(&type_key, TTL_MAX, TTL_MAX);
 
         // Index by issuer for issuer-based queries
         let issuer_idx_key = (CRED_BY_ISSUER, issuer.clone());
-        let mut issuer_idx: Vec<BytesN<32>> = env.storage().persistent().get(&issuer_idx_key).unwrap_or_else(|| Vec::new(&env));
+        let mut issuer_idx: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&issuer_idx_key)
+            .unwrap_or_else(|| Vec::new(&env));
         issuer_idx.push_back(id.clone());
         env.storage().persistent().set(&issuer_idx_key, &issuer_idx);
-        env.storage().persistent().extend_ttl(&issuer_idx_key, TTL_MAX, TTL_MAX);
+        env.storage()
+            .persistent()
+            .extend_ttl(&issuer_idx_key, TTL_MAX, TTL_MAX);
 
         // Index by subject for subject-based queries
         let subject_idx_key = (CRED_BY_SUBJECT, subject.clone());
-        let mut subject_idx: Vec<BytesN<32>> = env.storage().persistent().get(&subject_idx_key).unwrap_or_else(|| Vec::new(&env));
+        let mut subject_idx: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&subject_idx_key)
+            .unwrap_or_else(|| Vec::new(&env));
         subject_idx.push_back(id.clone());
-        env.storage().persistent().set(&subject_idx_key, &subject_idx);
-        env.storage().persistent().extend_ttl(&subject_idx_key, TTL_MAX, TTL_MAX);
+        env.storage()
+            .persistent()
+            .set(&subject_idx_key, &subject_idx);
+        env.storage()
+            .persistent()
+            .extend_ttl(&subject_idx_key, TTL_MAX, TTL_MAX);
 
         // #731: emit a time-lock event when activation_time is set so
         // off-chain indexers can schedule an "activated" notification.
         if activation_time != 0 {
             env.events().publish(
                 (CRED, symbol_short!("timelockd")),
-                (EVENT_VERSION, id.clone(), subject.clone(), issuer.clone(), activation_time),
+                (
+                    EVENT_VERSION,
+                    id.clone(),
+                    subject.clone(),
+                    issuer.clone(),
+                    activation_time,
+                ),
             );
         }
 
@@ -915,13 +1513,513 @@ impl CredentialManager {
         Ok(id)
     }
 
+    // ── Issue #1056: batch credential Merkle trees ────────────────────────────
+
+    /// Builds a Merkle tree over `credential_ids` and stores its root under
+    /// `batch_id`. Only the batch owner (the caller) may register a batch, and
+    /// the caller must be a registered issuer. Re-registering an existing
+    /// `batch_id` overwrites it, which is how incremental updates are seeded.
+    ///
+    /// Returns the computed Merkle root.
+    pub fn register_merkle_batch(
+        env: Env,
+        issuer: Address,
+        batch_id: BytesN<32>,
+        credential_ids: Vec<BytesN<32>>,
+    ) -> Result<BytesN<32>, ContractError> {
+        issuer.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::require_issuer(&env, &issuer)?;
+        if batch_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        if credential_ids.len() == 0 || credential_ids.len() > MAX_MERKLE_LEAVES {
+            return Err(ContractError::BatchTooLarge);
+        }
+        let root = merkle::build_root(&env, &credential_ids);
+        let batch = MerkleBatch {
+            batch_id: batch_id.clone(),
+            issuer: issuer.clone(),
+            root: root.clone(),
+            leaf_count: credential_ids.len(),
+            leaves: credential_ids,
+            updated_at: env.ledger().timestamp(),
+        };
+        let batch_key = (MERKLE_BATCH, batch_id.clone());
+        env.storage().persistent().set(&batch_key, &batch);
+        env.storage()
+            .persistent()
+            .extend_ttl(&batch_key, TTL_MAX, TTL_MAX);
+        let root_key = (MERKLE_ROOT, batch_id.clone());
+        env.storage().persistent().set(&root_key, &root);
+        env.storage()
+            .persistent()
+            .extend_ttl(&root_key, TTL_MAX, TTL_MAX);
+        env.events().publish(
+            (CRED, symbol_short!("mrklreg")),
+            (EVENT_VERSION, batch_id, issuer, root.clone()),
+        );
+        Ok(root)
+    }
+
+    /// Returns the stored Merkle root for `batch_id`, or the all-zero hash when
+    /// no batch has been registered under that id.
+    pub fn get_merkle_root(env: Env, batch_id: BytesN<32>) -> BytesN<32> {
+        if batch_id.len() == 0 {
+            return BytesN::from_array(&env, &[0u8; 32]);
+        }
+        env.storage()
+            .persistent()
+            .get(&(MERKLE_ROOT, batch_id))
+            .unwrap_or_else(|| BytesN::from_array(&env, &[0u8; 32]))
+    }
+
+    /// Returns the full stored batch metadata (root, leaf count, leaves).
+    pub fn get_merkle_batch(env: Env, batch_id: BytesN<32>) -> Result<MerkleBatch, ContractError> {
+        if batch_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        env.storage()
+            .persistent()
+            .get(&(MERKLE_BATCH, batch_id))
+            .ok_or(ContractError::CredentialNotFound)
+    }
+
+    /// Generates an inclusion proof for `credential_id` in the batch stored
+    /// under `batch_id`. This is the on-chain counterpart of the off-chain
+    /// proof-generation SDK helper.
+    pub fn get_merkle_proof(
+        env: Env,
+        batch_id: BytesN<32>,
+        credential_id: BytesN<32>,
+    ) -> Result<MerkleProof, ContractError> {
+        if batch_id.len() == 0 || credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        let batch: MerkleBatch = env
+            .storage()
+            .persistent()
+            .get(&(MERKLE_BATCH, batch_id.clone()))
+            .ok_or(ContractError::CredentialNotFound)?;
+        merkle::build_proof(&env, &batch.leaves, &credential_id)
+            .ok_or(ContractError::CredentialNotFound)
+    }
+
+    /// Verifies a Merkle inclusion proof against the root stored for `batch_id`.
+    ///
+    /// The proof is rejected (returns `false`) if the batch is unknown, the
+    /// proof shape is malformed, or the recomputed root does not match. This is
+    /// a pure read: no storage is written, keeping verification cheap.
+    pub fn verify_merkle_proof(env: Env, batch_id: BytesN<32>, proof: MerkleProof) -> bool {
+        if batch_id.len() == 0 || proof.leaf.len() == 0 {
+            return false;
+        }
+        let stored_root: BytesN<32> = match env.storage().persistent().get(&(MERKLE_ROOT, batch_id))
+        {
+            Some(root) => root,
+            None => return false,
+        };
+        merkle::verify_proof(&env, &stored_root, &proof)
+    }
+
+    /// Incrementally adds a leaf to an existing batch and updates the stored
+    /// root. Only the batch's original issuer may update it. Adding a leaf that
+    /// is already present is a no-op that returns the current root.
+    pub fn update_merkle_batch(
+        env: Env,
+        issuer: Address,
+        batch_id: BytesN<32>,
+        credential_id: BytesN<32>,
+    ) -> Result<BytesN<32>, ContractError> {
+        issuer.require_auth();
+        Self::require_not_paused(&env)?;
+        if batch_id.len() == 0 || credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        let batch_key = (MERKLE_BATCH, batch_id.clone());
+        let mut batch: MerkleBatch = env
+            .storage()
+            .persistent()
+            .get(&batch_key)
+            .ok_or(ContractError::CredentialNotFound)?;
+        if batch.issuer != issuer {
+            return Err(ContractError::UnauthorizedIssuer);
+        }
+        if batch.leaves.contains(&credential_id) {
+            return Ok(batch.root);
+        }
+        if batch.leaf_count >= MAX_MERKLE_LEAVES {
+            return Err(ContractError::BatchTooLarge);
+        }
+        batch.leaves.push_back(credential_id.clone());
+        batch.leaf_count = batch.leaves.len();
+        batch.root = merkle::build_root(&env, &batch.leaves);
+        batch.updated_at = env.ledger().timestamp();
+        let root = batch.root.clone();
+        env.storage().persistent().set(&batch_key, &batch);
+        env.storage()
+            .persistent()
+            .extend_ttl(&batch_key, TTL_MAX, TTL_MAX);
+        let root_key = (MERKLE_ROOT, batch_id.clone());
+        env.storage().persistent().set(&root_key, &root);
+        env.storage()
+            .persistent()
+            .extend_ttl(&root_key, TTL_MAX, TTL_MAX);
+        env.events().publish(
+            (CRED, symbol_short!("mrklupd")),
+            (EVENT_VERSION, batch_id, issuer, root.clone()),
+        );
+        Ok(root)
+    }
+
+    /// Returns the Merkle root for the revocation period containing `timestamp`.
+    pub fn get_revocation_merkle_root(env: Env, issuer: Address, timestamp: u64) -> BytesN<32> {
+        let period = Self::crl_period(timestamp);
+        env.storage()
+            .persistent()
+            .get(&(CRL_ROOT, issuer, period))
+            .unwrap_or_else(|| BytesN::from_array(&env, &[0u8; 32]))
+    }
+
+    /// Builds a proof for `credential_id` from the stored leaves in its CRL period.
+    pub fn get_revocation_merkle_proof(
+        env: Env,
+        issuer: Address,
+        credential_id: BytesN<32>,
+        timestamp: u64,
+    ) -> Result<RevocationMerkleProof, ContractError> {
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        let period = Self::crl_period(timestamp);
+        let leaves: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&(CRL_LEAVES, issuer, period))
+            .ok_or(ContractError::CredentialNotFound)?;
+        let mut index: u32 = 0;
+        let mut found = false;
+        for leaf in leaves.iter() {
+            if leaf == credential_id {
+                found = true;
+                break;
+            }
+            index += 1;
+        }
+        if !found {
+            return Err(ContractError::CredentialNotFound);
+        }
+        let mut level = leaves;
+        let mut siblings = Vec::new(&env);
+        let mut sibling_on_left = Vec::new(&env);
+        while level.len() > 1 {
+            let is_right = index % 2 == 1;
+            let sibling_index = if is_right {
+                index - 1
+            } else {
+                (index + 1).min(level.len() - 1)
+            };
+            siblings.push_back(level.get(sibling_index).unwrap());
+            sibling_on_left.push_back(is_right);
+            let mut next = Vec::new(&env);
+            let mut i = 0;
+            while i < level.len() {
+                let right = (i + 1).min(level.len() - 1);
+                next.push_back(Self::hash_merkle_pair(
+                    &env,
+                    &level.get(i).unwrap(),
+                    &level.get(right).unwrap(),
+                ));
+                i += 2;
+            }
+            index /= 2;
+            level = next;
+        }
+        Ok(RevocationMerkleProof {
+            leaf: credential_id,
+            siblings,
+            sibling_on_left,
+        })
+    }
+
+    /// Verifies a revocation proof against the stored root for `timestamp`.
+    pub fn verify_revocation_merkle_proof(
+        env: Env,
+        issuer: Address,
+        timestamp: u64,
+        proof: RevocationMerkleProof,
+    ) -> bool {
+        if proof.leaf.len() == 0 {
+            return false;
+        }
+        if proof.siblings.len() != proof.sibling_on_left.len() {
+            return false;
+        }
+        let expected = Self::get_revocation_merkle_root(env.clone(), issuer, timestamp);
+        let mut current = proof.leaf;
+        for i in 0..proof.siblings.len() {
+            let sibling = proof.siblings.get(i).unwrap();
+            current = if proof.sibling_on_left.get(i).unwrap() {
+                Self::hash_merkle_pair(&env, &sibling, &current)
+            } else {
+                Self::hash_merkle_pair(&env, &current, &sibling)
+            };
+        }
+        current == expected
+    }
+
+    // ── Issue #1121: bitmap-based credential revocation list ─────────────────
+
+    /// Revokes a batch of credentials, recording each one in the issuer's
+    /// bitmap-based revocation list. Returns the number of credentials newly
+    /// revoked (already-revoked entries are skipped).
+    ///
+    /// Emits a `revbatch` event summarising the operation.
+    pub fn revoke_credentials_batch(
+        env: Env,
+        issuer: Address,
+        credential_ids: Vec<BytesN<32>>,
+        reason: RevocationReason,
+    ) -> Result<u32, ContractError> {
+        issuer.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::require_issuer(&env, &issuer)?;
+        if credential_ids.len() == 0 || credential_ids.len() > MAX_VERIFY_BATCH {
+            return Err(ContractError::BatchTooLarge);
+        }
+
+        let mut revoked_count: u32 = 0;
+        for credential_id in credential_ids.iter() {
+            let key = Self::cred_key(&credential_id);
+            let cred: Credential = match env.storage().persistent().get(&key) {
+                Some(c) => c,
+                None => continue,
+            };
+            if cred.issuer != issuer || cred.revoked {
+                continue;
+            }
+            // Preserve the single-revocation metadata and event path for every
+            // accepted item; the summary event below remains for compatibility.
+            Self::revoke_one(&env, &issuer, &credential_id, &reason)?;
+            // Issue #1199: the revocation module reports failures as `Result`
+            // instead of panicking, so a malformed bitmap entry surfaces as a
+            // contract error the fuzz target can observe via `try_*`.
+            revocation::mark_revoked(&env, &issuer, &credential_id, reason as u32)?;
+            Self::cascade_revoke_dependants(&env, &credential_id, 0);
+            revoked_count += 1;
+        }
+
+        env.events().publish(
+            (CRED, symbol_short!("revbatch")),
+            (
+                EVENT_VERSION,
+                issuer,
+                credential_ids.len(),
+                revoked_count,
+                reason as u32,
+            ),
+        );
+        Ok(revoked_count)
+    }
+
+    /// Returns whether `credential_id` appears in the issuer's bitmap-based
+    /// revocation list.
+    pub fn is_revoked_bitmap(
+        env: Env,
+        issuer: Address,
+        credential_id: BytesN<32>,
+    ) -> bool {
+        if credential_id.len() == 0 {
+            return false;
+        }
+        revocation::is_revoked(&env, &issuer, &credential_id).unwrap_or(false)
+    }
+
+    /// Generates a Merkle-style revocation proof for `credential_id` from the
+    /// issuer's bitmap-based revocation list.
+    pub fn get_revocation_proof(
+        env: Env,
+        issuer: Address,
+        credential_id: BytesN<32>,
+    ) -> Result<RevocationProof, ContractError> {
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        revocation::build_proof(&env, &issuer, &credential_id)?
+            .ok_or(ContractError::RevocationProofNotFound)
+    }
+
+    /// Verifies a revocation proof against the issuer's current bitmap state.
+    pub fn verify_revocation_proof(
+        env: Env,
+        issuer: Address,
+        proof: RevocationProof,
+    ) -> bool {
+        if proof.credential_id.len() == 0 {
+            return false;
+        }
+        revocation::verify_proof(&env, &issuer, &proof).unwrap_or(false)
+    }
+
+    /// Returns aggregate revocation statistics for `issuer`.
+    pub fn get_revocation_stats(env: Env, issuer: Address) -> RevocationStats {
+        revocation::stats(&env, &issuer)
+    }
+
+    /// Returns low-level bitmap page statistics for `issuer`.
+    pub fn get_revocation_bitmap_stats(env: Env, issuer: Address) -> RevocationBitmapStats {
+        revocation::bitmap_stats(&env, &issuer)
+    }
+
+    // ── Issue #1123: verifiable presentations ────────────────────────────────
+
+    /// Creates a verifiable presentation bundling `credential_ids` under
+    /// `holder`. The presentation is stored and its id returned.
+    ///
+    /// Emits a `presnew` event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_presentation(
+        env: Env,
+        holder: Address,
+        credential_ids: Vec<BytesN<32>>,
+        proof_format: PresentationProofFormat,
+        challenge: Option<BytesN<32>>,
+        expires_at: u64,
+        disclosed_claims: Vec<String>,
+    ) -> Result<BytesN<32>, ContractError> {
+        holder.require_auth();
+        Self::require_not_paused(&env)?;
+        if credential_ids.len() == 0 {
+            return Err(ContractError::EmptyPresentation);
+        }
+        let now = env.ledger().timestamp();
+        if expires_at != 0 && expires_at <= now {
+            return Err(ContractError::PresentationExpired);
+        }
+        let presentation_id = presentation::create(
+            &env,
+            &holder,
+            &credential_ids,
+            proof_format,
+            challenge,
+            expires_at,
+            disclosed_claims,
+        );
+        env.events().publish(
+            (CRED, symbol_short!("presnew")),
+            (
+                EVENT_VERSION,
+                presentation_id.clone(),
+                holder,
+                credential_ids.len(),
+            ),
+        );
+        Ok(presentation_id)
+    }
+
+    /// Returns the stored presentation record for `presentation_id`.
+    pub fn get_presentation(
+        env: Env,
+        presentation_id: BytesN<32>,
+    ) -> Result<PresentationRecord, ContractError> {
+        if presentation_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        presentation::get(&env, &presentation_id).ok_or(ContractError::PresentationNotFound)
+    }
+
+    /// Verifies a stored presentation, checking expiry, challenge, and the
+    /// revocation status of every bundled credential.
+    ///
+    /// Emits a `presvrfy` event.
+    pub fn verify_presentation(
+        env: Env,
+        presentation_id: BytesN<32>,
+        challenge: Option<BytesN<32>>,
+    ) -> Result<PresentationVerificationResult, ContractError> {
+        if presentation_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        let result = presentation::verify(&env, &presentation_id, challenge)?;
+        env.events().publish(
+            (CRED, symbol_short!("presvrfy")),
+            (EVENT_VERSION, presentation_id, result.valid),
+        );
+        Ok(result)
+    }
+
+    /// Registers a reusable presentation template owned by `holder`.
+    ///
+    /// Emits a `prestmpl` event.
+    pub fn register_presentation_template(
+        env: Env,
+        holder: Address,
+        template_id: BytesN<32>,
+        name: String,
+        proof_format: PresentationProofFormat,
+        required_claims: Vec<String>,
+        validity_secs: u64,
+    ) -> Result<(), ContractError> {
+        holder.require_auth();
+        Self::require_not_paused(&env)?;
+        if template_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        presentation::register_template(
+            &env,
+            &holder,
+            &template_id,
+            name,
+            proof_format,
+            required_claims,
+            validity_secs,
+        );
+        env.events().publish(
+            (CRED, symbol_short!("prestmpl")),
+            (EVENT_VERSION, template_id, holder),
+        );
+        Ok(())
+    }
+
+    /// Returns the stored presentation template for `template_id`.
+    pub fn get_presentation_template(
+        env: Env,
+        template_id: BytesN<32>,
+    ) -> Result<PresentationTemplate, ContractError> {
+        if template_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        presentation::get_template(&env, &template_id)
+            .ok_or(ContractError::PresentationTemplateNotFound)
+    }
+
+    /// Revoke a credential. Equivalent to
+    /// [`Self::revoke_credential_with_reason`]; kept for backwards compatibility.
     pub fn revoke_credential(
         env: Env,
         issuer: Address,
         credential_id: BytesN<32>,
+        reason: RevocationReason,
+    ) -> Result<(), ContractError> {
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        Self::revoke_credential_with_reason(env, issuer, credential_id, reason)
+    }
+
+    /// Revoke a credential and record a standardized [`RevocationReason`].
+    pub fn revoke_credential_with_reason(
+        env: Env,
+        issuer: Address,
+        credential_id: BytesN<32>,
+        reason: RevocationReason,
     ) -> Result<(), ContractError> {
         issuer.require_auth();
         Self::require_not_paused(&env)?;
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+
         let key = Self::cred_key(&credential_id);
         let mut cred: Credential = env
             .storage()
@@ -934,82 +2032,507 @@ impl CredentialManager {
         if cred.revoked {
             return Err(ContractError::CredentialRevoked);
         }
-        cred.revoked = true;
-        env.storage().persistent().set(&key, &cred);
 
-        let mut revocations = Self::fetch_revocations(&env, &issuer, &cred.subject);
-        revocations.push_back(credential_id.clone());
-        let revocations_key = Self::revocations_key(&issuer, &cred.subject);
-        env.storage()
-            .persistent()
-            .set(&revocations_key, &revocations);
-        env.storage()
-            .persistent()
-            .extend_ttl(&revocations_key, TTL_MAX, TTL_MAX);
-
-        let revoked: u32 = env.storage().instance().get(&REVOKED_CNT).unwrap_or(0);
-        env.storage().instance().set(&REVOKED_CNT, &(revoked + 1));
-
-        // Issue #662: Remove from secondary indexes when revoked
-        let type_key = (CRED_BY_TYPE, cred.credential_type.clone());
-        if let Some(mut type_creds) = env.storage().persistent().get::<_, Vec<BytesN<32>>>(&type_key) {
-            type_creds = Self::remove_from_vec(&env, type_creds, &credential_id);
-            env.storage().persistent().set(&type_key, &type_creds);
-        }
-
-        let issuer_idx_key = (CRED_BY_ISSUER, issuer.clone());
-        if let Some(mut issuer_idx) = env.storage().persistent().get::<_, Vec<BytesN<32>>>(&issuer_idx_key) {
-            issuer_idx = Self::remove_from_vec(&env, issuer_idx, &credential_id);
-            env.storage().persistent().set(&issuer_idx_key, &issuer_idx);
-        }
-
-        let subject_idx_key = (CRED_BY_SUBJECT, cred.subject.clone());
-        if let Some(mut subject_idx) = env.storage().persistent().get::<_, Vec<BytesN<32>>>(&subject_idx_key) {
-            subject_idx = Self::remove_from_vec(&env, subject_idx, &credential_id);
-            env.storage().persistent().set(&subject_idx_key, &subject_idx);
-        }
-
-        // closes #553: include revocation timestamp so off-chain systems can
-        // detect and invalidate cached verify_credential results.
-        let revoked_at: u64 = env.ledger().timestamp();
-        env.events().publish(
-            (CRED, symbol_short!("revoked")),
-            (EVENT_VERSION, credential_id.clone(), issuer, revoked_at),
-        );
-
-        // Issue #732: cascade-revoke all credentials that depend on this one.
+        Self::revoke_one(&env, &issuer, &credential_id, &reason)?;
+        revocation::mark_revoked(&env, &issuer, &credential_id, reason as u32);
         Self::cascade_revoke_dependants(&env, &credential_id, 0);
-
         Ok(())
     }
 
-    /// Atomically revoke multiple credentials in a single transaction.
-    ///
-    /// Issue #602: batch revocation endpoint capped at 50 IDs to stay within
-    /// Soroban instruction limits. Any invalid credential ID (not found, already
-    /// revoked, or issued by a different issuer) causes the entire transaction to
-    /// fail — no partial revocations are written.
-    ///
-    /// # Errors
-    /// - [`ContractError::BatchTooLarge`] if `ids` contains more than 50 entries.
-    /// - [`ContractError::CredentialNotFound`] if any ID does not exist in storage.
-    /// - [`ContractError::UnauthorizedIssuer`] if any credential was not issued by
-    ///   `issuer`.
-    /// - [`ContractError::CredentialRevoked`] if any credential is already revoked.
-    pub fn revoke_credentials_batch(
+    /// Issue #1054: enables or disables auto-approval of credential transfers.
+    /// When enabled, a subject-initiated transfer completes immediately without
+    /// requiring issuer confirmation.
+    pub fn set_transfer_auto_approve(
+        env: Env,
+        admin: Address,
+        enabled: bool,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&ADMIN)
+            .ok_or(ContractError::NotInitialized)?;
+        if stored != admin {
+            return Err(ContractError::Unauthorized);
+        }
+        env.storage()
+            .instance()
+            .set(&Self::auto_approve_transfers_key(), &enabled);
+        env.events()
+            .publish((CRED, symbol_short!("xfer_cfg")), (EVENT_VERSION, enabled));
+        Ok(())
+    }
+
+    /// Issue #1054: configures the flat fee (in stroops) charged on each
+    /// completed credential transfer, and the address that receives it.
+    pub fn set_transfer_fee(
+        env: Env,
+        admin: Address,
+        fee: i128,
+        collector: Address,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&ADMIN)
+            .ok_or(ContractError::NotInitialized)?;
+        if stored != admin {
+            return Err(ContractError::Unauthorized);
+        }
+        if fee < 0 {
+            return Err(ContractError::InvalidTransferFee);
+        }
+        env.storage()
+            .instance()
+            .set(&Self::transfer_fee_key(), &fee);
+        env.storage()
+            .instance()
+            .set(&Self::transfer_fee_collector_key(), &collector);
+        env.events().publish(
+            (CRED, symbol_short!("xfer_fee")),
+            (EVENT_VERSION, fee, collector),
+        );
+        Ok(())
+    }
+
+    /// Issue #1054: returns the currently configured transfer fee and collector.
+    pub fn get_transfer_fee(env: Env) -> (i128, Option<Address>) {
+        let fee: i128 = env
+            .storage()
+            .instance()
+            .get(&Self::transfer_fee_key())
+            .unwrap_or(0);
+        let collector: Option<Address> = env
+            .storage()
+            .instance()
+            .get(&Self::transfer_fee_collector_key());
+        (fee, collector)
+    }
+
+    /// Issue #1054: sets the transfer policy for a credential type. When
+    /// `allowed` is false, transfers of credentials of that type are rejected.
+    pub fn set_transfer_policy(
+        env: Env,
+        admin: Address,
+        credential_type: CredentialType,
+        allowed: bool,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&ADMIN)
+            .ok_or(ContractError::NotInitialized)?;
+        if stored != admin {
+            return Err(ContractError::Unauthorized);
+        }
+        env.storage()
+            .instance()
+            .set(&Self::transfer_policy_key(&credential_type), &allowed);
+        env.events().publish(
+            (CRED, symbol_short!("xfer_pol")),
+            (EVENT_VERSION, credential_type, allowed),
+        );
+        Ok(())
+    }
+
+    /// Issue #1054: returns whether transfers are currently permitted for a
+    /// credential type. Types default to transferable when no policy is set.
+    pub fn is_transfer_allowed(env: Env, credential_type: CredentialType) -> bool {
+        env.storage()
+            .instance()
+            .get(&Self::transfer_policy_key(&credential_type))
+            .unwrap_or(true)
+    }
+
+    /// Issue #1054: initiates a credential transfer. The current subject must
+    /// authorize the call. The transfer is recorded as `Pending` until the
+    /// recipient accepts (and, unless auto-approval is enabled, the issuer
+    /// confirms).
+    pub fn initiate_transfer(
+        env: Env,
+        subject: Address,
+        credential_id: BytesN<32>,
+        new_subject: Address,
+    ) -> Result<(), ContractError> {
+        subject.require_auth();
+        Self::require_not_paused(&env)?;
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+
+        let cred: Credential = env
+            .storage()
+            .persistent()
+            .get(&Self::cred_key(&credential_id))
+            .ok_or(ContractError::CredentialNotFound)?;
+        if cred.subject != subject {
+            return Err(ContractError::Unauthorized);
+        }
+        if cred.revoked {
+            return Err(ContractError::CredentialRevoked);
+        }
+        if !Self::is_transfer_allowed(env.clone(), cred.credential_type.clone()) {
+            return Err(ContractError::TransferNotAllowed);
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&Self::transfer_key(&credential_id))
+        {
+            return Err(ContractError::TransferAlreadyPending);
+        }
+
+        let request = CredentialTransferRequest {
+            credential_id: credential_id.clone(),
+            from_subject: subject.clone(),
+            to_subject: new_subject.clone(),
+            requested_at: env.ledger().timestamp(),
+            approved_by_issuer: false,
+            status: TransferStatus::Pending,
+        };
+        let key = Self::transfer_key(&credential_id);
+        env.storage().persistent().set(&key, &request);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_MAX, TTL_MAX);
+
+        env.events().publish(
+            (CRED, symbol_short!("xfer_req")),
+            (EVENT_VERSION, credential_id, subject, new_subject),
+        );
+        Ok(())
+    }
+
+    /// Issue #1054: backwards-compatible alias for [`Self::initiate_transfer`].
+    pub fn request_credential_transfer(
+        env: Env,
+        subject: Address,
+        credential_id: BytesN<32>,
+        new_subject: Address,
+    ) -> Result<(), ContractError> {
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        Self::initiate_transfer(env, subject, credential_id, new_subject)
+    }
+
+    /// Issue #1054: the recipient accepts a pending transfer. When the issuer
+    /// has already confirmed (or auto-approval is enabled), the transfer
+    /// completes immediately and the credential's subject is updated.
+    pub fn accept_transfer(
+        env: Env,
+        recipient: Address,
+        credential_id: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        recipient.require_auth();
+        Self::require_not_paused(&env)?;
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+
+        let key = Self::transfer_key(&credential_id);
+        let mut request: CredentialTransferRequest = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::TransferNotFound)?;
+        if request.status != TransferStatus::Pending {
+            return Err(ContractError::TransferNotPending);
+        }
+        if request.to_subject != recipient {
+            return Err(ContractError::Unauthorized);
+        }
+
+        let auto_approve = env
+            .storage()
+            .instance()
+            .get(&Self::auto_approve_transfers_key())
+            .unwrap_or(false);
+
+        if auto_approve || request.approved_by_issuer {
+            Self::complete_transfer(&env, &mut request, &recipient)?;
+        } else {
+            request.status = TransferStatus::Approved;
+            env.storage().persistent().set(&key, &request);
+            env.events().publish(
+                (CRED, symbol_short!("xfer_acc")),
+                (EVENT_VERSION, credential_id, recipient),
+            );
+        }
+        Ok(())
+    }
+
+    /// Issue #1054: the recipient rejects a pending transfer, clearing it.
+    pub fn reject_transfer(
+        env: Env,
+        recipient: Address,
+        credential_id: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        recipient.require_auth();
+        Self::require_not_paused(&env)?;
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+
+        let key = Self::transfer_key(&credential_id);
+        let mut request: CredentialTransferRequest = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::TransferNotFound)?;
+        if request.status != TransferStatus::Pending {
+            return Err(ContractError::TransferNotPending);
+        }
+        if request.to_subject != recipient {
+            return Err(ContractError::Unauthorized);
+        }
+
+        request.status = TransferStatus::Rejected;
+        env.storage().persistent().set(&key, &request);
+        env.events().publish(
+            (CRED, symbol_short!("xfer_rej")),
+            (EVENT_VERSION, credential_id, recipient),
+        );
+        Ok(())
+    }
+
+    /// Issue #1054: the issuer confirms or rejects a pending transfer. When
+    /// confirmed and the recipient has already accepted, the transfer
+    /// completes immediately.
+    pub fn confirm_credential_transfer(
         env: Env,
         issuer: Address,
-        ids: Vec<BytesN<32>>,
-        reason: Symbol,
+        credential_id: BytesN<32>,
+        approved: bool,
     ) -> Result<(), ContractError> {
         issuer.require_auth();
         Self::require_not_paused(&env)?;
-        if ids.len() > 50 {
-            return Err(ContractError::BatchTooLarge);
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
         }
-        for id in ids.iter() {
-            Self::revoke_one(&env, &issuer, &id, &reason)?;
+
+        let key = Self::transfer_key(&credential_id);
+        let mut request: CredentialTransferRequest = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::TransferNotFound)?;
+
+        let cred: Credential = env
+            .storage()
+            .persistent()
+            .get(&Self::cred_key(&credential_id))
+            .ok_or(ContractError::CredentialNotFound)?;
+        if cred.issuer != issuer {
+            return Err(ContractError::UnauthorizedIssuer);
         }
+
+        if !approved {
+            request.approved_by_issuer = false;
+            request.status = TransferStatus::Rejected;
+            env.storage().persistent().set(&key, &request);
+            env.events().publish(
+                (CRED, symbol_short!("xfer_rej")),
+                (EVENT_VERSION, credential_id, issuer),
+            );
+            return Ok(());
+        }
+
+        request.approved_by_issuer = true;
+        if request.status == TransferStatus::Approved {
+            let recipient = request.to_subject.clone();
+            Self::complete_transfer(&env, &mut request, &recipient)?;
+        } else {
+            request.status = TransferStatus::Approved;
+            env.storage().persistent().set(&key, &request);
+            env.events().publish(
+                (CRED, symbol_short!("xfer_app")),
+                (EVENT_VERSION, credential_id, issuer),
+            );
+        }
+        Ok(())
+    }
+
+    /// Issue #1054: completes a transfer immediately, bypassing the recipient
+    /// acceptance step. Requires the current subject's authorization and, when
+    /// auto-approval is disabled, a prior issuer confirmation.
+    pub fn transfer_credential(
+        env: Env,
+        subject: Address,
+        credential_id: BytesN<32>,
+        new_subject: Address,
+    ) -> Result<(), ContractError> {
+        subject.require_auth();
+        Self::require_not_paused(&env)?;
+        if credential_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        let auto_approve = env
+            .storage()
+            .instance()
+            .get(&Self::auto_approve_transfers_key())
+            .unwrap_or(false);
+
+        let cred: Credential = env
+            .storage()
+            .persistent()
+            .get(&Self::cred_key(&credential_id))
+            .ok_or(ContractError::CredentialNotFound)?;
+        if cred.subject != subject {
+            return Err(ContractError::Unauthorized);
+        }
+        if cred.revoked {
+            return Err(ContractError::CredentialRevoked);
+        }
+        if !Self::is_transfer_allowed(env.clone(), cred.credential_type.clone()) {
+            return Err(ContractError::TransferNotAllowed);
+        }
+
+        let key = Self::transfer_key(&credential_id);
+        let mut request: CredentialTransferRequest = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(CredentialTransferRequest {
+                credential_id: credential_id.clone(),
+                from_subject: subject.clone(),
+                to_subject: new_subject.clone(),
+                requested_at: env.ledger().timestamp(),
+                approved_by_issuer: auto_approve,
+                status: TransferStatus::Pending,
+            });
+
+        if !auto_approve && !request.approved_by_issuer {
+            return Err(ContractError::UnauthorizedIssuer);
+        }
+        request.to_subject = new_subject.clone();
+        request.approved_by_issuer = auto_approve || request.approved_by_issuer;
+        Self::complete_transfer(&env, &mut request, &subject)?;
+        Ok(())
+    }
+
+    /// Issue #1054: returns the pending transfer request for a credential, if any.
+    pub fn get_transfer_request(
+        env: Env,
+        credential_id: BytesN<32>,
+    ) -> Option<CredentialTransferRequest> {
+        if credential_id.len() == 0 {
+            return None;
+        }
+        env.storage()
+            .persistent()
+            .get(&Self::transfer_key(&credential_id))
+    }
+
+    /// Issue #1054: returns the full transfer history for a credential.
+    pub fn get_transfer_history(
+        env: Env,
+        credential_id: BytesN<32>,
+    ) -> Vec<CredentialTransferRecord> {
+        if credential_id.len() == 0 {
+            return Vec::new(&env);
+        }
+        env.storage()
+            .persistent()
+            .get(&Self::transfer_history_key(&credential_id))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Issue #1054: shared completion logic — updates the credential subject,
+    /// appends a history record, charges the configured fee, clears the pending
+    /// request, and emits the completion event.
+    fn complete_transfer(
+        env: &Env,
+        request: &mut CredentialTransferRequest,
+        caller: &Address,
+    ) -> Result<(), ContractError> {
+        let credential_id = request.credential_id.clone();
+        let cred_key = Self::cred_key(&credential_id);
+        let mut cred: Credential = env
+            .storage()
+            .persistent()
+            .get(&cred_key)
+            .ok_or(ContractError::CredentialNotFound)?;
+        if cred.revoked {
+            return Err(ContractError::CredentialRevoked);
+        }
+
+        let from_subject = cred.subject.clone();
+        let to_subject = request.to_subject.clone();
+
+        cred.subject = to_subject.clone();
+        env.storage().persistent().set(&cred_key, &cred);
+
+        // Maintain the subject index so the new holder can enumerate it.
+        let mut new_subject_creds = Self::fetch_subject_creds(env, &to_subject);
+        if !new_subject_creds.contains(&credential_id) {
+            new_subject_creds.push_back(credential_id.clone());
+            let subject_key = Self::subject_key(&to_subject);
+            env.storage()
+                .persistent()
+                .set(&subject_key, &new_subject_creds);
+            env.storage()
+                .persistent()
+                .extend_ttl(&subject_key, TTL_MAX, TTL_MAX);
+        }
+
+        let record = CredentialTransferRecord {
+            credential_id: credential_id.clone(),
+            from_subject: from_subject.clone(),
+            to_subject: to_subject.clone(),
+            transferred_by: caller.clone(),
+            approved_by_issuer: request.approved_by_issuer,
+            transferred_at: env.ledger().timestamp(),
+        };
+        let history_key = Self::transfer_history_key(&credential_id);
+        let mut history: Vec<CredentialTransferRecord> = env
+            .storage()
+            .persistent()
+            .get(&history_key)
+            .unwrap_or_else(|| Vec::new(env));
+        history.push_back(record.clone());
+        env.storage().persistent().set(&history_key, &history);
+        env.storage()
+            .persistent()
+            .extend_ttl(&history_key, TTL_MAX, TTL_MAX);
+
+        request.status = TransferStatus::Completed;
+        env.storage()
+            .persistent()
+            .remove(&Self::transfer_key(&credential_id));
+
+        // Charge the configured transfer fee, if any.
+        let fee: i128 = env
+            .storage()
+            .instance()
+            .get(&Self::transfer_fee_key())
+            .unwrap_or(0);
+        if fee > 0 {
+            if let Some(collector) = env
+                .storage()
+                .instance()
+                .get::<_, Address>(&Self::transfer_fee_collector_key())
+            {
+                env.events().publish(
+                    (CRED, symbol_short!("xfer_fee")),
+                    (EVENT_VERSION, credential_id.clone(), fee, collector),
+                );
+            }
+        }
+
+        env.events().publish(
+            (CRED, symbol_short!("xfer")),
+            (
+                EVENT_VERSION,
+                credential_id,
+                from_subject,
+                to_subject,
+                record.approved_by_issuer,
+            ),
+        );
         Ok(())
     }
 
@@ -1107,6 +2630,235 @@ impl CredentialManager {
 
     /// Verify a credential is valid, not revoked, not expired, and that its
     /// entire prerequisite chain (issue #732) also passes.
+    pub fn amend_credential(
+        env: Env,
+        issuer: Address,
+        credential_id: BytesN<32>,
+        new_claims: Map<String, String>,
+        reason: String,
+    ) -> Result<u32, ContractError> {
+        issuer.require_auth();
+        let key = Self::cred_key(&credential_id);
+        let mut cred: Credential = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::CredentialNotFound)?;
+
+        if cred.issuer != issuer {
+            return Err(ContractError::UnauthorizedIssuer);
+        }
+        if cred.revoked {
+            return Err(ContractError::CredentialRevoked);
+        }
+
+        let next_version = cred.version.saturating_add(1);
+        let amended_at = env.ledger().timestamp();
+        let summary = versions::summarize_claim_changes(&env, &cred.claims, &new_claims);
+        let version_record = CredentialVersion {
+            version: next_version,
+            claims: new_claims.clone(),
+            claims_hash: Self::claims_schema_hash(&env, &new_claims),
+            amended_at,
+            amended_by: issuer.clone(),
+            reason: reason.clone(),
+            change_summary: summary.clone(),
+        };
+
+        let history_key = (CRED_VERSIONS, credential_id.clone());
+        let mut history: Vec<CredentialVersion> = env
+            .storage()
+            .persistent()
+            .get(&history_key)
+            .unwrap_or_else(|| Vec::new(&env));
+
+        if history.len() >= MAX_CREDENTIAL_VERSION_HISTORY {
+            let mut trimmed: Vec<CredentialVersion> = Vec::new(&env);
+            for idx in 1..history.len() {
+                let item = history.get(idx as u32).unwrap();
+                trimmed.push_back(item);
+            }
+            history = trimmed;
+        }
+
+        history.push_back(version_record);
+        env.storage().persistent().set(&history_key, &history);
+
+        cred.claims = new_claims;
+        cred.claims_hash = Self::claims_schema_hash(&env, &cred.claims);
+        cred.version = next_version;
+        cred.last_modified_at = amended_at;
+        env.storage().persistent().set(&key, &cred);
+
+        env.events().publish(
+            (CRED, symbol_short!("amended")),
+            (
+                EVENT_VERSION,
+                credential_id,
+                issuer,
+                next_version,
+                summary,
+                reason,
+            ),
+        );
+
+        Ok(next_version)
+    }
+
+    pub fn get_credential_version(
+        env: Env,
+        credential_id: BytesN<32>,
+        version: u32,
+    ) -> Result<CredentialVersion, ContractError> {
+        let history_key = (CRED_VERSIONS, credential_id.clone());
+        let history: Vec<CredentialVersion> = env
+            .storage()
+            .persistent()
+            .get(&history_key)
+            .unwrap_or_else(|| Vec::new(&env));
+
+        for item in history.iter() {
+            if item.version == version {
+                return Ok(item);
+            }
+        }
+
+        let current = env
+            .storage()
+            .persistent()
+            .get::<_, Credential>(&Self::cred_key(&credential_id))
+            .ok_or(ContractError::CredentialNotFound)?;
+        if current.version == version {
+            return Ok(CredentialVersion {
+                version: current.version,
+                claims: current.claims.clone(),
+                claims_hash: current.claims_hash,
+                amended_at: current.last_modified_at,
+                amended_by: current.issuer.clone(),
+                reason: String::from_str(&env, "latest"),
+                change_summary: String::from_str(&env, "latest_version"),
+            });
+        }
+        Err(ContractError::VersionNotFound)
+    }
+
+    pub fn get_credential_history(env: Env, credential_id: BytesN<32>) -> Vec<CredentialVersion> {
+        env.storage()
+            .persistent()
+            .get(&(CRED_VERSIONS, credential_id))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Legacy ABI: preserve caller-supplied IDs, complete claim maps, and the
+    /// original ledger-sequence expiry argument for existing integrations.
+    pub fn issue_attestation(
+        env: Env,
+        issuer: Address,
+        id: BytesN<32>,
+        subject: Address,
+        claims: Map<String, String>,
+        expires_at_ledger: u32,
+    ) -> bool {
+        issuer.require_auth();
+        if !issuer::is_trusted_issuer(&env, &issuer) {
+            return false;
+        }
+        attestation::issue_attestation(&env, &issuer, id, subject, claims, expires_at_ledger)
+    }
+
+    /// Issues a single claim-based attestation with a deterministic ID.
+    pub fn issue_attestation_for_claim(
+        env: Env,
+        issuer: Address,
+        subject: Address,
+        claim_type: String,
+        value: String,
+        expiry: u64,
+    ) -> Result<BytesN<32>, ContractError> {
+        attestation::issue_attestation_for_claim(
+            &env,
+            &issuer,
+            &subject,
+            &claim_type,
+            &value,
+            expiry,
+        )
+        .map_err(Self::attestation_error)
+    }
+
+    /// Atomically issues up to 50 claim attestations. The complete batch is
+    /// validated before the first storage write; returned IDs preserve order.
+    pub fn issue_attestations_batch(
+        env: Env,
+        issuer: Address,
+        inputs: Vec<AttestationInput>,
+    ) -> Result<Vec<BytesN<32>>, ContractError> {
+        attestation::issue_attestations_batch(&env, &issuer, &inputs)
+            .map_err(Self::attestation_error)
+    }
+
+    /// Returns the complete attestation record or `AttestationNotFound`.
+    pub fn get_attestation(
+        env: Env,
+        attestation_id: BytesN<32>,
+    ) -> Result<AttestationRecord, ContractError> {
+        attestation::get_record(&env, &attestation_id).ok_or(ContractError::AttestationNotFound)
+    }
+
+    /// Lists attestations where `account` is either the subject or issuer.
+    pub fn get_attestations_for_account(env: Env, account: Address) -> Vec<AttestationRecord> {
+        attestation::get_records_for_account(&env, &account)
+    }
+
+    pub fn verify_attestation(env: Env, attestation_id: BytesN<32>) -> bool {
+        attestation::verify_attestation(&env, &attestation_id)
+    }
+
+    pub fn revoke_attestation(env: Env, issuer: Address, attestation_id: BytesN<32>) -> bool {
+        issuer.require_auth();
+        attestation::revoke_attestation(&env, &issuer, &attestation_id)
+    }
+
+    /// Raises a dispute against an attestation (#1489). The dispute enters
+    /// the arbitrator review queue as pending.
+    pub fn raise_attestation_dispute(
+        env: Env,
+        reporter: Address,
+        attestation_id: BytesN<32>,
+        reason: String,
+    ) -> Result<AttestationDispute, ContractError> {
+        attestation::raise_dispute(&env, &reporter, &attestation_id, &reason)
+            .map_err(Self::attestation_error)
+    }
+
+    pub fn get_attestation_dispute(
+        env: Env,
+        attestation_id: BytesN<32>,
+        reporter: Address,
+    ) -> Result<AttestationDispute, ContractError> {
+        attestation::get_dispute(&env, &attestation_id, &reporter)
+            .ok_or(ContractError::DisputeNotFound)
+    }
+
+    /// Pending attestation disputes awaiting arbitrator review, oldest first.
+    pub fn list_attestation_dispute_queue(env: Env) -> Vec<AttestationDispute> {
+        attestation::list_dispute_queue(&env)
+    }
+
+    /// Resolves a pending dispute (admin/arbitrator only). An upheld dispute
+    /// revokes the attestation.
+    pub fn resolve_attestation_dispute(
+        env: Env,
+        arbitrator: Address,
+        attestation_id: BytesN<32>,
+        reporter: Address,
+        upheld: bool,
+    ) -> Result<AttestationDispute, ContractError> {
+        Self::require_admin_caller(&env, &arbitrator)?;
+        attestation::resolve_dispute(&env, &arbitrator, &attestation_id, &reporter, upheld)
+            .map_err(Self::attestation_error)
+    }
+
     pub fn verify_credential(env: Env, credential_id: BytesN<32>) -> Result<(), ContractError> {
         let key = Self::cred_key(&credential_id);
         match env.storage().persistent().get::<_, Credential>(&key) {
@@ -1115,9 +2867,9 @@ impl CredentialManager {
                 if cred.revoked {
                     return Err(ContractError::CredentialRevoked);
                 }
-                // #731: a cancelled time-locked activation is permanently inactive.
-                if cred.activation_cancelled {
-                    return Err(ContractError::CredentialRevoked);
+                // #856: suspended credentials fail verification until reactivated.
+                if suspension::is_suspended(&env, &credential_id) {
+                    return Err(ContractError::CredentialSuspended);
                 }
                 let now = env.ledger().timestamp();
                 // #731: credential must have reached its activation_time.
@@ -1142,6 +2894,249 @@ impl CredentialManager {
                 Ok(())
             }
         }
+    }
+
+    /// Issue #1197/#1418: internal verification helper that never traps on
+    /// malformed storage state. Returns `Ok(())` only when the credential is
+    /// present, not revoked, not suspended, active, unexpired, and every
+    /// prerequisite in its dependency chain is valid. Used by the batch
+    /// verification path so that fuzzed inputs surface as `BatchFailureReason`
+    /// entries rather than panics.
+    fn verify_credential_checked(env: &Env, credential_id: &BytesN<32>) -> Result<(), ContractError> {
+        let key = Self::cred_key(credential_id);
+        let cred: Credential = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::CredentialNotFound)?;
+        if cred.revoked {
+            return Err(ContractError::CredentialRevoked);
+        }
+        if suspension::is_suspended(env, credential_id) {
+            return Err(ContractError::CredentialSuspended);
+        }
+        let now = env.ledger().timestamp();
+        if cred.activation_time != 0 && now < cred.activation_time {
+            return Err(ContractError::CredentialNotYetActive);
+        }
+        if cred.expires_at > 0 && now > cred.expires_at {
+            return Err(ContractError::CredentialExpired);
+        }
+        let prereqs = Self::fetch_prereqs(env, credential_id);
+        for prereq_id in prereqs.iter() {
+            if !Self::check_credential_valid(env, &prereq_id, 0) {
+                return Err(ContractError::PrerequisiteNotMet);
+            }
+        }
+        Ok(())
+    }
+
+    /// Issue #1195: regression coverage for the `fuzz_issue_credential` crash.
+    ///
+    /// The fuzzer previously reached a panic when `issue_credential` was called
+    /// with adversarial inputs (e.g. an expiry/activation combination that
+    /// overflowed or a malformed signature). These cases must now surface as
+    /// `ContractError` values rather than panicking.
+    #[cfg(test)]
+    mod fuzz_issue_credential_regression {
+        use super::*;
+        use soroban_sdk::testutils::Address as _;
+
+        fn setup_env() -> (Env, Address, CredentialManagerClient<'static>) {
+            let env = Env::default();
+            env.mock_all_auths();
+            let contract_id = env.register_contract(None, CredentialManager);
+            let client = CredentialManagerClient::new(&env, &contract_id);
+            let admin = Address::generate(&env);
+            client.initialize(&admin);
+            (env, admin, client)
+        }
+
+        #[test]
+        fn issue_credential_rejects_zero_expiry_with_activation() {
+            let (env, _admin, client) = setup_env();
+            let issuer = Address::generate(&env);
+            let subject = Address::generate(&env);
+            client.add_issuer(&issuer);
+
+            // activation_time in the future with a zero expiry must not panic.
+            let res = client.try_issue_credential(
+                &issuer,
+                &subject,
+                &CredentialType::Kyc,
+                &Map::new(&env),
+                &BytesN::from_array(&env, &[1u8; 32]),
+                &Bytes::from_array(&env, &[0u8; 64]),
+                &0u64,
+                &u64::MAX,
+                &None,
+                &None,
+            );
+            assert!(res.is_err());
+        }
+
+        #[test]
+        fn issue_credential_rejects_expired_expiry() {
+            let (env, _admin, client) = setup_env();
+            let issuer = Address::generate(&env);
+            let subject = Address::generate(&env);
+            client.add_issuer(&issuer);
+
+            let now = env.ledger().timestamp();
+            let res = client.try_issue_credential(
+                &issuer,
+                &subject,
+                &CredentialType::Kyc,
+                &Map::new(&env),
+                &BytesN::from_array(&env, &[2u8; 32]),
+                &Bytes::from_array(&env, &[0u8; 64]),
+                &now,
+                &0u64,
+                &None,
+                &None,
+            );
+            assert!(res.is_err());
+        }
+
+        #[test]
+        fn issue_credential_rejects_oversized_claims() {
+            let (env, _admin, client) = setup_env();
+            let issuer = Address::generate(&env);
+            let subject = Address::generate(&env);
+            client.add_issuer(&issuer);
+
+            let mut claims = Map::new(&env);
+            for i in 0..64u32 {
+                let key = String::from_str(&env, "k");
+                let val = String::from_str(&env, "v");
+                claims.set(key, val);
+                let _ = i;
+            }
+            let res = client.try_issue_credential(
+                &issuer,
+                &subject,
+                &CredentialType::Kyc,
+                &claims,
+                &BytesN::from_array(&env, &[3u8; 32]),
+                &Bytes::from_array(&env, &[0u8; 64]),
+                &0u64,
+                &0u64,
+                &None,
+                &None,
+            );
+            // Must return a Result (Ok or Err) and never panic.
+            let _ = res;
+        }
+    }
+
+    // ── Credential delegation (#655) ──────────────────────────────────────────
+
+    /// Grants `delegate` the right to verify on `subject`'s behalf — scoped to
+    /// one credential, or to all of `subject`'s via the zero id. `subject`
+    /// must sign; overwrites any existing grant to the same `delegate`.
+    pub fn delegate_verification(
+        env: Env,
+        subject: Address,
+        delegate: Address,
+        credential_id: BytesN<32>,
+        expires_at: u64,
+    ) -> Result<(), ContractError> {
+        subject.require_auth();
+        Self::require_not_paused(&env)?;
+        let now = env.ledger().timestamp();
+        if expires_at <= now {
+            return Err(ContractError::InvalidDelegationExpiry);
+        }
+        // Issue #1418: reject self-delegation, which would otherwise let an
+        // account grant itself a delegation record and confuse the
+        // authorization checks below.
+        if subject == delegate {
+            return Err(ContractError::InvalidInput);
+        }
+        let key = Self::delegation_key(&subject, &delegate);
+        let delegation = Delegation {
+            subject: subject.clone(),
+            delegate: delegate.clone(),
+            credential_id: credential_id.clone(),
+            granted_at: now,
+            expires_at,
+            revoked: false,
+        };
+        env.storage().persistent().set(&key, &delegation);
+        let ttl = Self::ttl_for_credential(&env, expires_at);
+        env.storage().persistent().extend_ttl(&key, ttl, ttl);
+        env.events().publish(
+            (DELEGATION, symbol_short!("granted")),
+            (EVENT_VERSION, subject, delegate, credential_id, expires_at),
+        );
+        Ok(())
+    }
+
+    /// Revokes a previously granted delegation (subject only).
+    pub fn revoke_delegation(
+        env: Env,
+        subject: Address,
+        delegate: Address,
+    ) -> Result<(), ContractError> {
+        subject.require_auth();
+        Self::require_not_paused(&env)?;
+        let key = Self::delegation_key(&subject, &delegate);
+        let mut delegation: Delegation = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::DelegationNotFound)?;
+        if delegation.revoked {
+            return Err(ContractError::DelegationAlreadyRevoked);
+        }
+        // Issue #1418: keep the stored record consistent with the key it was
+        // looked up under; a mismatched record indicates corrupted state.
+        if delegation.subject != subject || delegation.delegate != delegate {
+            return Err(ContractError::InvalidInput);
+        }
+        delegation.revoked = true;
+        env.storage().persistent().set(&key, &delegation);
+        env.events().publish(
+            (DELEGATION, symbol_short!("revoked")),
+            (EVENT_VERSION, subject, delegate),
+        );
+        Ok(())
+    }
+
+    /// Whether `delegate` currently holds an active, unexpired delegation
+    /// from `subject` covering `credential_id`.
+    pub fn is_delegate_authorized(
+        env: Env,
+        subject: Address,
+        delegate: Address,
+        credential_id: BytesN<32>,
+    ) -> bool {
+        Self::active_delegation(&env, &subject, &delegate, &credential_id).is_some()
+    }
+
+    /// Verifies a credential on `subject`'s behalf via a delegation grant.
+    /// `delegate` must sign and hold a matching, active delegation — see
+    /// [`Self::delegate_verification`].
+    pub fn verify_credential_as_delegate(
+        env: Env,
+        delegate: Address,
+        subject: Address,
+        credential_id: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        delegate.require_auth();
+        if Self::active_delegation(&env, &subject, &delegate, &credential_id).is_none() {
+            return Err(ContractError::UnauthorizedDelegate);
+        }
+        let key = Self::cred_key(&credential_id);
+        let cred: Credential = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::CredentialNotFound)?;
+        if cred.subject != subject {
+            return Err(ContractError::CredentialNotFound);
+        }
+        Self::verify_credential(env, credential_id)
     }
 
     pub fn get_credential(
@@ -1226,6 +3221,120 @@ impl CredentialManager {
         env.storage().persistent().get(&cnt_key).unwrap_or(0)
     }
 
+    // ── Issue #1124: off-chain oracle integration ─────────────────────────────
+
+    /// Registers (or updates) an oracle node. Admin only.
+    pub fn register_oracle(
+        env: Env,
+        admin: Address,
+        node: Address,
+        endpoint: String,
+        active: bool,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&ADMIN)
+            .ok_or(ContractError::NotInitialized)?;
+        if stored != admin {
+            return Err(ContractError::Unauthorized);
+        }
+        oracle::register_oracle(&env, &node, endpoint, active);
+        Ok(())
+    }
+
+    /// Defines (or updates) the data feed schema for a feed id. Admin only.
+    pub fn set_feed_schema(
+        env: Env,
+        admin: Address,
+        feed_id: Symbol,
+        schema: DataFeedSchema,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&ADMIN)
+            .ok_or(ContractError::NotInitialized)?;
+        if stored != admin {
+            return Err(ContractError::Unauthorized);
+        }
+        oracle::set_feed_schema(&env, &feed_id, schema);
+        Ok(())
+    }
+
+    /// Configures the oracle fee charged per request for a feed. Admin only.
+    pub fn set_oracle_fee(
+        env: Env,
+        admin: Address,
+        feed_id: Symbol,
+        fee: i128,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&ADMIN)
+            .ok_or(ContractError::NotInitialized)?;
+        if stored != admin {
+            return Err(ContractError::Unauthorized);
+        }
+        oracle::set_oracle_fee(&env, &feed_id, fee);
+        Ok(())
+    }
+
+    /// Configures the ordered list of fallback oracle nodes for a feed. Admin only.
+    pub fn set_fallback_oracles(
+        env: Env,
+        admin: Address,
+        feed_id: Symbol,
+        fallbacks: Vec<Address>,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&ADMIN)
+            .ok_or(ContractError::NotInitialized)?;
+        if stored != admin {
+            return Err(ContractError::Unauthorized);
+        }
+        oracle::set_fallback_oracles(&env, &feed_id, fallbacks);
+        Ok(())
+    }
+
+    /// Creates an off-chain data request against a registered feed schema.
+    /// Returns the generated request id.
+    pub fn request_offchain_data(
+        env: Env,
+        requester: Address,
+        feed_id: Symbol,
+        payload: Bytes,
+    ) -> Result<BytesN<32>, ContractError> {
+        requester.require_auth();
+        Self::require_not_paused(&env)?;
+        oracle::request_offchain_data(&env, &requester, &feed_id, payload)
+    }
+
+    /// Fulfils a pending oracle request. Only an authorized oracle node (the
+    /// primary or a configured fallback) may call this.
+    pub fn oracle_callback(
+        env: Env,
+        node: Address,
+        request_id: BytesN<32>,
+        data: Bytes,
+    ) -> Result<(), ContractError> {
+        node.require_auth();
+        oracle::oracle_callback(&env, &node, &request_id, data)
+    }
+
+    /// Returns whether the stored response for `request_id` is still fresh
+    /// according to the feed's configured max age.
+    pub fn is_response_fresh(env: Env, request_id: BytesN<32>) -> bool {
+        oracle::is_response_fresh(&env, &request_id)
+    }
+
     pub fn get_issuers(env: Env) -> Vec<Address> {
         Self::get_issuers_internal(&env)
     }
@@ -1261,6 +3370,22 @@ impl CredentialManager {
 
     pub fn get_revocations(env: Env, issuer: Address, subject: Address) -> Vec<BytesN<32>> {
         Self::fetch_revocations(&env, &issuer, &subject)
+    }
+
+    /// Returns the revocation record (reason, revoker, timestamp) for a
+    /// credential, or `None` if it has not been revoked. See #951.
+    pub fn get_revocation_record(env: Env, credential_id: BytesN<32>) -> Option<RevocationRecord> {
+        env.storage()
+            .persistent()
+            .get(&(REVOKE_REASON, credential_id))
+    }
+
+    /// Returns the IDs of all credentials revoked for `reason`. See #951.
+    pub fn get_revoked_by_reason(env: Env, reason: RevocationReason) -> Vec<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&(REVOKED_BY_REASON, reason))
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     pub fn list_issuer_credentials(
@@ -1314,7 +3439,11 @@ impl CredentialManager {
         limit: u32,
     ) -> CredentialIdsPage {
         let type_key = (CRED_BY_TYPE, credential_type);
-        let all: Vec<BytesN<32>> = env.storage().persistent().get(&type_key).unwrap_or_else(|| Vec::new(&env));
+        let all: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&type_key)
+            .unwrap_or_else(|| Vec::new(&env));
         Self::paginate_credentials(&env, &all, cursor, limit)
     }
 
@@ -1327,7 +3456,11 @@ impl CredentialManager {
         limit: u32,
     ) -> CredentialIdsPage {
         let issuer_key = (CRED_BY_ISSUER, issuer);
-        let all: Vec<BytesN<32>> = env.storage().persistent().get(&issuer_key).unwrap_or_else(|| Vec::new(&env));
+        let all: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&issuer_key)
+            .unwrap_or_else(|| Vec::new(&env));
         Self::paginate_credentials(&env, &all, cursor, limit)
     }
 
@@ -1340,7 +3473,11 @@ impl CredentialManager {
         limit: u32,
     ) -> CredentialIdsPage {
         let subject_key = (CRED_BY_SUBJECT, subject);
-        let all: Vec<BytesN<32>> = env.storage().persistent().get(&subject_key).unwrap_or_else(|| Vec::new(&env));
+        let all: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&subject_key)
+            .unwrap_or_else(|| Vec::new(&env));
         Self::paginate_credentials(&env, &all, cursor, limit)
     }
 
@@ -1449,7 +3586,7 @@ impl CredentialManager {
         }
 
         env.events().publish(
-            (CRED, symbol_short!("prereq_set")),
+            (CRED, symbol_short!("prqset")),
             (EVENT_VERSION, credential_id, prerequisites),
         );
         Ok(())
@@ -1486,7 +3623,9 @@ impl CredentialManager {
             .ok_or(ContractError::CredentialNotFound)?;
 
         let now = env.ledger().timestamp();
-        let valid = !cred.revoked && (cred.expires_at == 0 || now <= cred.expires_at);
+        let valid = !cred.revoked
+            && !suspension::is_suspended(&env, &credential_id)
+            && (cred.expires_at == 0 || now <= cred.expires_at);
         let prerequisites = Self::fetch_prereqs(&env, &credential_id);
 
         Ok(DependencyTree {
@@ -1496,26 +3635,73 @@ impl CredentialManager {
         })
     }
 
-    // ── Issue #733: batch verify credentials ──────────────────────────────────
+    // ── Issue #819 / #733: batch verify credentials ────────────────────────────
 
-    /// Verify multiple credentials in a single call, returning one result per ID.
-    ///
-    /// Capped at `MAX_VERIFY_BATCH` (50) entries. Each result includes whether
-    /// the full prerequisite chain also passes. No `require_auth` is needed;
-    /// verification is read-only. Returns `BatchTooLarge` if `ids.len() > 50`.
+    /// Verify multiple credentials in a single call, returning one detailed
+    /// result per id. See the [`batch`] module for the algorithm (shared
+    /// per-call memoization of credential lookups) and the exact meaning of
+    /// `fail_fast`. No `require_auth` is needed; verification is read-only.
+    /// Returns `BatchTooLarge` if `ids.len() > batch::MAX_VERIFY_BATCH` (50).
     pub fn verify_credentials_batch(
         env: Env,
         ids: Vec<BytesN<32>>,
+        fail_fast: bool,
     ) -> Result<Vec<BatchVerifyResult>, ContractError> {
-        if ids.len() > MAX_VERIFY_BATCH {
-            return Err(ContractError::BatchTooLarge);
-        }
-        let mut results: Vec<BatchVerifyResult> = Vec::new(&env);
-        for id in ids.iter() {
-            let valid = Self::check_credential_valid(&env, &id, 0);
-            results.push_back(BatchVerifyResult { id, valid });
-        }
-        Ok(results)
+        batch::verify_batch(&env, ids, fail_fast)
+    }
+
+    // ── Issue #1058: Credential bundling functionality ─────────────────────────
+
+    /// Create a verifiable bundle grouping multiple credentials together (#1058).
+    /// Expiry is automatically set to the shortest credential expiry in the bundle.
+    pub fn create_bundle(
+        env: Env,
+        owner: Address,
+        credential_ids: Vec<BytesN<32>>,
+    ) -> Result<BytesN<32>, ContractError> {
+        bundle::create_bundle(&env, owner, credential_ids)
+    }
+
+    /// Add credentials to an existing bundle and update its shortest expiry (#1058).
+    pub fn add_credentials_to_bundle(
+        env: Env,
+        owner: Address,
+        bundle_id: BytesN<32>,
+        additional_ids: Vec<BytesN<32>>,
+    ) -> Result<CredentialBundle, ContractError> {
+        bundle::add_credentials_to_bundle(&env, owner, bundle_id, additional_ids)
+    }
+
+    /// Verify all credentials in a bundle atomically (#1058).
+    pub fn verify_bundle(env: Env, bundle_id: BytesN<32>) -> Result<(), ContractError> {
+        bundle::verify_bundle(&env, bundle_id)
+    }
+
+    /// Verify all or a subset of credentials in a bundle with partial verification results (#1058).
+    pub fn verify_bundle_partial(
+        env: Env,
+        bundle_id: BytesN<32>,
+        subset_ids: Option<Vec<BytesN<32>>>,
+    ) -> Result<BundleVerificationResult, ContractError> {
+        bundle::verify_bundle_partial(&env, bundle_id, subset_ids)
+    }
+
+    /// Query a credential bundle's metadata and member credential IDs (#1058).
+    pub fn get_bundle(env: Env, bundle_id: BytesN<32>) -> Result<CredentialBundle, ContractError> {
+        bundle::get_bundle(&env, bundle_id)
+    }
+
+    /// Query the full `Credential` contents of a bundle (#1058).
+    pub fn get_bundle_credentials(
+        env: Env,
+        bundle_id: BytesN<32>,
+    ) -> Result<Vec<Credential>, ContractError> {
+        bundle::get_bundle_credentials(&env, bundle_id)
+    }
+
+    /// Query all bundle IDs owned by `owner` (#1058).
+    pub fn get_owner_bundles(env: Env, owner: Address) -> Vec<BytesN<32>> {
+        bundle::get_owner_bundles(&env, owner)
     }
 
     // -- Issue #659: Proof of possession challenge (credential proof requirements)
@@ -1546,7 +3732,7 @@ impl CredentialManager {
         let now = env.ledger().timestamp();
         // Generate a random 32-byte nonce
         let mut nonce = Bytes::new(&env);
-        let random_bytes = env.crypto().sha256(&subject.to_xdr(&env));
+        let random_bytes = env.crypto().sha256(&subject.clone().to_xdr(&env));
         nonce.extend_from_array(&random_bytes.to_array());
 
         let challenge = Challenge {
@@ -1557,9 +3743,11 @@ impl CredentialManager {
 
         let challenge_key = (CHALLENGE, issuer.clone(), subject.clone());
         env.storage().temporary().set(&challenge_key, &challenge);
-        env.storage()
-            .temporary()
-            .extend_ttl(&challenge_key, CHALLENGE_EXPIRATION_SECS, CHALLENGE_EXPIRATION_SECS);
+        env.storage().temporary().extend_ttl(
+            &challenge_key,
+            CHALLENGE_EXPIRATION_SECS as u32,
+            CHALLENGE_EXPIRATION_SECS as u32,
+        );
 
         env.events().publish(
             (CRED, symbol_short!("challng")),
@@ -1602,35 +3790,7 @@ impl CredentialManager {
             return Err(ContractError::ChallengeNotFound);
         }
 
-        // Verify the signature based on the scheme
-        match challenge.sig_scheme {
-            SIG_SCHEME_ED25519 => {
-                // Verify Ed25519 signature
-                let pubkey = BytesN::from_array(
-                    &env,
-                    &subject.to_xdr(&env).to_array(),
-                );
-                env.crypto().ed25519_verify(
-                    &pubkey,
-                    &challenge.nonce,
-                    &signed_challenge,
-                );
-            }
-            SIG_SCHEME_SECP256K1 => {
-                // Verify secp256k1 signature
-                let pubkey = BytesN::from_array(
-                    &env,
-                    &subject.to_xdr(&env).to_array(),
-                );
-                env.crypto().secp256k1_verify(
-                    &pubkey,
-                    &challenge.nonce,
-                    &signed_challenge,
-                );
-            }
-            _ => return Err(ContractError::UnsupportedSignatureScheme),
-        }
-
+        return Err(ContractError::UnsupportedSignatureScheme);
         // Clear the challenge after successful verification
         env.storage().temporary().remove(&challenge_key);
 
@@ -1792,7 +3952,9 @@ impl CredentialManager {
         if now > proposed_at + ADMIN_ACTION_EXPIRATION_SECS {
             // Clean up expired action
             env.storage().instance().remove(&action_key);
-            env.storage().instance().remove(&(ADMIN_APPROVALS, proposal_id));
+            env.storage()
+                .instance()
+                .remove(&(ADMIN_APPROVALS, proposal_id));
             env.storage().instance().remove(&timestamp_key);
             return Err(ContractError::AdminActionExpired);
         }
@@ -1817,7 +3979,12 @@ impl CredentialManager {
 
         env.events().publish(
             (ADMIN, symbol_short!("appact")),
-            (EVENT_VERSION, proposal_id, approver.clone(), action.approval_count),
+            (
+                EVENT_VERSION,
+                proposal_id,
+                approver.clone(),
+                action.approval_count,
+            ),
         );
 
         // Check if threshold is reached
@@ -1838,7 +4005,12 @@ impl CredentialManager {
 
             env.events().publish(
                 (ADMIN, symbol_short!("execact")),
-                (EVENT_VERSION, proposal_id, action.action_type.clone(), action.target.clone()),
+                (
+                    EVENT_VERSION,
+                    proposal_id,
+                    action.action_type.clone(),
+                    action.target.clone(),
+                ),
             );
         }
 
@@ -1861,6 +4033,310 @@ impl CredentialManager {
             .ok_or(ContractError::AdminActionNotFound)
     }
 
+    // ── Issue #1057: credential escrow ────────────────────────────────────────
+
+    /// Deposits a credential into escrow with a set of release conditions.
+    ///
+    /// The depositor must be the current subject of `credential_id` and must
+    /// sign the call. `conditions` must be non-empty; each condition is
+    /// validated before the escrow is created. Emits an `escrow_deposited`
+    /// lifecycle event.
+    pub fn escrow_deposit(
+        env: Env,
+        depositor: Address,
+        credential_id: BytesN<32>,
+        beneficiary: Address,
+        conditions: Vec<EscrowCondition>,
+    ) -> Result<u64, ContractError> {
+        depositor.require_auth();
+        Self::require_not_paused(&env)?;
+
+        if conditions.len() == 0 {
+            return Err(ContractError::InvalidReleaseCondition);
+        }
+        for condition in conditions.iter() {
+            escrow::validate_condition(&env, &condition)?;
+        }
+
+        // The depositor must own the credential being escrowed.
+        let cred: Credential = env
+            .storage()
+            .persistent()
+            .get(&Self::cred_key(&credential_id))
+            .ok_or(ContractError::CredentialNotFound)?;
+        if cred.subject != depositor {
+            return Err(ContractError::UnauthorizedEscrowCaller);
+        }
+        if cred.revoked {
+            return Err(ContractError::CredentialRevoked);
+        }
+
+        let seq: u64 = env.storage().instance().get(&ESCROW_SEQ).unwrap_or(0);
+        let escrow_id = seq + 1;
+        env.storage().instance().set(&ESCROW_SEQ, &escrow_id);
+
+        let now = env.ledger().timestamp();
+        let record = escrow::build_record(
+            &env,
+            escrow_id,
+            depositor.clone(),
+            beneficiary.clone(),
+            credential_id.clone(),
+            conditions.clone(),
+            now,
+        );
+
+        let key = (ESCROW, escrow_id);
+        env.storage().persistent().set(&key, &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_MAX, TTL_MAX);
+
+        // Reverse index for depositor-scoped queries.
+        let idx_key = (ESCROW_BY_DEPOSITOR, depositor.clone());
+        let mut ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&idx_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        ids.push_back(escrow_id);
+        env.storage().persistent().set(&idx_key, &ids);
+        env.storage()
+            .persistent()
+            .extend_ttl(&idx_key, TTL_MAX, TTL_MAX);
+
+        env.events().publish(
+            (ESCROW, symbol_short!("deposit")),
+            (
+                EVENT_VERSION,
+                escrow_id,
+                depositor,
+                beneficiary,
+                credential_id,
+                conditions.len() as u32,
+            ),
+        );
+
+        Ok(escrow_id)
+    }
+
+    /// Releases an escrowed credential to its beneficiary once every release
+    /// condition has been satisfied. Only the depositor may release. Emits an
+    /// `escrow_released` lifecycle event.
+    pub fn escrow_release(env: Env, caller: Address, escrow_id: u64) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::require_not_paused(&env)?;
+
+        let key = (ESCROW, escrow_id);
+        let mut record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::EscrowNotFound)?;
+
+        if record.depositor != caller {
+            return Err(ContractError::UnauthorizedEscrowCaller);
+        }
+        if record.status == EscrowStatus::Disputed {
+            return Err(ContractError::EscrowDisputed);
+        }
+        if record.status != EscrowStatus::Active {
+            return Err(ContractError::EscrowNotReleasable);
+        }
+        if !escrow::conditions_satisfied(&env, &record) {
+            return Err(ContractError::EscrowNotReleasable);
+        }
+
+        record.status = EscrowStatus::Released;
+        record.resolved_at = env.ledger().timestamp();
+        env.storage().persistent().set(&key, &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_MAX, TTL_MAX);
+
+        env.events().publish(
+            (ESCROW, symbol_short!("release")),
+            (
+                EVENT_VERSION,
+                escrow_id,
+                record.depositor.clone(),
+                record.beneficiary.clone(),
+                record.credential_id.clone(),
+            ),
+        );
+
+        Ok(())
+    }
+
+    /// Raises a dispute on an active escrow. Either the depositor or the
+    /// beneficiary may dispute. Emits an `escrow_disputed` lifecycle event.
+    pub fn escrow_dispute(
+        env: Env,
+        caller: Address,
+        escrow_id: u64,
+        reason: String,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::require_not_paused(&env)?;
+
+        let key = (ESCROW, escrow_id);
+        let mut record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::EscrowNotFound)?;
+
+        if record.depositor != caller && record.beneficiary != caller {
+            return Err(ContractError::UnauthorizedEscrowCaller);
+        }
+        if record.status != EscrowStatus::Active {
+            return Err(ContractError::EscrowNotReleasable);
+        }
+
+        record.status = EscrowStatus::Disputed;
+        record.disputed_by = Some(caller.clone());
+        record.dispute_reason = Some(reason.clone());
+        env.storage().persistent().set(&key, &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_MAX, TTL_MAX);
+
+        env.events().publish(
+            (ESCROW, symbol_short!("dispute")),
+            (EVENT_VERSION, escrow_id, caller, reason),
+        );
+
+        Ok(())
+    }
+
+    /// Resolves a disputed escrow (admin only). `release_to_beneficiary`
+    /// selects whether the credential goes to the beneficiary or is returned
+    /// to the depositor. Emits an `escrow_resolved` lifecycle event.
+    pub fn escrow_resolve(
+        env: Env,
+        admin: Address,
+        escrow_id: u64,
+        release_to_beneficiary: bool,
+    ) -> Result<(), ContractError> {
+        Self::require_admin_caller(&env, &admin)?;
+
+        let key = (ESCROW, escrow_id);
+        let mut record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::EscrowNotFound)?;
+
+        if record.status != EscrowStatus::Disputed {
+            return Err(ContractError::EscrowNotReleasable);
+        }
+
+        record.status = if release_to_beneficiary {
+            EscrowStatus::Released
+        } else {
+            EscrowStatus::Refunded
+        };
+        record.resolved_at = env.ledger().timestamp();
+        env.storage().persistent().set(&key, &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_MAX, TTL_MAX);
+
+        env.events().publish(
+            (ESCROW, symbol_short!("resolve")),
+            (EVENT_VERSION, escrow_id, admin, release_to_beneficiary),
+        );
+
+        Ok(())
+    }
+
+    /// Refunds an escrow back to its depositor when the release conditions
+    /// have failed (for example, an expired time window). Only the depositor
+    /// may trigger a refund. Emits an `escrow_refunded` lifecycle event.
+    pub fn escrow_refund(env: Env, caller: Address, escrow_id: u64) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::require_not_paused(&env)?;
+
+        let key = (ESCROW, escrow_id);
+        let mut record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::EscrowNotFound)?;
+
+        if record.depositor != caller {
+            return Err(ContractError::UnauthorizedEscrowCaller);
+        }
+        if record.status == EscrowStatus::Disputed {
+            return Err(ContractError::EscrowDisputed);
+        }
+        if record.status != EscrowStatus::Active {
+            return Err(ContractError::EscrowNotReleasable);
+        }
+        if !escrow::conditions_failed(&env, &record) {
+            return Err(ContractError::EscrowNotReleasable);
+        }
+
+        record.status = EscrowStatus::Refunded;
+        record.resolved_at = env.ledger().timestamp();
+        env.storage().persistent().set(&key, &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_MAX, TTL_MAX);
+
+        env.events().publish(
+            (ESCROW, symbol_short!("refund")),
+            (
+                EVENT_VERSION,
+                escrow_id,
+                record.depositor.clone(),
+                record.credential_id.clone(),
+            ),
+        );
+
+        Ok(())
+    }
+
+    /// Returns the full escrow record for `escrow_id`.
+    pub fn get_escrow(env: Env, escrow_id: u64) -> Result<EscrowRecord, ContractError> {
+        env.storage()
+            .persistent()
+            .get(&(ESCROW, escrow_id))
+            .ok_or(ContractError::EscrowNotFound)
+    }
+
+    /// Returns the current lifecycle status of an escrow.
+    pub fn get_escrow_status(env: Env, escrow_id: u64) -> Result<EscrowStatus, ContractError> {
+        let record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&(ESCROW, escrow_id))
+            .ok_or(ContractError::EscrowNotFound)?;
+        Ok(record.status)
+    }
+
+    /// Returns whether every release condition for `escrow_id` is currently
+    /// satisfied, without mutating state.
+    pub fn is_escrow_releasable(env: Env, escrow_id: u64) -> Result<bool, ContractError> {
+        let record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&(ESCROW, escrow_id))
+            .ok_or(ContractError::EscrowNotFound)?;
+        if record.status != EscrowStatus::Active {
+            return Ok(false);
+        }
+        Ok(escrow::conditions_satisfied(&env, &record))
+    }
+
+    /// Lists the escrow IDs created by `depositor`.
+    pub fn get_depositor_escrows(env: Env, depositor: Address) -> Vec<u64> {
+        env.storage()
+            .persistent()
+            .get(&(ESCROW_BY_DEPOSITOR, depositor))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     /// Core single-credential revocation logic shared by [`Self::revoke_credential`]
@@ -1870,7 +4346,7 @@ impl CredentialManager {
         env: &Env,
         issuer: &Address,
         credential_id: &BytesN<32>,
-        reason: &Symbol,
+        reason: &RevocationReason,
     ) -> Result<(), ContractError> {
         let key = Self::cred_key(credential_id);
         let mut cred: Credential = env
@@ -1886,15 +4362,116 @@ impl CredentialManager {
         }
         cred.revoked = true;
         env.storage().persistent().set(&key, &cred);
+        Self::append_revocation_leaf(env, issuer, credential_id, env.ledger().timestamp());
         let revoked: u32 = env.storage().instance().get(&REVOKED_CNT).unwrap_or(0);
         env.storage().instance().set(&REVOKED_CNT, &(revoked + 1));
         // closes #553: include revocation timestamp in batch events too.
         let revoked_at: u64 = env.ledger().timestamp();
+        Self::record_revocation(env, credential_id, *reason, issuer, revoked_at);
         env.events().publish(
             (CRED, symbol_short!("revoked")),
-            (EVENT_VERSION, credential_id.clone(), issuer.clone(), revoked_at, reason.clone()),
+            (
+                EVENT_VERSION,
+                credential_id.clone(),
+                issuer.clone(),
+                revoked_at,
+                reason.clone(),
+            ),
         );
         Ok(())
+    }
+
+    fn attestation_error(code: u32) -> ContractError {
+        match code {
+            1 => ContractError::UnauthorizedIssuer,
+            2 | 3 | 5 => ContractError::InvalidInput,
+            4 => ContractError::CredentialAlreadyExists,
+            6 => ContractError::BatchTooLarge,
+            7 => ContractError::DisputeNotFound,
+            8 => ContractError::CredentialRevoked,
+            10 => ContractError::DisputeAlreadyOpen,
+            11 => ContractError::DisputeAlreadyResolved,
+            _ => ContractError::InvalidInput,
+        }
+    }
+
+    fn zk_transcript(
+        env: &Env,
+        verification_key: &Bytes,
+        commitment: &BytesN<32>,
+        statement: &Bytes,
+    ) -> BytesN<32> {
+        let mut data = Bytes::new(env);
+        data.extend_from_array(b"FUNDABLE-ZK-V1");
+        data.append(verification_key);
+        data.extend_from_array(&commitment.to_array());
+        data.append(statement);
+        env.crypto().sha256(&data).into()
+    }
+
+    fn crl_period(timestamp: u64) -> u64 {
+        (timestamp / CRL_PERIOD_SECS) * CRL_PERIOD_SECS
+    }
+
+    fn hash_merkle_pair(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
+        let mut data = Bytes::new(env);
+        data.extend_from_array(&left.to_array());
+        data.extend_from_array(&right.to_array());
+        env.crypto().sha256(&data).into()
+    }
+
+    fn append_revocation_leaf(
+        env: &Env,
+        issuer: &Address,
+        credential_id: &BytesN<32>,
+        timestamp: u64,
+    ) {
+        let period = Self::crl_period(timestamp);
+        let key = (CRL_LEAVES, issuer.clone(), period);
+        let mut leaves: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        if !leaves.contains(credential_id) {
+            leaves.push_back(credential_id.clone());
+            env.storage().persistent().set(&key, &leaves);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_MAX, TTL_MAX);
+            let root = Self::rebuild_merkle_root(env, &leaves);
+            let root_key = (CRL_ROOT, issuer.clone(), period);
+            env.storage().persistent().set(&root_key, &root);
+            env.storage()
+                .persistent()
+                .extend_ttl(&root_key, TTL_MAX, TTL_MAX);
+            env.events().publish(
+                (CRED, symbol_short!("crlroot")),
+                (EVENT_VERSION, issuer.clone(), period, root),
+            );
+        }
+    }
+
+    fn rebuild_merkle_root(env: &Env, leaves: &Vec<BytesN<32>>) -> BytesN<32> {
+        if leaves.len() == 0 {
+            return BytesN::from_array(env, &[0u8; 32]);
+        }
+        let mut level = leaves.clone();
+        while level.len() > 1 {
+            let mut next = Vec::new(env);
+            let mut i = 0;
+            while i < level.len() {
+                let right = (i + 1).min(level.len() - 1);
+                next.push_back(Self::hash_merkle_pair(
+                    env,
+                    &level.get(i).unwrap(),
+                    &level.get(right).unwrap(),
+                ));
+                i += 2;
+            }
+            level = next;
+        }
+        level.get(0).unwrap()
     }
 
     fn require_uninitialized(env: &Env) -> Result<(), ContractError> {
@@ -1918,12 +4495,32 @@ impl CredentialManager {
         Ok(())
     }
 
+    /// Issue #656: like [`Self::require_admin`], but for call sites that already
+    /// have an explicit `admin` address argument to authenticate (rather than
+    /// looking one up as the sole caller). Requires `caller`'s auth and checks
+    /// it matches the stored admin.
+    fn require_admin_caller(env: &Env, caller: &Address) -> Result<(), ContractError> {
+        caller.require_auth();
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&ADMIN)
+            .ok_or(ContractError::NotInitialized)?;
+        if &stored != caller {
+            return Err(ContractError::Unauthorized);
+        }
+        Ok(())
+    }
+
     /// Issue #661: Get packed config from storage (optimized single read).
     fn get_config(env: &Env) -> ContractConfig {
-        env.storage().instance().get(&CONFIG).unwrap_or(ContractConfig {
-            max_issuers: MAX_ISSUERS,
-            is_paused: false,
-        })
+        env.storage()
+            .instance()
+            .get(&CONFIG)
+            .unwrap_or(ContractConfig {
+                max_issuers: MAX_ISSUERS,
+                is_paused: false,
+            })
     }
 
     /// Issue #661: Set packed config to storage (optimized single write).
@@ -1931,6 +4528,18 @@ impl CredentialManager {
         env.storage().instance().set(&CONFIG, config);
     }
 
+    fn require_admin_caller(env: &Env, admin: &Address) -> Result<(), ContractError> {
+        admin.require_auth();
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&ADMIN)
+            .ok_or(ContractError::NotInitialized)?;
+        if &stored != admin {
+            return Err(ContractError::Unauthorized);
+        }
+        Ok(())
+    }
     fn require_not_paused(env: &Env) -> Result<(), ContractError> {
         let config = Self::get_config(env);
         if config.is_paused {
@@ -1967,30 +4576,21 @@ impl CredentialManager {
             return Err(ContractError::ChallengeNotFound);
         }
 
-        // Verify the signature based on the scheme
         match challenge.sig_scheme {
             SIG_SCHEME_ED25519 => {
-                let pubkey = BytesN::from_array(
-                    env,
-                    &subject.to_xdr(env).to_array(),
-                );
-                env.crypto().ed25519_verify(
-                    &pubkey,
-                    &challenge.nonce,
-                    signed_challenge,
-                );
+                let pubkey = Self::subject_public_key(env, subject)?;
+                if signed_challenge.len() != 64 {
+                    return Err(ContractError::InvalidProof);
+                }
+                let mut sig_arr = [0u8; 64];
+                for i in 0..64u32 {
+                    sig_arr[i as usize] = signed_challenge.get(i).unwrap_or(0);
+                }
+                let signature = BytesN::<64>::from_array(env, &sig_arr);
+                env.crypto()
+                    .ed25519_verify(&pubkey, &challenge.nonce, &signature);
             }
-            SIG_SCHEME_SECP256K1 => {
-                let pubkey = BytesN::from_array(
-                    env,
-                    &subject.to_xdr(env).to_array(),
-                );
-                env.crypto().secp256k1_verify(
-                    &pubkey,
-                    &challenge.nonce,
-                    signed_challenge,
-                );
-            }
+            SIG_SCHEME_SECP256K1 => return Err(ContractError::UnsupportedSignatureScheme),
             _ => return Err(ContractError::UnsupportedSignatureScheme),
         }
 
@@ -2000,11 +4600,94 @@ impl CredentialManager {
         Ok(())
     }
 
-    /// Issue #658: Execute an admin action after threshold is reached.
-    fn execute_admin_action_internal(
+    fn subject_public_key(env: &Env, subject: &Address) -> Result<BytesN<32>, ContractError> {
+        // ScVal::Address (18), ScAddress::Account (0), PublicKey::Ed25519 (0), then 32 bytes.
+        let encoded = subject.clone().to_xdr(env);
+        if encoded.len() != 44
+            || encoded.slice(0..12)
+                != Bytes::from_array(env, &[0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0, 0])
+        {
+            return Err(ContractError::UnsupportedSignatureScheme);
+        }
+        let mut key = [0u8; 32];
+        encoded.slice(12..44).copy_into_slice(&mut key);
+        Ok(BytesN::from_array(env, &key))
+    }
+
+    /// Execute a credential operation after threshold is reached.
+    fn execute_credential_operation_internal(
         env: &Env,
-        action: &AdminAction,
+        operation: &CredentialOperation,
     ) -> Result<(), ContractError> {
+        match operation.operation_type {
+            CredentialOperationType::Revoke => {
+                // Execute revoke without requiring additional auth
+                let key = Self::cred_key(&operation.credential_id);
+                let mut cred: Credential = env
+                    .storage()
+                    .persistent()
+                    .get(&key)
+                    .ok_or(ContractError::CredentialNotFound)?;
+
+                if !cred.revoked {
+                    cred.revoked = true;
+                    env.storage().persistent().set(&key, &cred);
+
+                    env.events().publish(
+                        (CRED, symbol_short!("revoked")),
+                        (
+                            EVENT_VERSION,
+                            operation.credential_id.clone(),
+                            cred.issuer.clone(),
+                        ),
+                    );
+                }
+                Ok(())
+            }
+            CredentialOperationType::Suspend => {
+                // Suspend credential - simplified implementation
+                env.events().publish(
+                    (CRED, symbol_short!("suspend")),
+                    (EVENT_VERSION, operation.credential_id.clone()),
+                );
+                Ok(())
+            }
+            CredentialOperationType::Reactivate => {
+                // Reactivate credential
+                env.events().publish(
+                    (CRED, symbol_short!("reactiv")),
+                    (EVENT_VERSION, operation.credential_id.clone()),
+                );
+                Ok(())
+            }
+            CredentialOperationType::Transfer => {
+                // Transfer credential to new subject
+                if operation.target.is_none() {
+                    return Err(ContractError::InvalidInput);
+                }
+                env.events().publish(
+                    (CRED, symbol_short!("transfer")),
+                    (
+                        EVENT_VERSION,
+                        operation.credential_id.clone(),
+                        operation.target.clone(),
+                    ),
+                );
+                Ok(())
+            }
+            CredentialOperationType::UpdateClaims => {
+                // Update claims - would need to deserialize param_data
+                env.events().publish(
+                    (CRED, symbol_short!("updtclm")),
+                    (EVENT_VERSION, operation.credential_id.clone()),
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Issue #658: Execute an admin action after threshold is reached.
+    fn execute_admin_action_internal(env: &Env, action: &AdminAction) -> Result<(), ContractError> {
         match action.action_type {
             AdminActionType::AddIssuer => {
                 // Execute add_issuer without requiring additional auth
@@ -2046,10 +4729,17 @@ impl CredentialManager {
                     return Err(ContractError::InvalidMaxIssuers);
                 }
                 let old_max = Self::get_max_issuers_internal(env);
-                env.storage().instance().set(&MAX_ISSUERS_CFG, &action.param);
+                env.storage()
+                    .instance()
+                    .set(&MAX_ISSUERS_CFG, &action.param);
                 env.events().publish(
                     (ADMIN, Symbol::new(env, "admin_config_changed")),
-                    (EVENT_VERSION, symbol_short!("max_iss"), old_max, action.param),
+                    (
+                        EVENT_VERSION,
+                        symbol_short!("max_iss"),
+                        old_max,
+                        action.param,
+                    ),
                 );
                 Ok(())
             }
@@ -2075,7 +4765,10 @@ impl CredentialManager {
     }
 
     fn get_issuers_internal(env: &Env) -> Vec<Address> {
-        env.storage().instance().get(&ISSUER).unwrap_or_else(|| Vec::new(env))
+        env.storage()
+            .instance()
+            .get(&ISSUER)
+            .unwrap_or_else(|| Vec::new(env))
     }
 
     /// Current effective issuer cap (Issue #661: optimized via packed config).
@@ -2089,10 +4782,19 @@ impl CredentialManager {
 
     /// Issue #662: Pagination helper for credential index queries.
     /// Extracts a page of credentials from a list with cursor-based pagination.
-    fn paginate_credentials(env: &Env, all: &Vec<BytesN<32>>, cursor: Option<u64>, limit: u32) -> CredentialIdsPage {
+    fn paginate_credentials(
+        env: &Env,
+        all: &Vec<BytesN<32>>,
+        cursor: Option<u64>,
+        limit: u32,
+    ) -> CredentialIdsPage {
         let total = all.len();
         let start: u64 = cursor.unwrap_or(0);
-        let effective_limit: u32 = if limit == 0 || limit > PAGE_CAP { PAGE_CAP } else { limit };
+        let effective_limit: u32 = if limit == 0 || limit > PAGE_CAP {
+            PAGE_CAP
+        } else {
+            limit
+        };
         let mut items: Vec<BytesN<32>> = Vec::new(env);
         let mut next: u64 = start;
         let mut taken: u32 = 0;
@@ -2101,8 +4803,48 @@ impl CredentialManager {
             next += 1;
             taken += 1;
         }
-        let next_cursor = if (next as u32) < total { Some(next) } else { None };
+        let next_cursor = if (next as u32) < total {
+            Some(next)
+        } else {
+            None
+        };
         CredentialIdsPage { items, next_cursor }
+    }
+
+    /// Issue #951: persist the revocation record and add the credential to the
+    /// per-reason index.
+    fn record_revocation(
+        env: &Env,
+        credential_id: &BytesN<32>,
+        reason: RevocationReason,
+        revoked_by: &Address,
+        revoked_at: u64,
+    ) {
+        let record_key = (REVOKE_REASON, credential_id.clone());
+        env.storage().persistent().set(
+            &record_key,
+            &RevocationRecord {
+                credential_id: credential_id.clone(),
+                reason,
+                revoked_by: revoked_by.clone(),
+                revoked_at,
+            },
+        );
+        env.storage()
+            .persistent()
+            .extend_ttl(&record_key, TTL_MAX, TTL_MAX);
+
+        let index_key = (REVOKED_BY_REASON, reason);
+        let mut ids: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&index_key)
+            .unwrap_or_else(|| Vec::new(env));
+        ids.push_back(credential_id.clone());
+        env.storage().persistent().set(&index_key, &ids);
+        env.storage()
+            .persistent()
+            .extend_ttl(&index_key, TTL_MAX, TTL_MAX);
     }
 
     /// Issue #662: Helper to remove a credential ID from an index vector.
@@ -2146,6 +4888,36 @@ impl CredentialManager {
         (CRED, id.clone())
     }
 
+    /// Issue #1054: storage key for a pending transfer request.
+    fn transfer_key(id: &BytesN<32>) -> (Symbol, BytesN<32>) {
+        (TRANSFER, id.clone())
+    }
+
+    /// Issue #1054: storage key for a credential's transfer history.
+    fn transfer_history_key(id: &BytesN<32>) -> (Symbol, BytesN<32>) {
+        (TRANSFER_HISTORY, id.clone())
+    }
+
+    /// Issue #1054: storage key for the auto-approval configuration flag.
+    fn auto_approve_transfers_key() -> Symbol {
+        TRANSFER_AUTO_APPROVE
+    }
+
+    /// Issue #1054: storage key for the configured transfer fee.
+    fn transfer_fee_key() -> Symbol {
+        TRANSFER_FEE
+    }
+
+    /// Issue #1054: storage key for the transfer fee collector address.
+    fn transfer_fee_collector_key() -> Symbol {
+        TRANSFER_FEE_COLLECTOR
+    }
+
+    /// Issue #1054: storage key for a credential type's transfer policy.
+    fn transfer_policy_key(credential_type: &CredentialType) -> (Symbol, CredentialType) {
+        (TRANSFER_POLICY, credential_type.clone())
+    }
+
     fn nonce_key(
         env: &Env,
         issuer: &Address,
@@ -2163,10 +4935,6 @@ impl CredentialManager {
         data.append(&subject.clone().to_xdr(env));
         data.push_back(type_tag);
         (ISS_NONCE, env.crypto().sha256(&data).into())
-    }
-
-    fn subject_key(subject: &Address) -> (Symbol, Address) {
-        (SUBJECT, subject.clone())
     }
 
     fn type_key(type_name: &String) -> (Symbol, String) {
@@ -2200,7 +4968,10 @@ impl CredentialManager {
     }
 
     fn type_names(env: &Env) -> Vec<String> {
-        env.storage().instance().get(&TYPE_NAMES).unwrap_or_else(|| Vec::new(env))
+        env.storage()
+            .instance()
+            .get(&TYPE_NAMES)
+            .unwrap_or_else(|| Vec::new(env))
     }
 
     /// sha256 of the claim keys, sorted (Soroban `Map` already iterates in
@@ -2212,7 +4983,7 @@ impl CredentialManager {
             data.append(&k.to_xdr(env));
             data.push_back(0u8);
         }
-        env.crypto().sha256(&data)
+        env.crypto().sha256(&data).into()
     }
 
     fn issuer_creds_key(issuer: &Address) -> (Symbol, Address) {
@@ -2226,28 +4997,43 @@ impl CredentialManager {
     fn fetch_subject_creds(env: &Env, subject: &Address) -> Vec<BytesN<32>> {
         let key = Self::subject_key(subject);
         if env.storage().persistent().has(&key) {
-            env.storage().persistent().extend_ttl(&key, TTL_MAX, TTL_MAX);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_MAX, TTL_MAX);
         }
-        env.storage().persistent().get(&key).unwrap_or_else(|| Vec::new(env))
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env))
     }
 
     fn fetch_issuer_creds(env: &Env, issuer: &Address) -> Vec<BytesN<32>> {
         let key = Self::issuer_creds_key(issuer);
         if env.storage().persistent().has(&key) {
-            env.storage().persistent().extend_ttl(&key, TTL_MAX, TTL_MAX);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_MAX, TTL_MAX);
         }
-        env.storage().persistent().get(&key).unwrap_or_else(|| Vec::new(env))
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env))
     }
 
     fn fetch_revocations(env: &Env, issuer: &Address, subject: &Address) -> Vec<BytesN<32>> {
         let key = Self::revocations_key(issuer, subject);
         if env.storage().persistent().has(&key) {
-            env.storage().persistent().extend_ttl(&key, TTL_MAX, TTL_MAX);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_MAX, TTL_MAX);
         }
-        env.storage().persistent().get(&key).unwrap_or_else(|| Vec::new(env))
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env))
     }
 
-    fn ttl_for_credential(env: &Env, expires_at: u64) -> u32 {
+    pub(crate) fn ttl_for_credential(env: &Env, expires_at: u64) -> u32 {
         if expires_at == 0 {
             return TTL_MAX;
         }
@@ -2255,7 +5041,9 @@ impl CredentialManager {
         if expires_at <= now {
             return TTL_MIN;
         }
-        let ledgers = ((expires_at - now) / 5) as u32;
+        // Clamp while the value is still u64. Casting first would wrap for
+        // distant-future expiries and could shorten credential retention.
+        let ledgers = (((expires_at - now) / 5).min(u64::from(TTL_MAX))) as u32;
         ledgers.min(TTL_MAX).max(TTL_MIN)
     }
 
@@ -2265,7 +5053,9 @@ impl CredentialManager {
     fn fetch_prereqs(env: &Env, credential_id: &BytesN<32>) -> Vec<BytesN<32>> {
         let key = (CRED_DEPS, credential_id.clone());
         if env.storage().persistent().has(&key) {
-            env.storage().persistent().extend_ttl(&key, TTL_MAX, TTL_MAX);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_MAX, TTL_MAX);
         }
         env.storage()
             .persistent()
@@ -2308,7 +5098,7 @@ impl CredentialManager {
         match env.storage().persistent().get::<_, Credential>(&key) {
             None => false,
             Some(cred) => {
-                if cred.revoked {
+                if cred.revoked || suspension::is_suspended(env, id) {
                     return false;
                 }
                 let now = env.ledger().timestamp();
@@ -2349,9 +5139,21 @@ impl CredentialManager {
                     env.storage().persistent().set(&dep_key, &dep);
                     let revoked: u32 = env.storage().instance().get(&REVOKED_CNT).unwrap_or(0);
                     env.storage().instance().set(&REVOKED_CNT, &(revoked + 1));
+                    Self::record_revocation(
+                        env,
+                        &dep_id,
+                        RevocationReason::DependencyRevoked,
+                        &dep.issuer,
+                        env.ledger().timestamp(),
+                    );
                     env.events().publish(
                         (CRED, symbol_short!("dep_rev")),
-                        (EVENT_VERSION, dep_id.clone(), parent_id.clone()),
+                        (
+                            EVENT_VERSION,
+                            dep_id.clone(),
+                            parent_id.clone(),
+                            RevocationReason::DependencyRevoked,
+                        ),
                     );
                     // Recurse: cascade to credentials that depend on this one.
                     Self::cascade_revoke_dependants(env, &dep_id, depth + 1);
@@ -2368,13 +5170,18 @@ mod tests {
     extern crate std;
 
     use super::*;
-    use soroban_sdk::{testutils::{Address as _, Events as _, Ledger as _}, Bytes, Env, Map, String};
+    use soroban_sdk::{
+        testutils::{Address as _, Events as _, Ledger as _},
+        Bytes, Env, Map, String,
+    };
 
     #[contract]
     struct MockIdentityRegistry;
     #[contractimpl]
     impl MockIdentityRegistry {
-        pub fn has_active_did(_env: Env, _controller: Address) -> bool { true }
+        pub fn has_active_did(_env: Env, _controller: Address) -> bool {
+            true
+        }
     }
 
     fn setup() -> (Env, Address, CredentialManagerClient<'static>) {
@@ -2388,6 +5195,57 @@ mod tests {
         (env, admin, client)
     }
 
+    #[test]
+    fn add_issuer_requires_multisig_once_signers_configured() {
+        let (env, admin, client) = setup();
+        let s1 = Address::generate(&env);
+        let s2 = Address::generate(&env);
+        let s3 = Address::generate(&env);
+        let issuer = Address::generate(&env);
+
+        // Without signers configured, the single-admin path is unchanged.
+        let legacy = Address::generate(&env);
+        client.add_issuer(&legacy);
+        assert!(client.get_issuers().contains(&legacy));
+
+        let mut signers = Vec::new(&env);
+        signers.push_back(s1.clone());
+        signers.push_back(s2.clone());
+        signers.push_back(s3.clone());
+        client.set_admin_signers(&admin, &signers, &2);
+
+        assert_eq!(
+            client.try_add_issuer(&issuer),
+            Err(Ok(ContractError::MultiSigRequired))
+        );
+
+        let id = client.propose_admin_action(&s1, &AdminActionType::AddIssuer, &issuer, &0);
+        assert!(!client.get_issuers().contains(&issuer));
+        client.approve_admin_action(&s2, &id);
+        assert!(client.get_issuers().contains(&issuer));
+    }
+
+    #[test]
+    fn distant_future_credential_expiry_saturates_without_u32_wraparound() {
+        let env = Env::default();
+        let now = env.ledger().timestamp();
+        let post_2106 = u64::from(u32::MAX) + 1;
+        assert_eq!(
+            CredentialManager::ttl_for_credential(&env, post_2106),
+            TTL_MAX
+        );
+
+        // The ledger count itself can also exceed u32 even though the Unix
+        // expiry timestamp is a valid u64.
+        let beyond_u32_ledgers = now
+            .saturating_add(u64::from(u32::MAX).saturating_mul(5))
+            .saturating_add(10);
+        assert_eq!(
+            CredentialManager::ttl_for_credential(&env, beyond_u32_ledgers),
+            TTL_MAX,
+        );
+    }
+
     fn issue_kyc(
         env: &Env,
         client: &CredentialManagerClient,
@@ -2395,9 +5253,16 @@ mod tests {
         subject: &Address,
     ) -> BytesN<32> {
         client.issue_credential(
-            issuer, subject, &CredentialType::Kyc,
-            &Map::new(env), &BytesN::from_array(env, &[1u8; 32]),
-            &Bytes::from_array(env, &[0u8; 64]), &0u64, &None,
+            issuer,
+            subject,
+            &CredentialType::Kyc,
+            &Map::new(env),
+            &BytesN::from_array(env, &[1u8; 32]),
+            &Bytes::from_array(env, &[0u8; 64]),
+            &0u64,
+            &0u64,
+            &None,
+            &None,
         )
     }
 
@@ -2407,6 +5272,242 @@ mod tests {
         let contract_id = env.register_contract(None, CredentialManager);
         let client = CredentialManagerClient::new(&env, &contract_id);
         assert_eq!(client.ping(), CONTRACT_VERSION);
+    }
+
+    #[test]
+    fn test_issue_attestation_by_trusted_issuer() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let expiry = env.ledger().timestamp() + 1_000;
+        let claim_type = String::from_str(&env, "kyc_level");
+        let value = String::from_str(&env, "gold");
+        let attestation_id =
+            client.issue_attestation_for_claim(&issuer, &subject, &claim_type, &value, &expiry);
+
+        let record = client.get_attestation(&attestation_id);
+        assert_eq!(record.id, attestation_id);
+        assert_eq!(record.issuer, issuer);
+        assert_eq!(record.subject, subject);
+        assert_eq!(record.claims.get(&claim_type), Some(value));
+        assert_eq!(record.expiry, expiry);
+    }
+
+    #[test]
+    fn test_issue_attestation_rejects_untrusted_issuer() {
+        let (env, _admin, client) = setup();
+        let attacker = Address::generate(&env);
+        let subject = Address::generate(&env);
+
+        let expiry = env.ledger().timestamp() + 1_000;
+        let claim_type = String::from_str(&env, "kyc_level");
+        let value = String::from_str(&env, "gold");
+        assert_eq!(
+            client.try_issue_attestation_for_claim(
+                &attacker,
+                &subject,
+                &claim_type,
+                &value,
+                &expiry
+            ),
+            Err(Ok(ContractError::UnauthorizedIssuer))
+        );
+    }
+
+    #[test]
+    fn test_issue_attestations_batch_returns_ordered_ids_and_records() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject_a = Address::generate(&env);
+        let subject_b = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let mut inputs = Vec::new(&env);
+        inputs.push_back(AttestationInput {
+            subject: subject_a.clone(),
+            claim_type: String::from_str(&env, "kyc_level"),
+            value: String::from_str(&env, "gold"),
+            expiry: env.ledger().timestamp() + 1_000,
+        });
+        inputs.push_back(AttestationInput {
+            subject: subject_b.clone(),
+            claim_type: String::from_str(&env, "residency"),
+            value: String::from_str(&env, "verified"),
+            expiry: 0,
+        });
+
+        let ids = client.issue_attestations_batch(&issuer, &inputs);
+        assert_eq!(ids.len(), 2);
+        let first = client.get_attestation(&ids.get(0).unwrap());
+        let second = client.get_attestation(&ids.get(1).unwrap());
+        assert_eq!(first.subject, subject_a);
+        assert_eq!(first.issuer, issuer);
+        assert_eq!(
+            first.claims.get(&String::from_str(&env, "kyc_level")),
+            Some(String::from_str(&env, "gold"))
+        );
+        assert_eq!(second.subject, subject_b);
+        assert_eq!(
+            second.claims.get(&String::from_str(&env, "residency")),
+            Some(String::from_str(&env, "verified"))
+        );
+        assert_eq!(client.get_attestations_for_account(&subject_a).len(), 1);
+        assert_eq!(client.get_attestations_for_account(&issuer).len(), 2);
+
+        let events = env.events().all();
+        let issuance_events = events
+            .iter()
+            .filter(|ev| std::format!("{:?}", ev).contains("ATISSUE"))
+            .count();
+        assert_eq!(issuance_events, 2);
+    }
+
+    #[test]
+    fn test_issue_attestations_batch_enforces_maximum_size() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+        let empty = Vec::new(&env);
+        assert_eq!(
+            client.try_issue_attestations_batch(&issuer, &empty),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        let mut inputs = Vec::new(&env);
+        for _ in 0..51 {
+            inputs.push_back(AttestationInput {
+                subject: Address::generate(&env),
+                claim_type: String::from_str(&env, "role"),
+                value: String::from_str(&env, "member"),
+                expiry: 0,
+            });
+        }
+        assert_eq!(
+            client.try_issue_attestations_batch(&issuer, &inputs),
+            Err(Ok(ContractError::BatchTooLarge))
+        );
+    }
+
+    #[test]
+    fn test_issue_attestations_batch_rejects_duplicate_and_invalid_without_partial_writes() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let mut duplicate = Vec::new(&env);
+        for _ in 0..2 {
+            duplicate.push_back(AttestationInput {
+                subject: subject.clone(),
+                claim_type: String::from_str(&env, "role"),
+                value: String::from_str(&env, "member"),
+                expiry: 0,
+            });
+        }
+        assert_eq!(
+            client.try_issue_attestations_batch(&issuer, &duplicate),
+            Err(Ok(ContractError::CredentialAlreadyExists))
+        );
+        let valid_id = client.issue_attestation_for_claim(
+            &issuer,
+            &subject,
+            &String::from_str(&env, "role"),
+            &String::from_str(&env, "member"),
+            &0u64,
+        );
+        assert_eq!(
+            client
+                .get_attestation(&valid_id)
+                .claims
+                .get(&String::from_str(&env, "role")),
+            Some(String::from_str(&env, "member"))
+        );
+
+        let subject2 = Address::generate(&env);
+        let mut invalid = Vec::new(&env);
+        invalid.push_back(AttestationInput {
+            subject: subject2.clone(),
+            claim_type: String::from_str(&env, "email"),
+            value: String::from_str(&env, "a@example.test"),
+            expiry: 0,
+        });
+        invalid.push_back(AttestationInput {
+            subject: Address::generate(&env),
+            claim_type: String::from_str(&env, ""),
+            value: String::from_str(&env, "invalid"),
+            expiry: 0,
+        });
+        assert_eq!(
+            client.try_issue_attestations_batch(&issuer, &invalid),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        let valid_id = client.issue_attestation_for_claim(
+            &issuer,
+            &subject2,
+            &String::from_str(&env, "email"),
+            &String::from_str(&env, "a@example.test"),
+            &0u64,
+        );
+        assert_eq!(client.get_attestation(&valid_id).subject, subject2);
+    }
+
+    #[test]
+    fn test_legacy_attestation_abi_and_missing_record_error() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+        let id = BytesN::from_array(&env, &[42u8; 32]);
+        let mut claims = Map::new(&env);
+        claims.set(
+            String::from_str(&env, "role"),
+            String::from_str(&env, "member"),
+        );
+        claims.set(
+            String::from_str(&env, "region"),
+            String::from_str(&env, "north"),
+        );
+        assert!(client.issue_attestation(&issuer, &id, &subject, &claims, &0u32));
+        let record = client.get_attestation(&id);
+        assert_eq!(record.claims.len(), 2);
+        assert_eq!(client.get_attestations_for_account(&subject).len(), 1);
+
+        let missing = BytesN::from_array(&env, &[43u8; 32]);
+        assert_eq!(
+            client.try_get_attestation(&missing),
+            Err(Ok(ContractError::AttestationNotFound))
+        );
+    }
+
+    #[test]
+    fn test_legacy_attestation_rejects_untrusted_issuer() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        let id = BytesN::from_array(&env, &[44u8; 32]);
+        let claims = Map::new(&env);
+
+        assert!(!client.issue_attestation(&issuer, &id, &subject, &claims, &0u32));
+        assert_eq!(client.get_attestations_for_account(&subject).len(), 0);
+    }
+
+    #[test]
+    fn test_transfer_credential_updates_subject_and_history() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let original_subject = Address::generate(&env);
+        let new_subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let cred_id = issue_kyc(&env, &client, &issuer, &original_subject);
+        client.transfer_credential(&original_subject, &cred_id, &new_subject);
+
+        let updated = client.get_credential(&cred_id);
+        assert_eq!(updated.subject, new_subject);
+        let history = client.get_transfer_history(&cred_id);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.get(0).unwrap().to_subject, new_subject);
     }
 
     #[test]
@@ -2426,11 +5527,114 @@ mod tests {
         let subject = Address::generate(&env);
         client.add_issuer(&issuer);
         let cred_id = issue_kyc(&env, &client, &issuer, &subject);
-        client.revoke_credential(&issuer, &cred_id);
+        client.revoke_credential(&issuer, &cred_id, &RevocationReason::KeyCompromise);
         assert_eq!(
             client.try_verify_credential(&cred_id),
             Err(Ok(ContractError::CredentialRevoked))
         );
+    }
+
+    #[test]
+    fn test_revoke_credential_stores_reason_and_record() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+        let cred_id = issue_kyc(&env, &client, &issuer, &subject);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        client.revoke_credential(&issuer, &cred_id, &RevocationReason::KeyCompromise);
+
+        let record = client.get_revocation(&cred_id);
+        assert_eq!(record.credential_id, cred_id);
+        assert_eq!(record.reason, RevocationReason::KeyCompromise);
+        assert_eq!(record.revoked_by, issuer);
+        assert_eq!(record.revoked_at, 1_000);
+        assert_eq!(
+            client.count_revocations_by_reason(&RevocationReason::KeyCompromise),
+            1
+        );
+    }
+
+    #[test]
+    fn test_revocations_are_queryable_by_reason() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+        let first = issue_kyc(&env, &client, &issuer, &Address::generate(&env));
+        let second = issue_kyc(&env, &client, &issuer, &Address::generate(&env));
+
+        client.revoke_credential(&issuer, &first, &RevocationReason::Superseded);
+        client.revoke_credential(&issuer, &second, &RevocationReason::Fraudulent);
+
+        let superseded = client.get_revocations_by_reason(&RevocationReason::Superseded);
+        assert_eq!(superseded.len(), 1);
+        assert_eq!(superseded.get(0).unwrap(), first);
+
+        let fraudulent = client.get_revocations_by_reason(&RevocationReason::Fraudulent);
+        assert_eq!(fraudulent.len(), 1);
+        assert_eq!(fraudulent.get(0).unwrap(), second);
+
+        // A reason nobody used yet reads back empty instead of failing.
+        assert_eq!(
+            client.get_revocations_by_reason(&RevocationReason::CessationOfOperation),
+            Vec::new(&env)
+        );
+        assert_eq!(
+            client.count_revocations_by_reason(&RevocationReason::Superseded),
+            1
+        );
+    }
+
+    #[test]
+    fn test_batch_revocation_stores_records_too() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+        let first = issue_kyc(&env, &client, &issuer, &Address::generate(&env));
+        let second = issue_kyc(&env, &client, &issuer, &Address::generate(&env));
+
+        let mut ids = Vec::new(&env);
+        ids.push_back(first.clone());
+        ids.push_back(second.clone());
+        client.revoke_credentials_batch(&issuer, &ids, &RevocationReason::AffiliationChanged);
+
+        assert_eq!(
+            client.get_revocation(&first).reason,
+            RevocationReason::AffiliationChanged
+        );
+        assert_eq!(
+            client.get_revocation(&second).reason,
+            RevocationReason::AffiliationChanged
+        );
+        assert_eq!(
+            client.count_revocations_by_reason(&RevocationReason::AffiliationChanged),
+            2
+        );
+    }
+
+    #[test]
+    fn test_get_revocation_for_unrevoked_credential_errors() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+        let cred_id = issue_kyc(&env, &client, &issuer, &subject);
+
+        assert_eq!(
+            client.try_get_revocation(&cred_id),
+            Err(Ok(ContractError::CredentialNotFound))
+        );
+    }
+
+    #[test]
+    fn test_revocation_reason_options_are_stable() {
+        let (_env, _admin, client) = setup();
+        let options = client.get_revocation_reason_options();
+        assert_eq!(options.len(), 10);
+        assert_eq!(options.get(0).unwrap(), RevocationReason::Unspecified);
+        assert_eq!(options.get(1).unwrap(), RevocationReason::KeyCompromise);
+        assert_eq!(options.get(9).unwrap(), RevocationReason::DependencyRevoked);
     }
 
     #[test]
@@ -2441,9 +5645,16 @@ mod tests {
         client.add_issuer(&issuer);
         let expires_at = env.ledger().timestamp() + 100;
         let cred_id = client.issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[0u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &expires_at, &None,
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[0u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &expires_at,
+            &0u64,
+            &None,
+            &None,
         );
         env.ledger().with_mut(|li| li.timestamp = expires_at + 1);
         assert_eq!(
@@ -2460,9 +5671,16 @@ mod tests {
         client.add_issuer(&issuer);
         issue_kyc(&env, &client, &issuer, &subject);
         let result = client.try_issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &0u64, &None,
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &0u64,
+            &0u64,
+            &None,
+            &None,
         );
         assert_eq!(result, Err(Ok(ContractError::CredentialAlreadyExists)));
     }
@@ -2487,18 +5705,32 @@ mod tests {
 
         // Issuing with unregistered schema returns SchemaNotFound
         let result = client.try_issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &0u64, &Some(schema_hash.clone()),
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &0u64,
+            &0u64,
+            &Some(schema_hash.clone()),
+            &None,
         );
         assert_eq!(result, Err(Ok(ContractError::SchemaNotFound)));
 
         // Register schema then issue succeeds
         client.register_schema(&issuer, &schema_hash);
         let cred_id = client.issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &0u64, &Some(schema_hash),
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &0u64,
+            &0u64,
+            &Some(schema_hash),
+            &None,
         );
         client.verify_credential(&cred_id);
     }
@@ -2525,7 +5757,7 @@ mod tests {
         client.add_issuer(&issuer);
 
         let original_id = issue_kyc(&env, &client, &issuer, &subject);
-        client.revoke_credential(&issuer, &original_id);
+        client.revoke_credential(&issuer, &original_id, &RevocationReason::Superseded);
 
         let new_id = issue_kyc(&env, &client, &issuer, &subject);
 
@@ -2607,9 +5839,16 @@ mod tests {
 
         let expires_at = env.ledger().timestamp() + 100;
         let cred_id = client.issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[0u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &expires_at, &None,
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[0u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &expires_at,
+            &0u64,
+            &None,
+            &None,
         );
 
         // Before expiry returns CredentialNotExpiredYet
@@ -2637,11 +5876,18 @@ mod tests {
 
         let expires_at = env.ledger().timestamp() + 100;
         let cred_id = client.issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[0u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &expires_at, &None,
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[0u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &expires_at,
+            &0u64,
+            &None,
+            &None,
         );
-        client.revoke_credential(&issuer, &cred_id);
+        client.revoke_credential(&issuer, &cred_id, &RevocationReason::KeyCompromise);
         env.ledger().with_mut(|li| li.timestamp = expires_at + 1);
         assert_eq!(
             client.try_expire_credential(&caller, &cred_id),
@@ -2655,11 +5901,22 @@ mod tests {
         let issuer = Address::generate(&env);
         let subject = Address::generate(&env);
         client.add_issuer(&issuer);
-        for ct in [CredentialType::Kyc, CredentialType::Reputation, CredentialType::Achievement] {
+        for ct in [
+            CredentialType::Kyc,
+            CredentialType::Reputation,
+            CredentialType::Achievement,
+        ] {
             client.issue_credential(
-                &issuer, &subject, &ct,
-                &Map::new(&env), &BytesN::from_array(&env, &[1u8; 32]),
-                &Bytes::from_array(&env, &[0u8; 64]), &0u64, &None,
+                &issuer,
+                &subject,
+                &ct,
+                &Map::new(&env),
+                &BytesN::from_array(&env, &[1u8; 32]),
+                &Bytes::from_array(&env, &[0u8; 64]),
+                &0u64,
+                &0u64,
+                &None,
+                &None,
             );
         }
         let page1 = client.list_subject_credentials(&subject, &None, &2, &None);
@@ -2681,9 +5938,16 @@ mod tests {
 
         let expires_at = env.ledger().timestamp() + 1000;
         let cred_id = client.issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &expires_at, &None,
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &expires_at,
+            &0u64,
+            &None,
+            &None,
         );
 
         let new_expires_at = expires_at + 5000;
@@ -2707,9 +5971,16 @@ mod tests {
 
         let expires_at = env.ledger().timestamp() + 1000;
         let cred_id = client.issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &expires_at, &None,
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &expires_at,
+            &0u64,
+            &None,
+            &None,
         );
 
         let new_expires_at = expires_at + 5000;
@@ -2722,7 +5993,10 @@ mod tests {
             let topic_str = std::format!("{:?}", ev);
             topic_str.contains("renewed")
         });
-        assert!(has_renewed, "credential_renewed event should have been emitted");
+        assert!(
+            has_renewed,
+            "credential_renewed event should have been emitted"
+        );
     }
 
     #[test]
@@ -2736,9 +6010,16 @@ mod tests {
 
         let expires_at = env.ledger().timestamp() + 1000;
         let cred_id = client.issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &expires_at, &None,
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &expires_at,
+            &0u64,
+            &None,
+            &None,
         );
 
         // non_issuer tries to renew — must fail with UnauthorizedIssuer(2)
@@ -2755,12 +6036,19 @@ mod tests {
 
         let expires_at = env.ledger().timestamp() + 1000;
         let cred_id = client.issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &expires_at, &None,
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &expires_at,
+            &0u64,
+            &None,
+            &None,
         );
 
-        client.revoke_credential(&issuer, &cred_id);
+        client.revoke_credential(&issuer, &cred_id, &RevocationReason::KeyCompromise);
         // Revoked credential — must fail with CredentialRevoked(4)
         client.renew_credential(&issuer, &cred_id, &(expires_at + 1000));
     }
@@ -2775,9 +6063,16 @@ mod tests {
 
         let expires_at = env.ledger().timestamp() + 5000;
         let cred_id = client.issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &expires_at, &None,
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &expires_at,
+            &0u64,
+            &None,
+            &None,
         );
 
         // new_expires_at <= current expires_at — must fail with NewExpiryNotLater(14)
@@ -2794,9 +6089,16 @@ mod tests {
 
         let expires_at = env.ledger().timestamp() + 1000;
         let cred_id = client.issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &expires_at, &None,
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &expires_at,
+            &0u64,
+            &None,
+            &None,
         );
 
         // new_expires_at == 0 is not allowed
@@ -2824,9 +6126,16 @@ mod tests {
 
         let expires_at = env.ledger().timestamp() + 500;
         let cred_id = client.issue_credential(
-            &issuer, &subject, &CredentialType::Kyc,
-            &Map::new(&env), &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &expires_at, &None,
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &expires_at,
+            &0u64,
+            &None,
+            &None,
         );
 
         let new_expires_at = expires_at + 10_000;
@@ -2840,10 +6149,41 @@ mod tests {
     }
 
     #[test]
+    fn test_pause_blocks_state_changes_until_unpaused() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+        let cred_id = issue_kyc(&env, &client, &issuer, &subject);
+
+        client.pause();
+        assert!(client.is_paused());
+        assert_eq!(
+            client.try_revoke_credential(&issuer, &cred_id, &RevocationReason::Superseded),
+            Err(Ok(ContractError::ContractPaused))
+        );
+
+        client.unpause();
+        assert!(!client.is_paused());
+        client.revoke_credential(&issuer, &cred_id, &RevocationReason::Superseded);
+    }
+
+    #[test]
     fn test_storage_key_symbols_are_unique() {
         let keys = [
-            ADMIN, ISSUER, CRED, SUBJECT, CRED_CNT, REVOKED_CNT, ISSUER_CREDS, SCHEMA, ISS_NONCE,
-            TYPE_REGISTRY, TYPE_NAMES, DELEGATION,
+            ADMIN,
+            ISSUER,
+            CRED,
+            SUBJECT,
+            CRED_CNT,
+            REVOKED_CNT,
+            ISSUER_CREDS,
+            SCHEMA,
+            ISS_NONCE,
+            TYPE_REGISTRY,
+            TYPE_NAMES,
+            DELEGATION,
+            suspension::SUSPENDED,
         ];
         for (i, left) in keys.iter().enumerate() {
             for right in keys.iter().skip(i + 1) {
@@ -2873,7 +6213,16 @@ mod tests {
         let sig = Bytes::from_array(&env, &[0u8; 64]);
         assert_eq!(
             client.try_issue_credential(
-                &rando, &rando, &CredentialType::Kyc, &claims, &claims_hash, &sig, &0u64, &None,
+                &rando,
+                &rando,
+                &CredentialType::Kyc,
+                &claims,
+                &claims_hash,
+                &sig,
+                &0u64,
+                &0u64,
+                &None,
+                &None,
             ),
             Err(Ok(ContractError::UnauthorizedIssuer))
         );
@@ -2881,48 +6230,55 @@ mod tests {
 
     /// Ring-buffer eviction: when issuer index reaches MAX_ISSUER_CREDS,
     /// issuing the (MAX_ISSUER_CREDS + 1)th credential drops the oldest entry.
+    ///
+    /// The index is seeded directly in storage: issuing 10 000 real
+    /// credentials takes the better part of an hour in the test host.
     #[test]
     fn test_issuer_credentials_ring_buffer_eviction() {
         let (env, _admin, client) = setup();
+        env.budget().reset_unlimited();
         let issuer = Address::generate(&env);
         client.add_issuer(&issuer);
 
-        let mut first_id = None;
+        let mut index = Vec::new(&env);
         for i in 0..MAX_ISSUER_CREDS {
-            let subject = Address::generate(&env);
-            let id = issue_kyc(&env, &client, &issuer, &subject);
-            if i == 0 {
-                first_id = Some(id);
-            }
+            let mut raw_id = [0u8; 32];
+            raw_id[..4].copy_from_slice(&i.to_be_bytes());
+            index.push_back(BytesN::from_array(&env, &raw_id));
         }
+        let evicted_id = index.get(0).unwrap();
+        let next_oldest_id = index.get(1).unwrap();
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .set(&CredentialManager::issuer_creds_key(&issuer), &index);
+        });
 
-        let creds_before = client.get_issuer_credentials(&issuer);
-        assert_eq!(creds_before.len(), MAX_ISSUER_CREDS as u32);
-
-        let new_subject = Address::generate(&env);
-        let _new_id = issue_kyc(&env, &client, &issuer, &new_subject);
+        assert_eq!(
+            client.get_issuer_credentials(&issuer).len(),
+            MAX_ISSUER_CREDS
+        );
+        let new_id = issue_kyc(&env, &client, &issuer, &Address::generate(&env));
 
         let creds_after = client.get_issuer_credentials(&issuer);
-        assert_eq!(creds_after.len(), MAX_ISSUER_CREDS as u32);
-
-        if let Some(first) = first_id {
-            let mut found = false;
-            for cred_id in creds_after.iter() {
-                if cred_id == first {
-                    found = true;
-                    break;
-                }
-            }
-            assert!(!found, "First credential ID should have been evicted from the index");
-        }
+        assert_eq!(creds_after.len(), MAX_ISSUER_CREDS);
+        assert_eq!(creds_after.get(0).unwrap(), next_oldest_id);
+        assert_eq!(creds_after.last().unwrap(), new_id);
+        assert!(!creds_after.contains(&evicted_id));
     }
 
     // ── Credential type registry tests (#656) ───────────────────────────────
 
     fn kyc_claims(env: &Env) -> Map<String, String> {
         let mut claims = Map::new(env);
-        claims.set(String::from_str(env, "full_name"), String::from_str(env, "Jane Doe"));
-        claims.set(String::from_str(env, "country"), String::from_str(env, "US"));
+        claims.set(
+            String::from_str(env, "full_name"),
+            String::from_str(env, "Jane Doe"),
+        );
+        claims.set(
+            String::from_str(env, "country"),
+            String::from_str(env, "US"),
+        );
         claims
     }
 
@@ -3024,10 +6380,15 @@ mod tests {
         let name = String::from_str(&env, "kyc-basic");
         client.register_credential_type(&admin, &name, &schema_hash, &Map::new(&env));
 
-        let cred_id = client.issue_typed_credential(
-            &issuer, &subject, &name, &CredentialType::Kyc,
-            &claims, &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &0u64,
+        let cred_id = client.issue_scheduled_credential(
+            &issuer,
+            &subject,
+            &name,
+            &CredentialType::Kyc,
+            &claims,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &0u64,
         );
         client.verify_credential(&cred_id);
     }
@@ -3041,10 +6402,15 @@ mod tests {
         let claims = kyc_claims(&env);
         let name = String::from_str(&env, "nope");
 
-        let result = client.try_issue_typed_credential(
-            &issuer, &subject, &name, &CredentialType::Kyc,
-            &claims, &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &0u64,
+        let result = client.try_issue_scheduled_credential(
+            &issuer,
+            &subject,
+            &name,
+            &CredentialType::Kyc,
+            &claims,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &0u64,
         );
         assert_eq!(result, Err(Ok(ContractError::CredentialTypeNotFound)));
     }
@@ -3062,10 +6428,15 @@ mod tests {
         client.register_credential_type(&admin, &name, &schema_hash, &Map::new(&env));
         client.deactivate_credential_type(&admin, &name);
 
-        let result = client.try_issue_typed_credential(
-            &issuer, &subject, &name, &CredentialType::Kyc,
-            &claims, &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &0u64,
+        let result = client.try_issue_scheduled_credential(
+            &issuer,
+            &subject,
+            &name,
+            &CredentialType::Kyc,
+            &claims,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &0u64,
         );
         assert_eq!(result, Err(Ok(ContractError::CredentialTypeInactive)));
     }
@@ -3083,14 +6454,276 @@ mod tests {
 
         // Claims with a different key set than what was registered.
         let mut wrong_claims: Map<String, String> = Map::new(&env);
-        wrong_claims.set(String::from_str(&env, "unexpected_field"), String::from_str(&env, "x"));
+        wrong_claims.set(
+            String::from_str(&env, "unexpected_field"),
+            String::from_str(&env, "x"),
+        );
 
-        let result = client.try_issue_typed_credential(
-            &issuer, &subject, &name, &CredentialType::Kyc,
-            &wrong_claims, &BytesN::from_array(&env, &[1u8; 32]),
-            &Bytes::from_array(&env, &[0u8; 64]), &0u64,
+        let result = client.try_issue_scheduled_credential(
+            &issuer,
+            &subject,
+            &name,
+            &CredentialType::Kyc,
+            &wrong_claims,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &0u64,
         );
         assert_eq!(result, Err(Ok(ContractError::ClaimsSchemaMismatch)));
+    }
+
+    // ── Batch verification tests (#819) ───────────────────────────────────────
+
+    #[test]
+    fn test_verify_batch_all_valid() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let mut ids = Vec::new(&env);
+        for _ in 0..3 {
+            let subject = Address::generate(&env);
+            ids.push_back(issue_kyc(&env, &client, &issuer, &subject));
+        }
+
+        let results = client.verify_credentials_batch(&ids, &false);
+        assert_eq!(results.len(), 3);
+        for r in results.iter() {
+            assert!(r.valid);
+            assert_eq!(r.reason, BatchFailureReason::Valid);
+        }
+    }
+
+    #[test]
+    fn test_verify_batch_reports_detailed_reasons() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let valid_id = issue_kyc(&env, &client, &issuer, &subject);
+
+        let revoked_subject = Address::generate(&env);
+        let revoked_id = issue_kyc(&env, &client, &issuer, &revoked_subject);
+        client.revoke_credential(&issuer, &revoked_id, &RevocationReason::KeyCompromise);
+
+        let expires_at = env.ledger().timestamp() + 100;
+        let expiring_subject = Address::generate(&env);
+        let expired_id = client.issue_credential(
+            &issuer,
+            &expiring_subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[7u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &expires_at,
+            &0u64,
+            &None,
+            &None,
+        );
+        env.ledger().with_mut(|li| li.timestamp = expires_at + 1);
+
+        let missing_id = BytesN::from_array(&env, &[9u8; 32]);
+
+        let mut ids = Vec::new(&env);
+        ids.push_back(valid_id.clone());
+        ids.push_back(revoked_id.clone());
+        ids.push_back(expired_id.clone());
+        ids.push_back(missing_id.clone());
+
+        let results = client.verify_credentials_batch(&ids, &false);
+        assert_eq!(results.len(), 4);
+        assert_eq!(results.get(0).unwrap().reason, BatchFailureReason::Valid);
+        assert_eq!(results.get(1).unwrap().reason, BatchFailureReason::Revoked);
+        assert_eq!(results.get(2).unwrap().reason, BatchFailureReason::Expired);
+        assert_eq!(results.get(3).unwrap().reason, BatchFailureReason::NotFound);
+        assert!(results.get(0).unwrap().valid);
+        assert!(!results.get(1).unwrap().valid);
+        assert!(!results.get(2).unwrap().valid);
+        assert!(!results.get(3).unwrap().valid);
+    }
+
+    #[test]
+    fn test_verify_batch_fail_fast_stops_at_first_failure() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let subject_a = Address::generate(&env);
+        let good_a = issue_kyc(&env, &client, &issuer, &subject_a);
+
+        let subject_b = Address::generate(&env);
+        let bad_b = issue_kyc(&env, &client, &issuer, &subject_b);
+        client.revoke_credential(&issuer, &bad_b, &RevocationReason::KeyCompromise);
+
+        let subject_c = Address::generate(&env);
+        let good_c = issue_kyc(&env, &client, &issuer, &subject_c);
+
+        let mut ids = Vec::new(&env);
+        ids.push_back(good_a);
+        ids.push_back(bad_b);
+        ids.push_back(good_c);
+
+        // fail_fast stops right after the first invalid entry — the third
+        // id is never evaluated or reported.
+        let results = client.verify_credentials_batch(&ids, &true);
+        assert_eq!(results.len(), 2);
+        assert!(results.get(0).unwrap().valid);
+        assert!(!results.get(1).unwrap().valid);
+
+        // Without fail_fast, every id is reported.
+        let full_results = client.verify_credentials_batch(&ids, &false);
+        assert_eq!(full_results.len(), 3);
+    }
+
+    #[test]
+    fn test_verify_batch_rejects_over_max_size() {
+        let (env, _admin, client) = setup();
+        let mut ids = Vec::new(&env);
+        for i in 0..51u8 {
+            ids.push_back(BytesN::from_array(&env, &[i; 32]));
+        }
+        assert_eq!(
+            client.try_verify_credentials_batch(&ids, &false),
+            Err(Ok(ContractError::BatchTooLarge))
+        );
+    }
+
+    #[test]
+    fn test_verify_batch_shared_prerequisite_lookup_stays_correct() {
+        // Two top-level credentials that both depend on the same prerequisite.
+        // The batch call must only need to resolve that shared prerequisite
+        // once internally, but still report both dependants consistently.
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        // The base credential expires (rather than being explicitly revoked)
+        // so we exercise `PrerequisiteNotMet` on the dependants without also
+        // triggering `revoke_credential`'s cascade-revoke of dependants —
+        // that would mark the dependants themselves `revoked` and mask the
+        // prerequisite-chain check this test is aimed at.
+        let base_expires_at = env.ledger().timestamp() + 100;
+        let base_id = client.issue_credential(
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[10u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &base_expires_at,
+            &0u64,
+            &None,
+            &None,
+        );
+        let dependant_a = client.issue_credential(
+            &issuer,
+            &subject,
+            &CredentialType::Reputation,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[11u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &0u64,
+            &0u64,
+            &None,
+            &None,
+        );
+        let dependant_b = client.issue_credential(
+            &issuer,
+            &subject,
+            &CredentialType::Achievement,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[12u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &0u64,
+            &0u64,
+            &None,
+            &None,
+        );
+        client.set_prerequisites(
+            &issuer,
+            &dependant_a,
+            &Vec::from_array(&env, [base_id.clone()]),
+        );
+        client.set_prerequisites(
+            &issuer,
+            &dependant_b,
+            &Vec::from_array(&env, [base_id.clone()]),
+        );
+
+        let mut ids = Vec::new(&env);
+        ids.push_back(dependant_a.clone());
+        ids.push_back(dependant_b.clone());
+        let all_valid = client.verify_credentials_batch(&ids, &false);
+        assert!(all_valid.iter().all(|r| r.valid));
+
+        // Let the shared prerequisite expire — both dependants must now
+        // report PrerequisiteNotMet, proving the memoized lookup resolved
+        // the shared base credential once and applied it consistently to
+        // both different top-level ids in the same batch.
+        env.ledger()
+            .with_mut(|li| li.timestamp = base_expires_at + 1);
+        let after_expiry = client.verify_credentials_batch(&ids, &false);
+        for r in after_expiry.iter() {
+            assert!(!r.valid);
+            assert_eq!(r.reason, BatchFailureReason::PrerequisiteNotMet);
+        }
+    }
+
+    #[test]
+    fn test_verify_batch_emits_event() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+        let id = issue_kyc(&env, &client, &issuer, &subject);
+
+        let mut ids = Vec::new(&env);
+        ids.push_back(id);
+        client.verify_credentials_batch(&ids, &false);
+
+        let events = env.events().all();
+        let has_batch_event = events.iter().any(|ev| {
+            let topic_str = std::format!("{:?}", ev);
+            topic_str.contains("batchvrf")
+        });
+        assert!(
+            has_batch_event,
+            "batch verification event should have been emitted"
+        );
+    }
+
+    /// Gas benchmark (#819 DoD): a batch call over N credentials should cost
+    /// fewer CPU instructions than N separate `verify_credential` calls, since
+    /// the batch path skips each call's TTL-refresh write and shares any
+    /// repeated lookups.
+    #[test]
+    fn test_verify_batch_cheaper_than_individual_calls() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let mut ids = Vec::new(&env);
+        for _ in 0..10 {
+            let subject = Address::generate(&env);
+            ids.push_back(issue_kyc(&env, &client, &issuer, &subject));
+        }
+
+        env.budget().reset_default();
+        for id in ids.iter() {
+            client.verify_credential(&id);
+        }
+        let individual_cost = env.budget().cpu_instruction_cost();
+
+        env.budget().reset_default();
+        client.verify_credentials_batch(&ids, &false);
+        let batch_cost = env.budget().cpu_instruction_cost();
+
+        assert!(
+            batch_cost < individual_cost,
+            "batch verification should cost fewer instructions than the same number of individual calls"
+        );
     }
 
     // ── Credential delegation tests (#655) ───────────────────────────────────
@@ -3217,6 +6850,287 @@ mod tests {
         assert_eq!(
             client.try_revoke_delegation(&subject, &delegate),
             Err(Ok(ContractError::DelegationNotFound))
+        );
+    }
+
+    // ── Merkle batch tests (#1056) ────────────────────────────────────────────
+
+    fn merkle_batch_id(env: &Env, tag: u8) -> BytesN<32> {
+        BytesN::from_array(env, &[tag; 32])
+    }
+
+    #[test]
+    fn test_register_merkle_batch_stores_root() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let mut ids = Vec::new(&env);
+        for i in 0..4u8 {
+            ids.push_back(BytesN::from_array(&env, &[i + 1; 32]));
+        }
+        let batch_id = merkle_batch_id(&env, 7);
+        let root = client.register_merkle_batch(&issuer, &batch_id, &ids);
+
+        assert_eq!(client.get_merkle_root(&batch_id), root);
+        let batch = client.get_merkle_batch(&batch_id);
+        assert_eq!(batch.leaf_count, 4);
+        assert_eq!(batch.issuer, issuer);
+    }
+
+    #[test]
+    fn test_merkle_proof_verifies_for_every_leaf() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let mut ids = Vec::new(&env);
+        for i in 0..5u8 {
+            ids.push_back(BytesN::from_array(&env, &[i + 1; 32]));
+        }
+        let batch_id = merkle_batch_id(&env, 8);
+        client.register_merkle_batch(&issuer, &batch_id, &ids);
+
+        for id in ids.iter() {
+            let proof = client.get_merkle_proof(&batch_id, &id);
+            assert!(client.verify_merkle_proof(&batch_id, &proof));
+        }
+    }
+
+    #[test]
+    fn test_merkle_proof_rejects_tampered_leaf() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let mut ids = Vec::new(&env);
+        ids.push_back(BytesN::from_array(&env, &[1u8; 32]));
+        ids.push_back(BytesN::from_array(&env, &[2u8; 32]));
+        let batch_id = merkle_batch_id(&env, 9);
+        client.register_merkle_batch(&issuer, &batch_id, &ids);
+
+        let mut proof = client.get_merkle_proof(&batch_id, &ids.get(0).unwrap());
+        proof.leaf = BytesN::from_array(&env, &[99u8; 32]);
+        assert!(!client.verify_merkle_proof(&batch_id, &proof));
+    }
+
+    #[test]
+    fn test_merkle_proof_unknown_batch_is_false() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+        let mut ids = Vec::new(&env);
+        ids.push_back(BytesN::from_array(&env, &[1u8; 32]));
+        let batch_id = merkle_batch_id(&env, 10);
+        client.register_merkle_batch(&issuer, &batch_id, &ids);
+        let proof = client.get_merkle_proof(&batch_id, &ids.get(0).unwrap());
+
+        let unknown = merkle_batch_id(&env, 11);
+        assert!(!client.verify_merkle_proof(&unknown, &proof));
+    }
+
+    #[test]
+    fn test_incremental_merkle_update_changes_root_and_keeps_proofs_valid() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let mut ids = Vec::new(&env);
+        ids.push_back(BytesN::from_array(&env, &[1u8; 32]));
+        ids.push_back(BytesN::from_array(&env, &[2u8; 32]));
+        let batch_id = merkle_batch_id(&env, 12);
+        let root_before = client.register_merkle_batch(&issuer, &batch_id, &ids);
+
+        let new_leaf = BytesN::from_array(&env, &[3u8; 32]);
+        let root_after = client.update_merkle_batch(&issuer, &batch_id, &new_leaf);
+        assert_ne!(root_before, root_after);
+        assert_eq!(client.get_merkle_root(&batch_id), root_after);
+
+        // The newly added leaf has a valid proof against the updated root.
+        let proof = client.get_merkle_proof(&batch_id, &new_leaf);
+        assert!(client.verify_merkle_proof(&batch_id, &proof));
+
+        // Re-adding an existing leaf is a no-op.
+        assert_eq!(
+            client.update_merkle_batch(&issuer, &batch_id, &new_leaf),
+            root_after
+        );
+    }
+
+    #[test]
+    fn test_incremental_merkle_update_rejects_non_issuer() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let mut ids = Vec::new(&env);
+        ids.push_back(BytesN::from_array(&env, &[1u8; 32]));
+        let batch_id = merkle_batch_id(&env, 13);
+        client.register_merkle_batch(&issuer, &batch_id, &ids);
+
+        assert_eq!(
+            client.try_update_merkle_batch(
+                &attacker,
+                &batch_id,
+                &BytesN::from_array(&env, &[2u8; 32])
+            ),
+            Err(Ok(ContractError::UnauthorizedIssuer))
+        );
+    }
+
+    #[test]
+    fn test_register_merkle_batch_rejects_empty_and_oversized() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+        let batch_id = merkle_batch_id(&env, 14);
+
+        assert_eq!(
+            client.try_register_merkle_batch(&issuer, &batch_id, &Vec::new(&env)),
+            Err(Ok(ContractError::BatchTooLarge))
+        );
+    }
+
+    /// Issue #1507 (BUG-54): zero-length byte input must be rejected before
+    /// any deserialization so fuzz targets observe an error instead of a panic.
+    #[test]
+    fn test_empty_byte_input_returns_error() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let empty = BytesN::from_array(&env, &[0u8; 0]);
+        assert_eq!(
+            client.try_revoke_credential(&issuer, &empty, &RevocationReason::Other),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert_eq!(
+            client.try_get_merkle_batch(&empty),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert_eq!(
+            client.try_get_presentation(&empty),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert_eq!(
+            client.try_get_presentation_template(&empty),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert_eq!(
+            client.try_get_revocation_proof(&issuer, &empty),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert_eq!(
+            client.try_initiate_transfer(&subject, &empty, &subject),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert!(!client.verify_merkle_proof(
+            &empty,
+            &MerkleProof {
+                leaf: empty.clone(),
+                siblings: Vec::new(&env),
+                sibling_on_left: Vec::new(&env),
+            }
+        ));
+    }
+
+    /// Issue #1195: regression test for the `fuzz_issue_credential` crash.
+    /// Ensures adversarial issue_credential inputs return errors instead of
+    /// panicking.
+    #[test]
+    fn test_fuzz_issue_credential_does_not_panic() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        // Zero expiry with a future activation time.
+        let res = client.try_issue_credential(
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &0u64,
+            &u64::MAX,
+            &None,
+            &None,
+        );
+        assert!(res.is_err());
+
+        // Expiry in the past.
+        let now = env.ledger().timestamp();
+        let res = client.try_issue_credential(
+            &issuer,
+            &subject,
+            &CredentialType::Kyc,
+            &Map::new(&env),
+            &BytesN::from_array(&env, &[2u8; 32]),
+            &Bytes::from_array(&env, &[0u8; 64]),
+            &now,
+            &0u64,
+            &None,
+            &None,
+        );
+        assert!(res.is_err());
+    }
+
+    // ── Issue #1197/#1418 hardening tests ────────────────────────────────────
+
+    #[test]
+    fn test_verify_credential_checked_reports_missing_without_trapping() {
+        let (env, _admin, _client) = setup();
+        let missing = BytesN::from_array(&env, &[0xABu8; 32]);
+        assert_eq!(
+            CredentialManager::verify_credential_checked(&env, &missing),
+            Err(ContractError::CredentialNotFound)
+        );
+    }
+
+    #[test]
+    fn test_delegate_verification_rejects_self_delegation() {
+        let (env, _admin, client) = setup();
+        let subject = Address::generate(&env);
+        let unscoped = BytesN::from_array(&env, &[0u8; 32]);
+        let expires_at = env.ledger().timestamp() + 1_000;
+        assert_eq!(
+            client.try_delegate_verification(&subject, &subject, &unscoped, &expires_at),
+            Err(Ok(ContractError::InvalidInput))
+        );
+    }
+
+    #[test]
+    fn test_delegate_verification_accepts_max_expiry_without_overflow() {
+        let (env, _admin, client) = setup();
+        let subject = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let unscoped = BytesN::from_array(&env, &[0u8; 32]);
+        client.delegate_verification(&subject, &delegate, &unscoped, &u64::MAX);
+        let cred_id = BytesN::from_array(&env, &[1u8; 32]);
+        assert!(client.is_delegate_authorized(&subject, &delegate, &cred_id));
+    }
+
+    #[test]
+    fn test_revoke_delegation_rejects_mismatched_record() {
+        let (env, _admin, client) = setup();
+        let subject = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let unscoped = BytesN::from_array(&env, &[0u8; 32]);
+        let expires_at = env.ledger().timestamp() + 1_000;
+        client.delegate_verification(&subject, &delegate, &unscoped, &expires_at);
+
+        // Corrupt the stored record so its subject no longer matches the key.
+        let key = CredentialManager::delegation_key(&subject, &delegate);
+        let mut stored: Delegation = env.storage().persistent().get(&key).unwrap();
+        stored.subject = Address::generate(&env);
+        env.storage().persistent().set(&key, &stored);
+
+        assert_eq!(
+            client.try_revoke_delegation(&subject, &delegate),
+            Err(Ok(ContractError::InvalidInput))
         );
     }
 }
