@@ -17,7 +17,7 @@ const {
  */
 function createNonceStore(redisClient, options = {}) {
   if (redisClient) {
-    return new RedisNonceStore(redisClient, options);
+    return new RedisNonceStore({ redis: redisClient, ...options });
   }
   return new NonceStore(options);
 }
