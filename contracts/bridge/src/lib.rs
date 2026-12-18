@@ -14,6 +14,7 @@ const CACHE: Symbol = symbol_short!("CACHE");
 const RATE: Symbol = symbol_short!("RATE");
 const EVENT_VERSION: u32 = 1;
 const MAX_PROOF_DEPTH: u32 = 32;
+const MAX_DOCUMENT_BYTES: u32 = 4096;
 const MAX_CACHE_TTL: u64 = 86_400;
 const RATE_WINDOW_SECS: u64 = 60;
 const MAX_CALLS_PER_WINDOW: u32 = 20;
@@ -124,6 +125,9 @@ impl DidBridge {
         // Validate the DID identifier before touching storage or hashing so
         // malformed input is rejected with a typed error instead of trapping.
         Self::validate_did(&env, &did_identifier)?;
+        if document.len() > MAX_DOCUMENT_BYTES {
+            return Err(BridgeError::InvalidInput);
+        }
         if siblings.len() > MAX_PROOF_DEPTH {
             return Err(BridgeError::ProofTooDeep);
         }
