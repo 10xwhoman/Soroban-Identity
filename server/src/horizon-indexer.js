@@ -1,6 +1,8 @@
-'use strict';
-
-const { Horizon } = require('@stellar/stellar-sdk');
+import { Horizon, xdr, scValToNative } from '@stellar/stellar-sdk';
+import {
+  MAX_EVENT_ATTEMPTS,
+  deadLetterPublisherFromEnv,
+} from './indexer-dlq.js';
 
 /**
  * Horizon event indexer service.
@@ -9,6 +11,11 @@ const { Horizon } = require('@stellar/stellar-sdk');
  * decodes event topics/values, and upserts rows into the `contract_events`
  * table idempotently. Supports configurable poll interval, exponential
  * backoff on errors, graceful shutdown, and a start/stop API.
+ *
+ * Poison events: an event that fails processing MAX_EVENT_ATTEMPTS (3)
+ * times is moved to the dead-letter queue (SQS, see indexer-dlq.js) for
+ * manual inspection and replay, an alert is raised, and polling continues
+ * past it instead of retrying the same page forever (#1491).
  */
 
 const DEFAULT_POLL_INTERVAL_MS = 5000;
@@ -26,8 +33,6 @@ const DEFAULT_BACKOFF_MAX_MS = 60000;
 function decodeScVal(base64Xdr) {
   if (base64Xdr == null) return null;
   try {
-    // Lazy require to avoid hard dependency at module load time.
-    const { xdr, scValToNative } = require('@stellar/stellar-sdk');
     const scVal = xdr.ScVal.fromXDR(base64Xdr, 'base64');
     return scValToNative(scVal);
   } catch (err) {
@@ -84,6 +89,13 @@ class HorizonIndexer {
    * @param {number} [options.backoffBaseMs] - Base backoff delay.
    * @param {number} [options.backoffMaxMs] - Max backoff delay.
    * @param {object} [options.logger] - Logger with info/warn/error methods.
+   * @param {number} [options.maxEventAttempts] - Failures before an event is
+   *   dead-lettered (default 3).
+   * @param {object} [options.deadLetterPublisher] - Publisher with
+   *   `publish(message)`; defaults to the SQS publisher configured via
+   *   INDEXER_DLQ_SQS_URL, or null when unconfigured.
+   * @param {Function} [options.onDeadLetter] - Alert hook called with the
+   *   dead-letter message after a successful DLQ publish.
    */
   constructor(options = {}) {
     if (!options.db || typeof options.db.query !== 'function') {
@@ -113,6 +125,19 @@ class HorizonIndexer {
     this.backoffMaxMs =
       options.backoffMaxMs != null ? options.backoffMaxMs : DEFAULT_BACKOFF_MAX_MS;
     this.logger = options.logger || console;
+    this.maxEventAttempts =
+      options.maxEventAttempts != null
+        ? options.maxEventAttempts
+        : Number(process.env.HORIZON_INDEXER_MAX_EVENT_ATTEMPTS) || MAX_EVENT_ATTEMPTS;
+    this.deadLetterPublisher =
+      options.deadLetterPublisher !== undefined
+        ? options.deadLetterPublisher
+        : deadLetterPublisherFromEnv();
+    this.onDeadLetter = options.onDeadLetter || null;
+    // eventId -> consecutive processing failures
+    this.eventAttempts = new Map();
+    // eventIds already moved to the DLQ; never dead-letter twice
+    this.deadLetteredEventIds = new Set();
 
     this.server = new Horizon.Server(this.horizonUrl);
 
@@ -158,8 +183,108 @@ class HorizonIndexer {
   }
 
   /**
+   * Upsert one normalized event. Extracted so failures can be tracked
+   * per event for dead-lettering.
+   *
+   * @param {object} ev
+   * @returns {Promise<void>}
+   */
+  async upsertEvent(ev) {
+    await this.db.query(
+      `INSERT INTO contract_events
+         (id, contract_id, ledger, ledger_closed_at, paging_token, type, topics, value, in_successful_contract_call, raw, indexed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         contract_id = EXCLUDED.contract_id,
+         ledger = EXCLUDED.ledger,
+         ledger_closed_at = EXCLUDED.ledger_closed_at,
+         paging_token = EXCLUDED.paging_token,
+         type = EXCLUDED.type,
+         topics = EXCLUDED.topics,
+         value = EXCLUDED.value,
+         in_successful_contract_call = EXCLUDED.in_successful_contract_call,
+         raw = EXCLUDED.raw,
+         indexed_at = NOW()`,
+      [
+        ev.id,
+        ev.contract_id,
+        ev.ledger,
+        ev.ledger_closed_at,
+        ev.paging_token,
+        ev.type,
+        JSON.stringify(ev.topics),
+        JSON.stringify(ev.value),
+        ev.in_successful_contract_call,
+        JSON.stringify(ev.raw),
+      ]
+    );
+  }
+
+  /**
+   * Move a poison event to the dead-letter queue and raise an alert.
+   * The message carries the raw event so it can be inspected in SQS and
+   * replayed with replayDeadLetter() or the console's DLQ redrive.
+   *
+   * @param {object} ev - normalized event
+   * @param {Error} err - last processing error
+   * @param {number} attempts
+   * @returns {Promise<void>}
+   */
+  async deadLetterEvent(ev, err, attempts) {
+    const message = {
+      eventId: ev.id,
+      contractId: ev.contract_id,
+      attempts,
+      error: err && err.message ? err.message : String(err),
+      failedAt: new Date().toISOString(),
+      event: ev.raw,
+    };
+    const { messageId } = await this.deadLetterPublisher.publish(message);
+    this.deadLetteredEventIds.add(ev.id);
+    this.eventAttempts.delete(ev.id);
+    this.logger.error(
+      `[horizon-indexer] ALERT: event ${ev.id} dead-lettered after ${attempts} failed attempts` +
+        (messageId ? ` (DLQ message ${messageId})` : '') +
+        `: ${message.error}`
+    );
+    if (this.onDeadLetter) {
+      try {
+        await this.onDeadLetter({ ...message, messageId });
+      } catch (alertErr) {
+        this.logger.error(
+          '[horizon-indexer] Dead-letter alert hook failed:',
+          alertErr && alertErr.message ? alertErr.message : alertErr
+        );
+      }
+    }
+  }
+
+  /**
+   * Replay one dead-letter message: re-process its raw event. On success
+   * the event's failure tracking is cleared so it is treated as new.
+   *
+   * @param {object} message - DLQ message as published by deadLetterEvent
+   * @returns {Promise<void>}
+   */
+  async replayDeadLetter(message) {
+    const raw = message && message.event ? message.event : message;
+    const ev = normalizeEvent(raw);
+    await this.upsertEvent(ev);
+    this.eventAttempts.delete(ev.id);
+    this.deadLetteredEventIds.delete(ev.id);
+  }
+
+  /**
    * Upsert a batch of normalized events into the `contract_events` table.
    * Idempotent on the event `id` primary key.
+   *
+   * Failure handling (#1491): a failing event is retried on later poll
+   * cycles; after `maxEventAttempts` (default 3) consecutive failures it
+   * is moved to the dead-letter queue and skipped, so one poison event
+   * cannot block the cursor forever. Events that have not yet exhausted
+   * their attempts rethrow, so the page is retried with backoff. If no
+   * DLQ publisher is configured the error also rethrows rather than
+   * silently dropping the event.
    *
    * @param {object[]} events
    * @returns {Promise<number>} number of rows upserted
@@ -170,35 +295,27 @@ class HorizonIndexer {
     let count = 0;
     for (const ev of events) {
       if (!ev.id) continue;
-      await this.db.query(
-        `INSERT INTO contract_events
-           (id, contract_id, ledger, ledger_closed_at, paging_token, type, topics, value, in_successful_contract_call, raw, indexed_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
-         ON CONFLICT (id) DO UPDATE SET
-           contract_id = EXCLUDED.contract_id,
-           ledger = EXCLUDED.ledger,
-           ledger_closed_at = EXCLUDED.ledger_closed_at,
-           paging_token = EXCLUDED.paging_token,
-           type = EXCLUDED.type,
-           topics = EXCLUDED.topics,
-           value = EXCLUDED.value,
-           in_successful_contract_call = EXCLUDED.in_successful_contract_call,
-           raw = EXCLUDED.raw,
-           indexed_at = NOW()`,
-        [
-          ev.id,
-          ev.contract_id,
-          ev.ledger,
-          ev.ledger_closed_at,
-          ev.paging_token,
-          ev.type,
-          JSON.stringify(ev.topics),
-          JSON.stringify(ev.value),
-          ev.in_successful_contract_call,
-          JSON.stringify(ev.raw),
-        ]
-      );
-      count += 1;
+      if (this.deadLetteredEventIds.has(ev.id)) continue;
+      try {
+        await this.upsertEvent(ev);
+        this.eventAttempts.delete(ev.id);
+        count += 1;
+      } catch (err) {
+        const attempts = (this.eventAttempts.get(ev.id) || 0) + 1;
+        this.eventAttempts.set(ev.id, attempts);
+        if (attempts < this.maxEventAttempts) throw err;
+        if (!this.deadLetterPublisher) {
+          this.logger.error(
+            `[horizon-indexer] Event ${ev.id} failed ${attempts} times but no ` +
+              'dead-letter queue is configured (set INDEXER_DLQ_SQS_URL); ' +
+              'keeping it for retry instead of dropping it.'
+          );
+          throw err;
+        }
+        // If publishing to the DLQ itself fails this throws and the page
+        // is retried: the event is preserved, never silently lost.
+        await this.deadLetterEvent(ev, err, attempts);
+      }
     }
     return count;
   }
@@ -365,9 +482,4 @@ class HorizonIndexer {
   }
 }
 
-module.exports = {
-  HorizonIndexer,
-  decodeScVal,
-  decodeTopics,
-  normalizeEvent,
-};
+export { HorizonIndexer, decodeScVal, decodeTopics, normalizeEvent };
