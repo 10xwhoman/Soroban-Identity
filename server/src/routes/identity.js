@@ -7,6 +7,7 @@ import {
 import { validateDid, validateAttestationId, validateSignedXdr } from '../validation.js';
 import { buildFeeBumpXdr, FeeBumpError, inspectSorobanInvocation } from '../fee-bump.js';
 import { scValToNative } from '@stellar/stellar-sdk';
+import { createDispute, listDisputes, resolveDispute, DisputeError } from '../disputes.js';
 
 const MAX_BATCH_ATTESTATIONS = 50;
 
@@ -80,8 +81,12 @@ async function getAttestation(soroban, id) {
       // Older deployments and RPC outages can still use the legacy index.
     }
   }
-  const { getAttestationById } = await import('../storage.js');
-  return getAttestationById(id);
+  try {
+    const { getAttestationById } = await import('../storage.js');
+    return await getAttestationById(id);
+  } catch {
+    return null;
+  }
 }
 
 function sameAccount(left, right) {
@@ -245,6 +250,65 @@ export function createIdentityRouter({ config, soroban, logger = console, realti
       } catch (error) {
         logger.error?.({ error: error.message, attestationId: validId.id }, 'Failed to submit attestation revocation');
         return errorResponse(res, 502, 'TRANSACTION_SUBMISSION_FAILED', 'The revocation transaction could not be submitted.');
+      }
+    }
+
+    // Claim dispute workflow (#1489): raise a dispute against an
+    // attestation; it enters the arbitrator review queue as pending_review.
+    const disputeMatch = path.match(/^\/attestation\/([^/]+)\/dispute$/);
+    if (req.method === 'POST' && disputeMatch) {
+      if (!(await requireAuth(req, res, config, ['credentials:write']))) return true;
+      let rawId;
+      try { rawId = decodeURIComponent(disputeMatch[1]); } catch { return errorResponse(res, 400, 'INVALID_ATTESTATION_ID', 'Attestation id is malformed.'); }
+      const validId = validateAttestationId(rawId);
+      if (!validId.ok) return handledJson(res, 400, validId.error);
+      const record = await getAttestation(soroban, validId.id);
+      if (!record) return errorResponse(res, 404, 'ATTESTATION_NOT_FOUND', 'Attestation was not found.');
+      if (record.revoked === true || record.status === 'revoked') {
+        return errorResponse(res, 409, 'ATTESTATION_REVOKED', 'A revoked attestation cannot be disputed.');
+      }
+      const body = await readBody(req, res, config);
+      if (!body) return true;
+      try {
+        const dispute = await createDispute({
+          attestationId: validId.id,
+          reporter: req.issuer ?? req.userId ?? body.reporter,
+          reason: body.reason,
+        });
+        realtime?.emitAttestationEvent?.('disputed', { id: validId.id, disputeId: dispute.id, reporter: dispute.reporter });
+        return handledJson(res, 201, { dispute });
+      } catch (error) {
+        if (error instanceof DisputeError) return errorResponse(res, error.status, error.code, error.message);
+        logger.error?.({ error: error.message, attestationId: validId.id }, 'Failed to create attestation dispute');
+        return errorResponse(res, 500, 'DISPUTE_CREATE_FAILED', 'The dispute could not be created.');
+      }
+    }
+
+    // Arbitrator review queue (#1489).
+    if (req.method === 'GET' && path === '/disputes') {
+      if (!(await requireAuth(req, res, config, ['credentials:write']))) return true;
+      const url = new URL(req.url ?? '/disputes', 'http://localhost');
+      const status = url.searchParams.get('status') ?? 'pending_review';
+      const disputes = await listDisputes(status === 'all' ? {} : { status });
+      return handledJson(res, 200, { disputes, count: disputes.length });
+    }
+
+    const resolveMatch = path.match(/^\/disputes\/([^/]+)\/resolve$/);
+    if (req.method === 'POST' && resolveMatch) {
+      if (!(await requireAuth(req, res, config, ['credentials:write']))) return true;
+      const body = await readBody(req, res, config);
+      if (!body) return true;
+      try {
+        const dispute = await resolveDispute(decodeURIComponent(resolveMatch[1]), {
+          decision: body.decision,
+          arbitrator: req.issuer ?? req.userId ?? body.arbitrator ?? null,
+        });
+        realtime?.emitAttestationEvent?.('dispute_resolved', { id: dispute.attestationId, disputeId: dispute.id, decision: dispute.decision });
+        return handledJson(res, 200, { dispute });
+      } catch (error) {
+        if (error instanceof DisputeError) return errorResponse(res, error.status, error.code, error.message);
+        logger.error?.({ error: error.message }, 'Failed to resolve attestation dispute');
+        return errorResponse(res, 500, 'DISPUTE_RESOLVE_FAILED', 'The dispute could not be resolved.');
       }
     }
 

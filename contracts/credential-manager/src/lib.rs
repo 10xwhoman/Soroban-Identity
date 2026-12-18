@@ -29,7 +29,7 @@ pub use presentation::{
 };
 
 mod attestation;
-pub use attestation::{Attestation, AttestationInput, AttestationRecord};
+pub use attestation::{Attestation, AttestationDispute, AttestationInput, AttestationRecord};
 
 mod oracle;
 pub use oracle::{DataFeedSchema, OracleConfig, OracleNode, OracleRequest, OracleResponse};
@@ -366,6 +366,12 @@ pub enum ContractError {
     /// Issue #1361: multi-sig signers are configured, so this admin operation
     /// must go through `propose_admin_action` / `approve_admin_action`.
     MultiSigRequired = 89,
+    /// Issue #1489: attestation dispute not found.
+    DisputeNotFound = 90,
+    /// Issue #1489: reporter already has a pending dispute on this attestation.
+    DisputeAlreadyOpen = 91,
+    /// Issue #1489: dispute was already resolved.
+    DisputeAlreadyResolved = 92,
 }
 
 // ── Data types ────────────────────────────────────────────────────────────────
@@ -2813,6 +2819,46 @@ impl CredentialManager {
         attestation::revoke_attestation(&env, &issuer, &attestation_id)
     }
 
+    /// Raises a dispute against an attestation (#1489). The dispute enters
+    /// the arbitrator review queue as pending.
+    pub fn raise_attestation_dispute(
+        env: Env,
+        reporter: Address,
+        attestation_id: BytesN<32>,
+        reason: String,
+    ) -> Result<AttestationDispute, ContractError> {
+        attestation::raise_dispute(&env, &reporter, &attestation_id, &reason)
+            .map_err(Self::attestation_error)
+    }
+
+    pub fn get_attestation_dispute(
+        env: Env,
+        attestation_id: BytesN<32>,
+        reporter: Address,
+    ) -> Result<AttestationDispute, ContractError> {
+        attestation::get_dispute(&env, &attestation_id, &reporter)
+            .ok_or(ContractError::DisputeNotFound)
+    }
+
+    /// Pending attestation disputes awaiting arbitrator review, oldest first.
+    pub fn list_attestation_dispute_queue(env: Env) -> Vec<AttestationDispute> {
+        attestation::list_dispute_queue(&env)
+    }
+
+    /// Resolves a pending dispute (admin/arbitrator only). An upheld dispute
+    /// revokes the attestation.
+    pub fn resolve_attestation_dispute(
+        env: Env,
+        arbitrator: Address,
+        attestation_id: BytesN<32>,
+        reporter: Address,
+        upheld: bool,
+    ) -> Result<AttestationDispute, ContractError> {
+        Self::require_admin_caller(&env, &arbitrator)?;
+        attestation::resolve_dispute(&env, &arbitrator, &attestation_id, &reporter, upheld)
+            .map_err(Self::attestation_error)
+    }
+
     pub fn verify_credential(env: Env, credential_id: BytesN<32>) -> Result<(), ContractError> {
         let key = Self::cred_key(&credential_id);
         match env.storage().persistent().get::<_, Credential>(&key) {
@@ -4341,6 +4387,10 @@ impl CredentialManager {
             2 | 3 | 5 => ContractError::InvalidInput,
             4 => ContractError::CredentialAlreadyExists,
             6 => ContractError::BatchTooLarge,
+            7 => ContractError::DisputeNotFound,
+            8 => ContractError::CredentialRevoked,
+            10 => ContractError::DisputeAlreadyOpen,
+            11 => ContractError::DisputeAlreadyResolved,
             _ => ContractError::InvalidInput,
         }
     }
