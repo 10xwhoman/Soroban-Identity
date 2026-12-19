@@ -23,14 +23,22 @@ export function openTelemetryHttpMiddleware(tracer = defaultTracer) {
     // Inject traceparent in response headers for client visibility
     tracer.injectContext(span, res);
     res.setHeader('X-Trace-Id', span.traceId);
+    const correlationId = req.correlationId ?? req.requestId ?? req.headers['x-correlation-id'] ?? req.headers['x-request-id'] ?? span.traceId;
+    res.setHeader('X-Correlation-ID', correlationId);
+    res.setHeader('X-Request-ID', correlationId);
+    req.traceId = span.traceId;
+    req.spanId = span.spanId;
 
-    // Bind span in request context
+    // Bind span in request context. `run` keeps the context attached to every
+    // async continuation, including database queries that resolve later.
     const currentStore = requestContextStore.getStore() || {};
-    requestContextStore.enterWith({
+    const traceStore = {
       ...currentStore,
       span,
       tracer,
-    });
+      traceId: span.traceId,
+      spanId: span.spanId,
+    };
 
     const originalEnd = res.end;
     res.end = function (...args) {
@@ -44,7 +52,7 @@ export function openTelemetryHttpMiddleware(tracer = defaultTracer) {
       return originalEnd.apply(this, args);
     };
 
-    if (typeof next === 'function') next();
+    if (typeof next === 'function') requestContextStore.run(traceStore, next);
   };
 }
 

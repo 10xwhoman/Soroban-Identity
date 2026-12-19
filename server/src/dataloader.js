@@ -130,6 +130,13 @@ export class DataLoader {
  * Once loaded, every credential in the snapshot is primed into
  * `credentialLoader`, so by-id lookups resolve from cache.
  *
+ * Credential-backed loaders share one request-scoped snapshot of the store
+ * (#1078). The first loader (or an explicit `prefetchCredentials()` call)
+ * reads the store once; every other credential, list, and reputation lookup
+ * in the same request reuses that read instead of making its own round trip.
+ * Once loaded, every credential in the snapshot is primed into
+ * `credentialLoader`, so by-id lookups resolve from cache.
+ *
  * @param {object} context
  * @param {object} context.config
  * @param {object} [context.soroban]
@@ -147,6 +154,9 @@ export function createDataLoaders({
   readAll = readCredentials,
   readAttestationsForDids = listAttestationsForDids,
 }) {
+ * @returns {object}
+ */
+export function createDataLoaders({ config, soroban, readAll = readCredentials }) {
   let credentialSnapshot = null;
 
   /**

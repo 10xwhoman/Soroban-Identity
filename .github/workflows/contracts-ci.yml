@@ -1,46 +1,42 @@
 name: Contracts CI
 
 on:
-  workflow_dispatch:
-  push:
-    branches: [main]
   pull_request:
-    branches: [main]
-
-env:
-  CARGO_TERM_COLOR: always
-  # WASM size budgets in bytes (64KB default for all contracts)
-  IDENTITY_REGISTRY_SIZE_BUDGET: 65536
-  CREDENTIAL_MANAGER_SIZE_BUDGET: 65536
-  REPUTATION_SIZE_BUDGET: 65536
+    branches:
+      - main
+  push:
+    branches:
+      - main
 
 jobs:
-  lint:
-    name: Clippy Lint
+  contract-tests:
+    name: Soroban Contract Tests
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Install Rust stable with clippy
+      - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-          components: clippy
 
-      - name: Cache Rust toolchain and Cargo registry
-        uses: actions/cache@v4
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            contracts/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('contracts/**/Cargo.lock') }}
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
+
+      - name: Run contract tests
+        run: cargo test --workspace
 
       - name: Run clippy
         working-directory: contracts
@@ -52,7 +48,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable with rustfmt
         uses: dtolnay/rust-toolchain@stable
@@ -61,7 +57,7 @@ jobs:
           components: rustfmt
 
       - name: Cache Rust toolchain and Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -83,7 +79,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -91,7 +87,7 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: Cache Rust toolchain and Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -109,6 +105,10 @@ jobs:
 
       - name: Test identity-registry
         working-directory: contracts/identity-registry
+        run: cargo test
+
+      - name: Test governance
+        working-directory: contracts/governance
         run: cargo test
 
       - name: Test credential-manager
@@ -135,7 +135,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Verify deployed contracts through server health endpoint
         env:

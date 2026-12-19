@@ -540,6 +540,16 @@ async function executeParsedQuery(queryString, variables, rootResolvers, context
     // Mutation fields run serially, in document order, per the GraphQL spec.
     for (const { fieldName, resolver, args, subFieldsRaw } of selections) {
       result[fieldName] = shape(await resolver(args, context, { subFieldsRaw }), subFieldsRaw);
+
+  const shape = (resolvedValue, subFieldsRaw) =>
+    subFieldsRaw && resolvedValue && typeof resolvedValue === 'object'
+      ? selectSubFields(resolvedValue, subFieldsRaw)
+      : resolvedValue;
+
+  if (isMutation) {
+    // Mutation fields run serially, in document order, per the GraphQL spec.
+    for (const { fieldName, resolver, args, subFieldsRaw } of selections) {
+      result[fieldName] = shape(await resolver(args, context), subFieldsRaw);
     }
     return result;
   }
@@ -560,6 +570,7 @@ async function executeParsedQuery(queryString, variables, rootResolvers, context
   const values = await Promise.all(
     selections.map(({ resolver, args, subFieldsRaw }) =>
       resolver(args, context, { subFieldsRaw }))
+    selections.map(({ resolver, args }) => resolver(args, context))
   );
   selections.forEach(({ fieldName, subFieldsRaw }, i) => {
     result[fieldName] = shape(values[i], subFieldsRaw);
