@@ -182,6 +182,7 @@ import {
 import { CacheManager, CACHE_TTL, cacheKey } from "./cache/index.js";
 import { MeteringService, meteringMiddleware, handleBillingRoutes } from "./billing/index.js";
 import { createRequestDeduplication } from "./middleware/dedupe.js";
+import { createDelegationExpiryMiddleware } from "./middleware/delegation-expiry.js";
 import { createIdentityRouter } from "./routes/identity.js";
 import { verifyJwt } from "./jwt-auth.js";
 import { createIpfsStorage } from "./ipfs-storage.js";
@@ -288,6 +289,7 @@ export function createApp({
   meteringService = null,
   ipfsStorage = createIpfsStorage(config),
   accountLinksService = new AccountLinksService(config, { emailTransport }),
+  delegationVerifier = null,
 }) {
   // Expose the key service on config so http-utils.requireAuth can validate
   // issued API keys instead of falling back to the single admin key.
@@ -431,6 +433,15 @@ export function createApp({
   // attestation issuance and attestation revocation. The router owns its own
   // validation, auth, rate limiting and metrics so the handlers below stay
   // focused on the legacy credential API.
+  // #1495: server-side delegation expiry. Requests claiming a delegation
+  // (x-delegate-address + x-delegation-subject) are checked against the
+  // contract before routing; see middleware/delegation-expiry.js.
+  const delegationExpiry = createDelegationExpiryMiddleware({
+    soroban,
+    verifyDelegate: delegationVerifier,
+    logger,
+  });
+
   const identityRouter = createIdentityRouter({
     config,
     soroban,
@@ -584,6 +595,14 @@ export function createApp({
       // Preflight OPTIONS request
       return res.writeHead(204).end();
     }
+
+    // #1495: enforce delegation expiry server-side. This must run before
+    // the mock-API and identity-router dispatch below (and before the JWT
+    // expiry check further down), otherwise /identity/* and mock routes
+    // would accept expired/revoked delegate keys unchecked. Security and
+    // CORS headers are already set, and CORS preflight has returned above,
+    // so only actual delegated requests are verified here.
+    if (await delegationExpiry(req, res)) return;
 
     // End-to-end encryption for sensitive credential data (#1049). The
     // middleware wraps sendJson/sendFormatted so any response body produced
