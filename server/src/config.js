@@ -400,6 +400,7 @@ export function loadConfig(env = process.env) {
       ? path.resolve(env.AUDIT_LOG_PATH)
       : path.join(DEFAULT_DATA_DIR, "audit"),
     auditLogRetentionDays: parseInteger(env.AUDIT_LOG_RETENTION_DAYS, 30),
+    auditLogPrivateKey: env.AUDIT_LOG_PRIVATE_KEY ?? "",
     credentialStorePath: env.CREDENTIAL_STORE_PATH
       ? path.resolve(env.CREDENTIAL_STORE_PATH)
       : path.join(DEFAULT_DATA_DIR, "credentials.json"),

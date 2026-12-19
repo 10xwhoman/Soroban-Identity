@@ -27,6 +27,7 @@ import {
   buildCreateDidArgs,
   buildUpdateDidArgs,
   buildResolveDidArgs,
+  buildBulkResolveIdentitiesArgs,
   buildHasActiveDidArgs,
   buildDeactivateDidArgs,
   buildDidExistsArgs,
@@ -480,6 +481,45 @@ export class IdentityClient extends BaseClient {
 
     return scValToNative(
       (result as SorobanRpc.Api.SimulateTransactionSuccessResponse).result!.retval
+    ) as DidDocument[];
+  }
+
+  /** Resolve up to 20 active DID documents in one read-only call. */
+  async bulkResolveIdentities(
+    callerAddress: string,
+    controllers: string[],
+    options?: CallOptions,
+  ): Promise<DidDocument[]> {
+    validateStellarAddress(callerAddress);
+    if (controllers.length > 20) {
+      throw new SorobanIdentityError(
+        'bulk_resolve_identities accepts at most 20 controllers',
+        'VALIDATION_ERROR',
+      );
+    }
+    controllers.forEach(validateStellarAddress);
+    const account = new Account(callerAddress, '0');
+    const tx = new TransactionBuilder(account, {
+      fee: BASE_FEE,
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(
+        this.contract.call(
+          'bulk_resolve_identities',
+          ...buildBulkResolveIdentitiesArgs({ controllers }),
+        ),
+      )
+      .setTimeout(options?.timeoutSeconds ?? this.config.txTimeout ?? 30)
+      .build();
+    const result = await retryWithBackoff(() => this.server.simulateTransaction(tx));
+    if (SorobanRpc.Api.isSimulationError(result)) {
+      const errMsg = result.error ?? '';
+      const contractErr = ContractError.extract(errMsg, IDENTITY_REGISTRY_ERRORS);
+      if (contractErr) throw contractErr;
+      throw new SorobanIdentityError(`Simulation failed: ${errMsg}`, 'CONTRACT_ERROR');
+    }
+    return scValToNative(
+      (result as SorobanRpc.Api.SimulateTransactionSuccessResponse).result!.retval,
     ) as DidDocument[];
   }
 

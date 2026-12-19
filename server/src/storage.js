@@ -354,18 +354,75 @@ export async function appendAuditLog(config, entry) {
     ...(requestId ? { requestId } : {}),
     ...(correlationId ? { correlationId } : {}),
   };
-  const line = `${JSON.stringify(record)}\n`;
-
   // Acquire a per-file mutex so concurrent callers queue up and each write
   // lands as a complete NDJSON line rather than being interleaved.
   const release = await _acquireFileLock(currentLogPath);
   try {
+    if (config.auditLogPrivateKey) {
+      const previousHash = await readLastAuditHash(config.auditLogPath, currentLogPath);
+      const unsigned = { ...record, previousHash };
+      const canonical = JSON.stringify(unsigned);
+      const privateKey = auditPrivateKey(config.auditLogPrivateKey);
+      record.previousHash = previousHash;
+      record.auditHash = crypto.createHash('sha256').update(canonical).digest('hex');
+      record.auditSignature = crypto.sign(null, Buffer.from(canonical), privateKey).toString('base64');
+      record.auditSignatureAlgorithm = 'Ed25519';
+    }
+    const line = `${JSON.stringify(record)}\n`;
     await fs.appendFile(currentLogPath, line, 'utf8');
   } finally {
     release();
   }
 
   return record;
+}
+
+const AUDIT_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+
+function auditPrivateKey(value) {
+  const raw = String(value).trim();
+  const seed = /^[0-9a-f]{64}$/i.test(raw) ? Buffer.from(raw, 'hex') : Buffer.from(raw, 'base64');
+  if (seed.length !== 32) throw new Error('AUDIT_LOG_PRIVATE_KEY must be a 32-byte Ed25519 seed');
+  return crypto.createPrivateKey({ key: Buffer.concat([AUDIT_PKCS8_PREFIX, seed]), format: 'der', type: 'pkcs8' });
+}
+
+async function readLastAuditHash(auditLogPath, currentLogPath) {
+  const candidates = [currentLogPath];
+  try {
+    const directory = path.dirname(auditLogPath);
+    const prefix = `${path.basename(auditLogPath)}-`;
+    const files = await fs.readdir(directory);
+    candidates.push(
+      ...files
+        .filter((file) => file.startsWith(prefix) && file.endsWith('.ndjson'))
+        .map((file) => path.join(directory, file))
+        .filter((file) => file !== currentLogPath)
+        .sort()
+        .reverse(),
+    );
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  for (const filePath of candidates) {
+    try {
+      const raw = await fs.readFile(filePath, 'utf8');
+      const lines = raw.trim().split('\n').filter(Boolean);
+      if (lines.length) return JSON.parse(lines[lines.length - 1]).auditHash ?? null;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  return null;
+}
+
+export function verifyAuditRecord(record, publicKey) {
+  if (!record?.auditSignature || !record?.auditHash) return false;
+  const { auditSignature, auditHash, auditSignatureAlgorithm, ...unsigned } = record;
+  if (auditSignatureAlgorithm !== 'Ed25519') return false;
+  const canonical = JSON.stringify(unsigned);
+  return crypto.createHash('sha256').update(canonical).digest('hex') === auditHash
+    && crypto.verify(null, Buffer.from(canonical), publicKey, Buffer.from(auditSignature, 'base64'));
 }
 
 // ---------------------------------------------------------------------------

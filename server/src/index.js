@@ -17,9 +17,10 @@ import { initFeatureFlags, getFlag } from './feature-flags.js';
 import { QueryResultCache } from './query-cache.js';
 import { DdosProtection } from './ddos-protection.js';
 import { createBatchVerificationQueue, createCredentialIssueQueue } from './job-queue.js';
-import { HorizonIndexer } from './indexer.js';
+import { HorizonIndexer } from './horizon-indexer.js';
 import { IndexerFailoverMonitor, indexerActiveAtBoot } from './indexer-failover.js';
 import { createRpcEventFetcher, replayIfEmpty } from './indexer-replay.js';
+import { IndexerNotificationService } from './notifications/indexer-notification-service.js';
 
 // Load secrets before validation so existing config consumers see the same
 // values as environment-backed deployments. Vault is opt-in and fails closed
@@ -102,6 +103,7 @@ if (config.didCacheWarmList.length > 0) {
     .catch((error) => logger.error({ error: error.message }, 'DID cache warm failed'));
 }
 const webhookService = new WebhookDeliveryService(config);
+const indexerNotifications = new IndexerNotificationService(config, { webhookService, logger });
 const metricsAggregator = new MetricsAggregator(soroban, metrics, {
   startLedger: Number.parseInt(process.env.METRICS_START_LEDGER ?? '0', 10),
 });
@@ -115,7 +117,16 @@ let horizonIndexer = null;
 let indexerFailoverMonitor = null;
 if (config.indexerEnabled) {
   try {
-    horizonIndexer = new HorizonIndexer(config, { pool: config.dbPool ?? null });
+    horizonIndexer = new HorizonIndexer(config, {
+      pool: config.dbPool ?? null,
+      onEvent: async (event) => {
+        try {
+          await indexerNotifications.handleEvent(event);
+        } catch (error) {
+          logger.warn({ error: error.message, eventId: event?.id }, 'Indexer notification dispatch failed');
+        }
+      },
+    });
   } catch (error) {
     logger.error({ error: error.message }, 'Failed to initialize Horizon indexer');
     horizonIndexer = null;
@@ -204,6 +215,7 @@ const server = http.createServer(
     credentialIssueQueue,
     batchVerificationQueue,
     webhookService,
+    indexerNotificationService: indexerNotifications,
     apiKeyService,
     accessLogSink,
     realtime,
