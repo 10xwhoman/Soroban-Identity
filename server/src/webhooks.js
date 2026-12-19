@@ -6,6 +6,24 @@ import { correlationHeaders } from './middleware/tracing.js';
 import { writeAtomic, ensureDataDir } from './storage.js';
 
 /**
+ * Signature algorithm used for all new webhook deliveries (#1572).
+ */
+export const WEBHOOK_SIGNATURE_ALGORITHM = 'sha256';
+export const WEBHOOK_SIGNATURE_PREFIX = 'sha256=';
+
+/**
+ * Legacy algorithm still accepted for verification during the 30-day
+ * deprecation window (#1572).
+ */
+export const LEGACY_WEBHOOK_SIGNATURE_ALGORITHM = 'sha1';
+export const LEGACY_WEBHOOK_SIGNATURE_PREFIX = 'sha1=';
+
+/**
+ * Number of days legacy sha1= deliveries remain accepted before removal.
+ */
+export const LEGACY_SIGNATURE_DEPRECATION_DAYS = 30;
+
+/**
  * Generate HMAC SHA-256 signature for webhook payload.
  *
  * @param {string} payload - JSON string payload
@@ -16,17 +34,49 @@ import { writeAtomic, ensureDataDir } from './storage.js';
 export function generateWebhookSignature(payload, secret, timestamp) {
   const signaturePayload = `${timestamp}.${payload}`;
   return crypto
-    .createHmac('sha256', secret)
+    .createHmac(WEBHOOK_SIGNATURE_ALGORITHM, secret)
     .update(signaturePayload, 'utf8')
     .digest('hex');
 }
 
 /**
+ * Generate a legacy HMAC SHA-1 signature. Only used to verify deliveries
+ * from clients that have not yet migrated (#1572).
+ *
+ * @param {string} payload - JSON string payload
+ * @param {string} secret - Webhook secret key
+ * @param {number|string} timestamp - Unix timestamp in seconds
+ * @returns {string} HMAC SHA-1 hex digest
+ */
+export function generateLegacyWebhookSignature(payload, secret, timestamp) {
+  const signaturePayload = `${timestamp}.${payload}`;
+  return crypto
+    .createHmac(LEGACY_WEBHOOK_SIGNATURE_ALGORITHM, secret)
+    .update(signaturePayload, 'utf8')
+    .digest('hex');
+}
+
+/**
+ * Build the X-Signature header value for a payload using SHA-256.
+ *
+ * @param {string} payload - JSON string payload
+ * @param {string} secret - Webhook secret key
+ * @param {number|string} timestamp - Unix timestamp in seconds
+ * @returns {string} `sha256=<hex digest>`
+ */
+export function buildWebhookSignatureHeader(payload, secret, timestamp) {
+  return `${WEBHOOK_SIGNATURE_PREFIX}${generateWebhookSignature(payload, secret, timestamp)}`;
+}
+
+/**
  * Verify incoming webhook signature against payload and secret.
+ *
+ * Accepts `sha256=<hex>` (preferred) and, during the 30-day deprecation
+ * window, legacy `sha1=<hex>` signatures (#1572).
  *
  * @param {object} options
  * @param {string} options.payload - Raw payload string
- * @param {string} options.signature - Received signature (hex or sha256=hex)
+ * @param {string} options.signature - Received signature (hex, sha256=hex, or sha1=hex)
  * @param {string} options.secret - Webhook secret
  * @param {number|string} options.timestamp - Timestamp sent with webhook
  * @param {number} [options.toleranceSec=300] - Max allowed timestamp drift in seconds
@@ -41,11 +91,19 @@ export function verifyWebhookSignature({ payload, signature, secret, timestamp, 
     return false;
   }
 
-  const cleanSignature = signature.startsWith('sha256=')
-    ? signature.slice(7)
-    : signature;
+  let algorithm = WEBHOOK_SIGNATURE_ALGORITHM;
+  let cleanSignature = signature;
 
-  const expectedSignature = generateWebhookSignature(payload, secret, timestamp);
+  if (signature.startsWith(WEBHOOK_SIGNATURE_PREFIX)) {
+    cleanSignature = signature.slice(WEBHOOK_SIGNATURE_PREFIX.length);
+  } else if (signature.startsWith(LEGACY_WEBHOOK_SIGNATURE_PREFIX)) {
+    algorithm = LEGACY_WEBHOOK_SIGNATURE_ALGORITHM;
+    cleanSignature = signature.slice(LEGACY_WEBHOOK_SIGNATURE_PREFIX.length);
+  }
+
+  const expectedSignature = algorithm === LEGACY_WEBHOOK_SIGNATURE_ALGORITHM
+    ? generateLegacyWebhookSignature(payload, secret, timestamp)
+    : generateWebhookSignature(payload, secret, timestamp);
 
   const sigBuf = Buffer.from(cleanSignature, 'hex');
   const expBuf = Buffer.from(expectedSignature, 'hex');
@@ -55,6 +113,19 @@ export function verifyWebhookSignature({ payload, signature, secret, timestamp, 
   }
 
   return crypto.timingSafeEqual(sigBuf, expBuf);
+}
+
+/**
+ * Build the deprecation headers sent alongside legacy sha1= deliveries so
+ * existing clients are notified during the 30-day migration window (#1572).
+ *
+ * @returns {object} Header map
+ */
+export function legacySignatureDeprecationHeaders() {
+  return {
+    'x-signature-deprecation': `sha1= is deprecated; migrate to ${WEBHOOK_SIGNATURE_PREFIX} within ${LEGACY_SIGNATURE_DEPRECATION_DAYS} days`,
+    'x-signature-deprecation-sunset-days': String(LEGACY_SIGNATURE_DEPRECATION_DAYS),
+  };
 }
 
 /**
@@ -245,7 +316,7 @@ export class WebhookDeliveryService {
       data,
     });
 
-    const signature = generateWebhookSignature(payload, webhook.secret, timestamp);
+    const signatureHeader = buildWebhookSignatureHeader(payload, webhook.secret, timestamp);
     const headers = {
       'content-type': 'application/json',
       'user-agent': 'Soroban-Identity-Webhook/1.0',
@@ -253,9 +324,14 @@ export class WebhookDeliveryService {
       'x-webhook-event': event,
       'x-webhook-delivery': deliveryId,
       'x-webhook-timestamp': String(timestamp),
-      'x-webhook-signature': `sha256=${signature}`,
+      'x-webhook-signature': signatureHeader,
       ...correlationHeaders(),
     };
+
+    // Notify clients still relying on legacy sha1= signatures (#1572).
+    if (signatureHeader.startsWith(LEGACY_WEBHOOK_SIGNATURE_PREFIX)) {
+      Object.assign(headers, legacySignatureDeprecationHeaders());
+    }
 
     if (webhook.authToken) {
       headers.authorization = `Bearer ${webhook.authToken}`;
@@ -356,7 +432,7 @@ export class WebhookDeliveryService {
       },
     });
 
-    const signature = generateWebhookSignature(payload, webhook.secret, timestamp);
+    const signatureHeader = buildWebhookSignatureHeader(payload, webhook.secret, timestamp);
     const headers = {
       'content-type': 'application/json',
       'user-agent': 'Soroban-Identity-Webhook/1.0',
@@ -364,9 +440,14 @@ export class WebhookDeliveryService {
       'x-webhook-event': event,
       'x-webhook-delivery': deliveryId,
       'x-webhook-timestamp': String(timestamp),
-      'x-webhook-signature': `sha256=${signature}`,
+      'x-webhook-signature': signatureHeader,
       ...correlationHeaders(),
     };
+
+    // Notify clients still relying on legacy sha1= signatures (#1572).
+    if (signatureHeader.startsWith(LEGACY_WEBHOOK_SIGNATURE_PREFIX)) {
+      Object.assign(headers, legacySignatureDeprecationHeaders());
+    }
 
     if (webhook.authToken) {
       headers.authorization = `Bearer ${webhook.authToken}`;

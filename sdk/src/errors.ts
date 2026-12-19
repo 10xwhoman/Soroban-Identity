@@ -48,11 +48,123 @@ export type SorobanErrorCode =
   | "BATCH_TOO_LARGE"
   | "CLIENT_NOT_READY"
   | "CLIENT_DISPOSED"
-  | "CLIENT_NOT_READY"
-  | "BATCH_TOO_LARGE"
   | "NOT_AN_ISSUER"
   | "NOT_A_REPORTER"
+  | "DID_NOT_FOUND"
+  | "ATTESTATION_EXPIRED"
+  | "ATTESTATION_NOT_FOUND"
+  | "CREDENTIAL_EXPIRED"
+  | "CREDENTIAL_REVOKED"
+  | "INVALID_SIGNATURE"
+  | "INTERNAL_ERROR"
+  | "SERVICE_UNAVAILABLE"
   | "UNKNOWN";
+
+/**
+ * Structured API error envelope returned by the backend for every 4xx/5xx
+ * response. `error_code` is stable across releases; `request_id` correlates
+ * the response with server logs.
+ */
+export interface ApiErrorEnvelope {
+  error_code: string;
+  message: string;
+  details?: Record<string, unknown>;
+  request_id?: string;
+}
+
+/**
+ * Legacy API error envelope shape, retained for backwards compatibility.
+ */
+export interface LegacyApiErrorEnvelope {
+  error?: string;
+  code?: string;
+  message?: string;
+  details?: Record<string, unknown>;
+  request_id?: string;
+}
+
+/**
+ * User-friendly messages for known API `error_code` values. Unknown codes
+ * fall back to the server-provided message.
+ */
+export const ERROR_CODE_MESSAGES: Record<string, string> = {
+  DID_NOT_FOUND: "We couldn't find a DID for that address.",
+  ATTESTATION_EXPIRED: "This attestation has expired and is no longer valid.",
+  ATTESTATION_NOT_FOUND: "We couldn't find that attestation.",
+  CREDENTIAL_EXPIRED: "This credential has expired.",
+  CREDENTIAL_REVOKED: "This credential has been revoked by its issuer.",
+  NOT_FOUND: "The requested record could not be found.",
+  UNAUTHORIZED: "You are not authorised to perform this action.",
+  NOT_AN_ISSUER: "This address is not a registered issuer.",
+  NOT_A_REPORTER: "This address is not a registered reporter.",
+  ALREADY_EXISTS: "This record already exists.",
+  ALREADY_INITIALIZED: "This contract has already been initialized.",
+  INVALID_INPUT: "Some of the submitted data is invalid.",
+  INVALID_ADDRESS: "The address is not a valid Stellar address.",
+  INVALID_PROOF: "The presentation proof is invalid or missing.",
+  INVALID_ARGUMENT: "A required argument is missing or malformed.",
+  INVALID_SIGNATURE: "The signature could not be verified.",
+  RATE_LIMITED: "Too many requests — please try again shortly.",
+  TIMEOUT: "The request timed out. Please try again.",
+  NETWORK_TIMEOUT: "The network request timed out. Please try again.",
+  NETWORK_ERROR: "We couldn't reach the server. Check your connection and try again.",
+  RPC_ERROR: "The RPC node returned an unexpected error.",
+  CONTRACT_ERROR: "The contract rejected this operation.",
+  CONTRACT_PANIC: "The contract encountered an unexpected error.",
+  INSUFFICIENT_FEE: "The transaction fee was too low for the network.",
+  LEDGER_CLOSED: "The ledger closed before the transaction was included.",
+  INTERNAL_ERROR: "Something went wrong on our side. Please try again later.",
+  SERVICE_UNAVAILABLE: "The service is temporarily unavailable. Please try again later.",
+  UNKNOWN: "An unexpected error occurred.",
+};
+
+/** Map an API `error_code` to a user-friendly message, falling back to `fallback`. */
+export function getUserFriendlyMessage(errorCode: string, fallback?: string): string {
+  return ERROR_CODE_MESSAGES[errorCode] ?? fallback ?? ERROR_CODE_MESSAGES.UNKNOWN!;
+}
+
+function isKnownErrorCode(v: unknown): v is SorobanErrorCode {
+  return typeof v === "string" && (Object.prototype.hasOwnProperty.call(ERROR_CODE_MESSAGES, v) || v === "BATCH_TOO_LARGE" || v === "CLIENT_NOT_READY" || v === "CLIENT_DISPOSED" || v === "VALIDATION_ERROR");
+}
+
+/**
+ * Parse a structured `{ error_code, message, details?, request_id }` API error
+ * envelope (or the legacy `{ error, code }` shape) into a
+ * {@link SorobanIdentityError}. Returns `null` when the payload does not look
+ * like an API error envelope.
+ */
+export function parseApiError(payload: unknown): SorobanIdentityError | null {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
+  const obj = payload as Record<string, unknown>;
+  const rawCode =
+    typeof obj.error_code === "string"
+      ? obj.error_code
+      : typeof obj.code === "string"
+        ? obj.code
+        : undefined;
+  const rawMessage =
+    typeof obj.message === "string"
+      ? obj.message
+      : typeof obj.error === "string"
+        ? obj.error
+        : undefined;
+  if (rawCode === undefined && rawMessage === undefined) return null;
+  const code: SorobanErrorCode = isKnownErrorCode(rawCode) ? rawCode : "UNKNOWN";
+  const requestId = typeof obj.request_id === "string" ? obj.request_id : undefined;
+  const details =
+    typeof obj.details === "object" && obj.details !== null && !Array.isArray(obj.details)
+      ? (obj.details as Record<string, unknown>)
+      : undefined;
+  const message = rawMessage ?? getUserFriendlyMessage(code);
+  return new SorobanIdentityError(message, {
+    code,
+    details: {
+      ...(details ?? {}),
+      ...(rawCode !== undefined && rawCode !== code ? { apiErrorCode: rawCode } : {}),
+    },
+    requestId,
+  });
+}
 
 export interface SorobanIdentityErrorInit {
   code?: SorobanErrorCode;
@@ -60,6 +172,8 @@ export interface SorobanIdentityErrorInit {
   originalError?: unknown;
   /** Transaction hash when the failure is tied to an on-chain submission. */
   txHash?: string;
+  /** Correlation ID matching the trace ID in server logs. */
+  requestId?: string;
 }
 
 function isInitObject(v: unknown): v is SorobanIdentityErrorInit {
@@ -90,12 +204,14 @@ export class SorobanIdentityError extends Error {
   readonly originalError?: unknown;
   /** Transaction hash when the failure is tied to an on-chain submission. */
   readonly txHash?: string;
+  /** Correlation ID matching the trace ID in server logs, when available. */
+  readonly requestId?: string;
 
   /**
    * Backwards-compatible positional signature:
    *   `new SorobanIdentityError(msg, codeString, originalError)`.
    * Init-object signature:
-   *   `new SorobanIdentityError(msg, { code, details, originalError, txHash })`.
+   *   `new SorobanIdentityError(msg, { code, details, originalError, txHash, requestId })`.
    */
   constructor(
     message: string,
@@ -109,6 +225,7 @@ export class SorobanIdentityError extends Error {
       this.details = codeOrInit.details;
       this.originalError = codeOrInit.originalError ?? originalError;
       this.txHash = codeOrInit.txHash;
+      this.requestId = codeOrInit.requestId;
       this.contractCode = typeof codeOrInit.details?.contractCode === "number" ? codeOrInit.details.contractCode : undefined;
     } else {
       this.code = codeOrInit;
@@ -117,12 +234,36 @@ export class SorobanIdentityError extends Error {
     }
   }
 
-  toEnvelope(): { code: SorobanErrorCode; message: string; details?: Record<string, unknown>; txHash?: string } {
+  /** Machine-readable API error code (alias of {@link code}). */
+  get error_code(): SorobanErrorCode {
+    return this.code;
+  }
+
+  /** Correlation ID matching the trace ID in server logs, if known. */
+  get request_id(): string | undefined {
+    return this.requestId;
+  }
+
+  /** User-friendly message for this error's code. */
+  getUserFriendlyMessage(): string {
+    return getUserFriendlyMessage(this.code, this.message);
+  }
+
+  toEnvelope(): {
+    code: SorobanErrorCode;
+    error_code: SorobanErrorCode;
+    message: string;
+    details?: Record<string, unknown>;
+    txHash?: string;
+    request_id?: string;
+  } {
     return {
       code: this.code,
+      error_code: this.code,
       message: this.message,
       ...(this.details ? { details: this.details } : {}),
       ...(this.txHash ? { txHash: this.txHash } : {}),
+      ...(this.requestId ? { request_id: this.requestId } : {}),
     };
   }
 }
@@ -314,6 +455,8 @@ export function classifyError(message: string): SorobanErrorCode {
  */
 export function wrapError(err: unknown, fallbackMessage = "unexpected SDK error"): SorobanIdentityError {
   if (err instanceof SorobanIdentityError) return err;
+  const parsed = parseApiError(err);
+  if (parsed) return parsed;
   const message =
     err instanceof Error ? err.message : typeof err === "string" ? err : fallbackMessage;
   return new SorobanIdentityError(message, { code: classifyError(message), originalError: err });
