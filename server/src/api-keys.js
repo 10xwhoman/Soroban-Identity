@@ -80,7 +80,7 @@ export class ApiKeyService {
   /**
    * Issue a new API key with configurable permissions, tier, and expiration.
    */
-  async issueKey({ name = 'default', owner = 'system', scopes = ['credentials:read'], tier = 'free', expiresInDays = null } = {}) {
+  async issueKey({ name = 'default', owner = 'system', scopes = ['credentials:read'], tier = 'free', expiresInDays = null, rateLimit = null } = {}) {
     if (!this.loaded) await this.load();
 
     const id = `key_${crypto.randomBytes(8).toString('hex')}`;
@@ -95,6 +95,13 @@ export class ApiKeyService {
     const now = Date.now();
     const expiresAt = expiresInDays ? now + expiresInDays * 24 * 60 * 60 * 1000 : null;
 
+    const tierLimits = { free: { maxRequests: 60, windowMs: 60_000 }, pro: { maxRequests: 300, windowMs: 60_000 }, enterprise: { maxRequests: 1200, windowMs: 60_000 } };
+    const defaults = tierLimits[String(tier).toLowerCase()] ?? tierLimits.free;
+    const configuredRateLimit = rateLimit && typeof rateLimit === 'object' ? {
+      maxRequests: Math.max(1, Math.floor(Number(rateLimit.maxRequests) || defaults.maxRequests)),
+      windowMs: Math.max(1_000, Math.floor(Number(rateLimit.windowMs) || defaults.windowMs)),
+    } : defaults;
+
     const record = {
       id,
       name,
@@ -103,7 +110,9 @@ export class ApiKeyService {
       hashedKey,
       signingSecret,
       scopes: Array.isArray(scopes) ? scopes : [scopes],
-      tier: tier || 'free',
+      tier: String(tier || 'free').toLowerCase(),
+      rateLimit: configuredRateLimit,
+      usage: { total: 0, since: now },
       status: 'active',
       createdAt: now,
       expiresAt,
@@ -123,6 +132,7 @@ export class ApiKeyService {
       keyPrefix: record.keyPrefix,
       scopes: record.scopes,
       tier: record.tier,
+      rateLimit: record.rateLimit,
       status: record.status,
       createdAt: new Date(now).toISOString(),
       expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
@@ -226,6 +236,33 @@ export class ApiKeyService {
     const record = this.keys.get(id);
     if (!record || record.status !== 'active') return null;
     return record.signingSecret ?? null;
+  }
+
+  /** Return the configured per-key rate limit and rolling usage counters. */
+  async getUsage(id, now = Date.now()) {
+    if (!this.loaded) await this.load();
+    const record = this.keys.get(id);
+    if (!record) return null;
+    const rateLimit = record.rateLimit ?? { maxRequests: 60, windowMs: 60_000 };
+    const windowMs = rateLimit.windowMs;
+    const usage = record.usage ?? { total: 0, since: now };
+    if (now - usage.since >= windowMs) {
+      usage.total = 0;
+      usage.since = now;
+    }
+    record.usage = usage;
+    return { id, tier: record.tier, rateLimit, used: usage.total, remaining: Math.max(0, rateLimit.maxRequests - usage.total), resetAt: usage.since + windowMs };
+  }
+
+  /** Consume one request from the key's enterprise/tier budget. */
+  async consumeUsage(id, now = Date.now()) {
+    const usage = await this.getUsage(id, now);
+    if (!usage) return { allowed: false, reason: 'unknown_key' };
+    if (usage.used >= usage.rateLimit.maxRequests) return { ...usage, allowed: false };
+    const record = this.keys.get(id);
+    record.usage.total += 1;
+    this.persist().catch(() => {});
+    return { ...(await this.getUsage(id, now)), allowed: true };
   }
 
   /**

@@ -136,6 +136,10 @@ Keep `[package.metadata]` with `cargo-fuzz = true` in the isolated
 `fuzz/Cargo.toml`; without this marker, cargo-fuzz rejects the manifest before
 it can list or run any target.
 
+### 7. `fuzz_delegate_did`
+
+Exercises temporary DID key delegation, arbitrary scopes, expiry-ledger boundaries, and revocation.
+
 ### Known gaps
 
 - Administrative entry points (issuer allow-listing, admin transfer) are
