@@ -57,30 +57,53 @@ async function drawCredential(
 
   for (const field of template.fields) {
     const label = template.fieldLabels?.[field] ?? DEFAULT_FIELD_LABELS[field];
-    const value = fieldValue(cred, field) || "—";
-    // Fields below the QR code can use the full width.
-    const width = template.includeQr && y < qrBottom ? valueWidth : contentWidth - LABEL_WIDTH;
-    const lines: string[] = doc.splitTextToSize(value, width);
+    const value = fieldValue(cred, field) || "-";
+    const mono = field === "id" || field === "signature" || field === "claimsHash";
 
-    if (y + lines.length * LINE_HEIGHT > pageHeight - PAGE_MARGIN - 40) {
+    // Wrap to available width (narrower beside QR, full width below it / on new pages).
+    let width =
+      template.includeQr && y < qrBottom ? valueWidth : contentWidth - LABEL_WIDTH;
+    let lines: string[] = doc.splitTextToSize(value, width);
+    let continuation = false;
+
+    // Paginate long claim values so they are not truncated.
+    while (lines.length > 0) {
+      const available = pageHeight - PAGE_MARGIN - 40 - y;
+      const maxLines = Math.floor(available / LINE_HEIGHT);
+
+      if (maxLines < 1 || (maxLines < 3 && y > PAGE_MARGIN && lines.length > maxLines)) {
+        doc.addPage();
+        y = PAGE_MARGIN;
+        width = contentWidth - LABEL_WIDTH;
+        lines = doc.splitTextToSize(lines.join(" "), width);
+        continue;
+      }
+
+      const chunk = lines.slice(0, Math.max(1, maxLines));
+      const rest = lines.slice(chunk.length);
+
+      const labelText = continuation ? `${label.toUpperCase()} (cont.)` : label.toUpperCase();
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(9);
+      doc.setTextColor(template.accentColor);
+      doc.text(labelText, PAGE_MARGIN, y);
+
+      doc.setFont(mono ? "courier" : "helvetica", "normal");
+      doc.setFontSize(10);
+      doc.setTextColor(
+        field === "status" ? STATUS_COLORS[credentialStatus(cred)] : "#0f172a"
+      );
+      doc.text(chunk, PAGE_MARGIN + LABEL_WIDTH, y);
+      y += Math.max(1, chunk.length) * LINE_HEIGHT + 10;
+
+      if (rest.length === 0) break;
+
+      continuation = true;
       doc.addPage();
       y = PAGE_MARGIN;
+      width = contentWidth - LABEL_WIDTH;
+      lines = doc.splitTextToSize(rest.join(" "), width);
     }
-
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(9);
-    doc.setTextColor(template.accentColor);
-    doc.text(label.toUpperCase(), PAGE_MARGIN, y);
-
-    const mono = field === "id" || field === "signature" || field === "claimsHash";
-    doc.setFont(mono ? "courier" : "helvetica", "normal");
-    doc.setFontSize(10);
-    doc.setTextColor(
-      field === "status" ? STATUS_COLORS[credentialStatus(cred)] : "#0f172a"
-    );
-    doc.text(lines, PAGE_MARGIN + LABEL_WIDTH, y);
-
-    y += Math.max(1, lines.length) * LINE_HEIGHT + 10;
   }
 
   // Footer
