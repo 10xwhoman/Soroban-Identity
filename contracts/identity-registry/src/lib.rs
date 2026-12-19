@@ -84,6 +84,11 @@ pub enum ContractError {
     AlreadyApproved = 37,
     /// Issue #1361: no multi-sig deactivation policy is configured for this DID.
     MultiSigNotConfigured = 38,
+    /// Issue #1573 BUG-62: `freeze_identity` was called on a DID that is already frozen.
+    AlreadyFrozen = 40,
+    /// Issue #1576 BUG-65: `set_service_endpoint` was given a URL that does not
+    /// start with `https://` (or is empty).
+    InvalidServiceUrl = 41,
 }
 
 /// Version returned by `ping` for deployment health checks.
@@ -3005,6 +3010,62 @@ mod tests {
         assert_eq!(
             client.try_deactivate_did(&user),
             Err(Ok(ContractError::DidNotFound))
+        );
+    }
+
+    /// #1573 BUG-62: a second `freeze_identity` call on an already-frozen DID
+    /// returns `AlreadyFrozen` and emits no additional event.
+    #[test]
+    fn test_freeze_identity_duplicate_returns_already_frozen() {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::TryFromVal;
+
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+        client.create_did(&user, &Map::new(&env));
+
+        client.freeze_identity(&user);
+        let events_after_first = env.events().all().len();
+
+        let result = client.try_freeze_identity(&user);
+        assert_eq!(result, Err(Ok(ContractError::AlreadyFrozen)));
+
+        // No event is emitted for the rejected duplicate call.
+        assert_eq!(env.events().all().len(), events_after_first);
+
+        // The DID remains frozen.
+        let doc = client.resolve_did(&user);
+        assert!(!doc.active);
+        let _ = Symbol::try_from_val(&env, &soroban_sdk::Val::from_void());
+    }
+
+    /// #1576 BUG-65: `set_service_endpoint` rejects non-HTTPS schemes and empty URLs.
+    #[test]
+    fn test_set_service_endpoint_rejects_invalid_urls() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+        client.create_did(&user, &Map::new(&env));
+
+        let invalid_urls = [
+            "http://example.com",
+            "ftp://example.com",
+            "custom://example.com",
+            "",
+        ];
+        for url in invalid_urls.iter() {
+            let result = client.try_set_service_endpoint(
+                &user,
+                &String::from_str(&env, "svc"),
+                &String::from_str(&env, url),
+            );
+            assert_eq!(result, Err(Ok(ContractError::InvalidServiceUrl)));
+        }
+
+        // A valid HTTPS URL is accepted.
+        client.set_service_endpoint(
+            &user,
+            &String::from_str(&env, "svc"),
+            &String::from_str(&env, "https://example.com"),
         );
     }
 

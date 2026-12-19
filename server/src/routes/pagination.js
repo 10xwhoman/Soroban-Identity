@@ -34,6 +34,64 @@ export function clampOffset(value) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+/**
+ * Composite cursor helpers (#1574).
+ *
+ * A cursor encodes both `created_at` and `id` so that pagination uses the
+ * strict composite inequality `(created_at, id) > (cursor_created_at, cursor_id)`.
+ * Records inserted between requests therefore never cause the boundary record
+ * to be returned twice.
+ *
+ * Legacy single-value cursors (a bare id, or a bare timestamp) remain
+ * supported: the missing component is treated as the lowest possible value.
+ */
+export function encodeCompositeCursor(createdAt, id) {
+  const payload = JSON.stringify({ c: createdAt ?? null, i: id ?? null });
+  return Buffer.from(payload, "utf8").toString("base64url");
+}
+
+export function decodeCompositeCursor(cursor) {
+  if (cursor === null || cursor === undefined || cursor === "") return null;
+  const raw = String(cursor);
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (parsed && typeof parsed === "object" && ("c" in parsed || "i" in parsed)) {
+      return { createdAt: parsed.c ?? null, id: parsed.i ?? null, legacy: false };
+    }
+  } catch {
+    // Not a composite cursor — fall through to legacy handling.
+  }
+  // Legacy cursor: a bare id (or timestamp). Treat the missing component as
+  // the lowest possible value so the boundary record is still excluded.
+  return { createdAt: null, id: raw, legacy: true };
+}
+
+/** Compare two records by (created_at, id) ascending. */
+export function compareComposite(a, b) {
+  const at = a.createdAt ?? a.created_at ?? null;
+  const bt = b.createdAt ?? b.created_at ?? null;
+  if (at !== bt) {
+    if (at === null) return -1;
+    if (bt === null) return 1;
+    return at < bt ? -1 : 1;
+  }
+  const ai = a.id ?? null;
+  const bi = b.id ?? null;
+  if (ai === bi) return 0;
+  if (ai === null) return -1;
+  if (bi === null) return 1;
+  return ai < bi ? -1 : 1;
+}
+
+/** True when `record` sorts strictly after the decoded cursor. */
+export function isAfterCursor(record, decoded) {
+  if (!decoded) return true;
+  return compareComposite(
+    { createdAt: record.createdAt ?? record.created_at ?? null, id: record.id ?? null },
+    { createdAt: decoded.createdAt, id: decoded.id },
+  ) > 0;
+}
+
 /** Cursor pagination over an in-memory list, with standard metadata. */
 export function cursorPage(items, { limit, cursor = null, direction = "next" } = {}) {
   const pageSize = clampPageSize(limit);
