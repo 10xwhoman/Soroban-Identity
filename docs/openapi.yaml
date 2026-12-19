@@ -10,7 +10,69 @@ info:
     HTTP endpoints to the underlying Soroban contract function they invoke. This
     file is the single source of truth for the SDK's public surface and can be
     fed into `openapi-typescript` to regenerate `sdk/src/types.ts` types.
+
+    ## Error responses (#1569)
+
+    Every 4xx and 5xx response uses the standard error envelope
+    (`#/components/schemas/ErrorResponse`):
+
+    ```json
+    {
+      "error_code": "DID_NOT_FOUND",
+      "message": "No DID exists for the supplied controller.",
+      "details": [{ "field": "controller", "value": "GABC..." }],
+      "request_id": "3f2b1c9e-7a4d-4e8b-9c1a-2d6f5e4c3b2a"
+    }
+    ```
+
+    - `error_code` is a stable, machine-readable value from the
+      `ErrorCode` enum. Codes are never renamed without a deprecation period.
+    - `request_id` is the trace ID of the request and matches the trace ID
+      emitted in server logs for correlation.
+    - `details` is optional and carries field-level context.
+
+    ## Webhook signatures (#1572)
+
+    Outbound webhook deliveries are signed with **HMAC-SHA256** over the raw
+    request body using the webhook secret, and the signature is sent in the
+    `X-Signature` header with a `sha256=` prefix:
+
+    ```
+    X-Signature: sha256=<hex-encoded HMAC-SHA256 digest>
+    ```
+
+    Verification (reference implementation):
+
+    ```js
+    const crypto = require('crypto');
+    const expected = 'sha256=' + crypto
+      .createHmac('sha256', webhookSecret)
+      .update(rawBody) // raw bytes, before JSON parsing
+      .digest('hex');
+    const valid = crypto.timingSafeEqual(
+      Buffer.from(expected),
+      Buffer.from(req.headers['x-signature'] || '')
+    );
+    ```
+
+    ### Migration guide for existing clients
+
+    Earlier releases signed deliveries with HMAC-SHA1 and a `sha1=` prefix.
+    New deliveries use `sha256=` only. During the 30-day deprecation window,
+    legacy `sha1=` deliveries are still sent to clients that have not yet
+    migrated and include a `Deprecation` header (plus a `Sunset` header with
+    the end of the window):
+
+    ```
+    X-Signature: sha1=<hex-encoded HMAC-SHA1 digest>
+    Deprecation: true
+    Sunset: Wed, 01 Jan 2026 00:00:00 GMT
+    ```
+
+    Clients should accept both prefixes during the window, prefer `sha256=`
+    when present, and remove SHA-1 verification before the `Sunset` date.
   version: 0.1.0
+=======
   license:
     name: MIT
 servers:
@@ -59,6 +121,11 @@ paths:
                 $ref: '#/components/schemas/ServerInfo'
         '404':
           description: Endpoint not supported by this server version.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /health:
     get:
@@ -101,6 +168,10 @@ paths:
                     properties:
                       page: { type: integer }
                       pageSize: { type: integer }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
     post:
       tags: [identity]
       summary: Create a new DID.
@@ -152,9 +223,11 @@ paths:
           description: A DID already exists for this controller.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '409':
           $ref: '#/components/responses/ReplayDetected'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /identity/dids/{controller}:
     parameters:
@@ -175,7 +248,9 @@ paths:
           description: No DID exists for `controller`.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
     patch:
       tags: [identity]
       summary: Update DID metadata.
@@ -217,14 +292,16 @@ paths:
           description: No DID exists for `controller`.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '401':
           description: Caller is not the DID controller.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '409':
           $ref: '#/components/responses/ReplayDetected'
+        '500':
+          $ref: '#/components/responses/InternalError'
     delete:
       tags: [identity]
       summary: Deactivate a DID.
@@ -255,9 +332,11 @@ paths:
           description: No active DID for `controller`.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '409':
           $ref: '#/components/responses/ReplayDetected'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /identity/dids/{controller}/active:
     get:
@@ -277,6 +356,10 @@ paths:
                 type: object
                 properties:
                   active: { type: boolean }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /credentials:
     post:
@@ -373,23 +456,27 @@ paths:
               examples:
                 credentialAlreadyExists:
                   value:
-                    code: CREDENTIAL_ALREADY_EXISTS
+                    error_code: CREDENTIAL_ALREADY_EXISTS
                     message: Credential with ID "abc123" already exists.
                     details:
                       - field: id
                         value: abc123
+                    request_id: 3f2b1c9e-7a4d-4e8b-9c1a-2d6f5e4c3b2a
                 replayDetected:
                   value:
-                    code: REPLAY_DETECTED
+                    error_code: REPLAY_DETECTED
                     message: Nonce has already been used.
                     details:
                       - field: nonce
                         value: 9f8c1e2b4a
+                    request_id: 3f2b1c9e-7a4d-4e8b-9c1a-2d6f5e4c3b2a
         '422':
           description: Credential data failed validation (e.g. claimsHash format is invalid).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /credentials/{id}:
     parameters:
@@ -410,7 +497,9 @@ paths:
           description: No credential with this ID.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
     delete:
       tags: [credentials]
       summary: Revoke a credential.
@@ -429,8 +518,15 @@ paths:
           headers:
             X-Nonce:
               $ref: '#/components/headers/XNonce'
+        '404':
+          description: No credential with this ID.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '409':
           $ref: '#/components/responses/ReplayDetected'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /credentials/{id}/verify:
     post:
@@ -472,6 +568,10 @@ paths:
                         type: string
                         enum: [not_found, revoked, expired]
                         description: Machine-readable failure reason.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /credentials/verify/batch:
     post:
@@ -531,12 +631,26 @@ paths:
                     description: Total number of credentials successfully verified.
         '400':
           description: Invalid request payload or batch size exceeds 50.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '401':
           description: Unauthorized.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '413':
           description: Payload too large.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '415':
           description: Unsupported media type.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /credentials/{id}/expiry-reminder/snooze:
     parameters:
@@ -573,8 +687,15 @@ paths:
                   success: { type: boolean }
                   credentialId: { type: string }
                   snoozedUntil: { type: string, format: date-time }
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '404':
           description: Credential not found.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /credentials/{id}/expiry-reminder/dismiss:
     parameters:
@@ -598,6 +719,11 @@ paths:
                   dismissed: { type: boolean }
         '404':
           description: Credential not found.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /admin/expiry-thresholds:
     get:
@@ -617,6 +743,18 @@ paths:
                     items: { type: integer }
                     example: [30, 7, 1]
                   warningDays: { type: integer }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Caller does not have admin permission.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
     post:
       tags: [admin]
       summary: Update expiry reminder notification thresholds.
@@ -645,6 +783,20 @@ paths:
                   thresholds:
                     type: array
                     items: { type: integer }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Caller does not have admin permission.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /admin/issuers:
     get:
@@ -674,6 +826,8 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
     post:
       tags: [admin]
       summary: Add an issuer (admin management).
@@ -699,6 +853,8 @@ paths:
                 properties:
                   success: { type: boolean }
                   issuer: { type: string }
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Missing or invalid bearer token.
           content:
@@ -709,6 +865,8 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /admin/issuers/{issuer}:
     parameters:
@@ -743,7 +901,9 @@ paths:
           description: Issuer is not registered.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /admin/api-keys:
     post:
@@ -786,10 +946,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IssuedApiKey'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Unauthorized.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '403':
           description: Insufficient permissions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
     get:
       tags: [admin]
@@ -811,6 +981,18 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/ApiKeyMetadata'
+        '401':
+          description: Unauthorized.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Insufficient permissions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /admin/api-keys/{id}:
     parameters:
@@ -827,8 +1009,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiKeyMetadata'
+        '401':
+          description: Unauthorized.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Insufficient permissions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404':
           description: API key not found.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
     delete:
       tags: [admin]
       summary: Revoke an API key.
@@ -846,8 +1043,23 @@ paths:
                   success: { type: boolean }
                   id: { type: string }
                   status: { type: string, example: revoked }
+        '401':
+          description: Unauthorized.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Insufficient permissions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404':
           description: API key not found.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /admin/api-keys/{id}/rotate:
     parameters:
@@ -877,8 +1089,25 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IssuedApiKey'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Unauthorized.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Insufficient permissions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404':
           description: API key not found.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /credentials/by-subject/{subject}:
     parameters:
@@ -898,6 +1127,10 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CredentialIdsPage' }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /credentials/issuers:
     parameters:
@@ -922,6 +1155,8 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
     post:
       tags: [credentials]
       summary: Register a new issuer.
@@ -971,6 +1206,8 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '409':
           $ref: '#/components/responses/ReplayDetected'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /credentials/issuers/{issuer}:
     parameters:
@@ -1009,9 +1246,11 @@ paths:
           description: Issuer is not registered.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '409':
           $ref: '#/components/responses/ReplayDetected'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /reputation/{subject}:
     get:
@@ -1028,6 +1267,13 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReputationRecord' }
+        '404':
+          description: No reputation record exists for `subject`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /reputation/{subject}/sybil-check:
     get:
@@ -1047,6 +1293,10 @@ paths:
                 type: object
                 properties:
                   passes: { type: boolean }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /reputation/{subject}/history:
     parameters:
@@ -1070,7 +1320,9 @@ paths:
           description: Reporter is not registered.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /reputation/reporters:
     parameters:
@@ -1088,6 +1340,10 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AddressesPage' }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /reputation/scores:
     post:
@@ -1133,18 +1389,22 @@ paths:
                   txHash:
                     type: string
                     description: On-chain transaction hash for auditing (#296).
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Reporter is not registered.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '409':
           $ref: '#/components/responses/ReplayDetected'
         '429':
           description: Rate limit exceeded.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500':
+          $ref: '#/components/responses/InternalError'
 
 components:
   parameters:
@@ -1171,6 +1431,18 @@ components:
         type: string
         example: 9f8c1e2b4a7d4f0e8c3b2a1d6e5f4c3b
   responses:
+    BadRequest:
+      description: The request was malformed or failed validation.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example:
+            error_code: VALIDATION_ERROR
+            message: Request body failed validation.
+            details:
+              - field: claimsHash
+                value: not-a-hash
+            request_id: 3f2b1c9e-7a4d-4e8b-9c1a-2d6f5e4c3b2a
     ReplayDetected:
       description: |
         The supplied `X-Nonce` has already been used within the 5-minute
@@ -1179,11 +1451,21 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
           example:
-            code: REPLAY_DETECTED
+            error_code: REPLAY_DETECTED
             message: Nonce has already been used.
             details:
               - field: nonce
                 value: 9f8c1e2b4a
+            request_id: 3f2b1c9e-7a4d-4e8b-9c1a-2d6f5e4c3b2a
+    InternalError:
+      description: Unexpected server error. Retry with backoff; quote `request_id` when reporting.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+          example:
+            error_code: INTERNAL_ERROR
+            message: An unexpected error occurred.
+            request_id: 3f2b1c9e-7a4d-4e8b-9c1a-2d6f5e4c3b2a
   securitySchemes:
     ApiKeyAuth:
       type: apiKey
@@ -1215,9 +1497,40 @@ components:
           type: string
           description: Minimum SDK version compatible with this server.
           example: 0.1.0
+    ErrorCode:
+      type: string
+      description: |
+        Central, stable machine-readable error codes (#1569). Codes are never
+        renamed without a deprecation period; new codes may be added at any time.
+      enum:
+        - NOT_FOUND
+        - DID_NOT_FOUND
+        - CREDENTIAL_NOT_FOUND
+        - ISSUER_NOT_FOUND
+        - REPORTER_NOT_FOUND
+        - API_KEY_NOT_FOUND
+        - UNAUTHORIZED
+        - FORBIDDEN
+        - INVALID_INPUT
+        - VALIDATION_ERROR
+        - CLAIMS_VALIDATION_FAILED
+        - CREDENTIAL_ALREADY_EXISTS
+        - CREDENTIAL_REVOKED
+        - ATTESTATION_EXPIRED
+        - REPLAY_DETECTED
+        - RATE_LIMIT_EXCEEDED
+        - PAYLOAD_TOO_LARGE
+        - UNSUPPORTED_MEDIA_TYPE
+        - CONTRACT_ERROR
+        - NETWORK_ERROR
+        - INTERNAL_ERROR
+        - UNKNOWN
+      example: DID_NOT_FOUND
     Error:
       type: object
       required: [error, code]
+      deprecated: true
+      description: Legacy error shape. Superseded by `ErrorResponse` (#1569).
       properties:
         error: { type: string }
         code:
@@ -1225,16 +1538,16 @@ components:
           enum: [NOT_FOUND, UNAUTHORIZED, NETWORK_ERROR, VALIDATION_ERROR, CONTRACT_ERROR, INVALID_INPUT, UNKNOWN, REPLAY_DETECTED]
     ErrorResponse:
       type: object
-      required: [code, message]
-      description: Standard error envelope returned by all failing endpoints.
+      required: [error_code, message, request_id]
+      description: |
+        Standard error envelope returned by all 4xx and 5xx responses (#1569).
       properties:
-        code:
-          type: string
-          description: Machine-readable error code.
-          example: REPLAY_DETECTED
+        error_code:
+          $ref: '#/components/schemas/ErrorCode'
         message:
           type: string
           description: Human-readable error description.
+          example: No DID exists for the supplied controller.
         details:
           type: array
           description: Optional field-level error detail.
@@ -1243,13 +1556,20 @@ components:
             properties:
               field: { type: string }
               value: {}
+        request_id:
+          type: string
+          description: |
+            Correlation ID for this request. Matches the trace ID emitted in
+            server logs for the same request.
+          example: 3f2b1c9e-7a4d-4e8b-9c1a-2d6f5e4c3b2a
     ClaimsValidationError:
       type: object
-      required: [error, code, fieldErrors]
+      required: [error_code, message, request_id, fieldErrors]
       description: Thrown when claims fail JSON Schema validation (#298).
       properties:
-        error: { type: string }
-        code: { type: string, enum: [INVALID_INPUT] }
+        error_code: { type: string, enum: [CLAIMS_VALIDATION_FAILED] }
+        message: { type: string }
+        request_id: { type: string }
         fieldErrors:
           type: object
           additionalProperties: { type: string }
@@ -1376,3 +1696,31 @@ components:
             apiKey:
               type: string
               description: Plaintext secret key returned once at issuance.
+    WebhookSignature:
+      type: object
+      description: |
+        Signature scheme for outbound webhook deliveries (#1572). Deliveries
+        are signed with HMAC-SHA256 over the raw request body and carry the
+        signature in the `X-Signature` header with a `sha256=` prefix.
+      properties:
+        header:
+          type: string
+          example: X-Signature
+        algorithm:
+          type: string
+          enum: [HMAC-SHA256]
+        prefix:
+          type: string
+          example: sha256=
+        legacy:
+          type: object
+          description: |
+            Legacy HMAC-SHA1 deliveries (`sha1=` prefix) are still sent during
+            the 30-day deprecation window and include `Deprecation: true` and
+            `Sunset` response headers. Clients must migrate to SHA-256 before
+            the sunset date.
+          properties:
+            algorithm: { type: string, enum: [HMAC-SHA1] }
+            prefix: { type: string, example: sha1= }
+            deprecationHeader: { type: string, example: Deprecation }
+            sunsetHeader: { type: string, example: Sunset }

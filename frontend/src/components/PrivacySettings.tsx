@@ -13,6 +13,12 @@ import {
   getPrivacyAuditLog,
   type PrivacyAuditEntry,
 } from '../services/privacyAudit';
+import {
+  ANALYTICS_OPTOUT_KEY,
+  getAnalyticsOptOut,
+  setAnalyticsOptOut,
+  migrateAnalyticsOptOut,
+} from '../services/analytics';
 
 const VISIBILITY_OPTIONS: { value: VisibilityOption; label: string; description: string }[] = [
   {
@@ -115,6 +121,7 @@ const PrivacySettings: React.FC<PrivacySettingsProps> = ({
   const [verifierInput, setVerifierInput] = useState<string>('');
   const [verifierLabel, setVerifierLabel] = useState<string>('');
   const [verifierError, setVerifierError] = useState<string>('');
+  const [analyticsOptOut, setAnalyticsOptOutState] = useState<boolean>(false);
 
   const attributeRows: AttributeRow[] = useMemo(() => {
     const keys = attributeKeys && attributeKeys.length > 0 ? attributeKeys : DEFAULT_ATTRIBUTES;
@@ -129,6 +136,13 @@ const PrivacySettings: React.FC<PrivacySettingsProps> = ({
       setError('Unable to load privacy audit log.');
     }
   }, [credentialId]);
+
+  useEffect(() => {
+    // One-time migration of the versioned analytics opt-out key to the
+    // version-independent key so the preference survives app updates.
+    migrateAnalyticsOptOut();
+    setAnalyticsOptOutState(getAnalyticsOptOut());
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -265,6 +279,17 @@ const PrivacySettings: React.FC<PrivacySettingsProps> = ({
       trustedVerifiers: settings.trustedVerifiers.filter((v) => v.address !== address),
     };
     void persist(next, 'verifier-removed', `Trusted verifier removed: ${address}.`);
+  };
+
+  const handleAnalyticsOptOutChange = (optOut: boolean) => {
+    setAnalyticsOptOutState(optOut);
+    setAnalyticsOptOut(optOut);
+    setStatus(
+      optOut
+        ? 'Analytics opt-out preference saved.'
+        : 'Analytics opt-in preference saved.',
+    );
+    setError('');
   };
 
   const disclosedCount = settings.attributes.filter((a) => a.disclosed).length;
@@ -493,6 +518,30 @@ const PrivacySettings: React.FC<PrivacySettingsProps> = ({
             disabled={loading || !(notifications.enabled ?? true)}
           />
           <label htmlFor="notifications-verifier-requests">Notify me of verifier requests</label>
+        </div>
+      </fieldset>
+
+      <fieldset className="privacy-settings__analytics">
+        <legend>Analytics</legend>
+        <p className="privacy-settings__hint">
+          Control whether anonymous usage analytics are collected.
+        </p>
+        <div className="privacy-settings__option">
+          <input
+            type="checkbox"
+            id="analytics-optout"
+            data-storage-key={ANALYTICS_OPTOUT_KEY}
+            checked={analyticsOptOut}
+            onChange={(e) => handleAnalyticsOptOutChange(e.target.checked)}
+            disabled={loading}
+          />
+          <label htmlFor="analytics-optout">
+            Opt out of analytics
+            <span className="privacy-settings__hint">
+              Your choice is stored under a version-independent key and is preserved across app
+              updates.
+            </span>
+          </label>
         </div>
       </fieldset>
 

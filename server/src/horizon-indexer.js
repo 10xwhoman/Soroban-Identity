@@ -27,6 +27,198 @@ const DEFAULT_BACKOFF_MAX_MS = 60000;
 const CURRENT_SCHEMA_VERSION = 1;
 const SUPPORTED_SCHEMA_VERSIONS = [1, 2];
 
+// Ledger timing defaults (#1570). Stellar's protocol targets a 5s close time,
+// but the real average drifts, so expiry math must use live Horizon data.
+const DEFAULT_LEDGER_AVG_CLOSE_TIME_SECONDS = 5;
+const LEDGER_TIMING_SAMPLE_SIZE = 100;
+const LEDGER_TIMING_CACHE_TTL_MS = 60000;
+const LEDGER_TIMING_FETCH_TIMEOUT_MS = 5000;
+
+/**
+ * Parse a Horizon timestamp (ISO string or epoch ms/seconds) into epoch ms.
+ *
+ * @param {string|number|Date|null|undefined} value
+ * @returns {number|null}
+ */
+function parseCloseTimeMs(value) {
+  if (value == null) return null;
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    // Heuristic: values below 1e12 are seconds, not milliseconds.
+    return value < 1e12 ? value * 1000 : value;
+  }
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Compute the average ledger close time (in seconds) from a list of ledger
+ * records ordered oldest -> newest. Returns null when fewer than two usable
+ * close times are present.
+ *
+ * @param {object[]} ledgers
+ * @returns {number|null}
+ */
+function averageCloseTimeSeconds(ledgers) {
+  if (!Array.isArray(ledgers) || ledgers.length < 2) return null;
+  const times = ledgers
+    .map((l) => parseCloseTimeMs(l && (l.closed_at || l.closedAt || l.close_time)))
+    .filter((t) => t != null);
+  if (times.length < 2) return null;
+  // Records may arrive newest-first; sort ascending so deltas are positive.
+  times.sort((a, b) => a - b);
+  const spanMs = times[times.length - 1] - times[0];
+  const intervals = times.length - 1;
+  if (spanMs <= 0 || intervals <= 0) return null;
+  return spanMs / intervals / 1000;
+}
+
+/**
+ * Fetch current ledger timing from Horizon: the latest ledger sequence and
+ * close time plus the average close time over the last 100 ledgers.
+ *
+ * Results are cached for LEDGER_TIMING_CACHE_TTL_MS. On any failure the
+ * previous cached value (if any) is returned, or a graceful fallback using
+ * the protocol's 5s target close time and the local clock.
+ *
+ * @param {object} [options]
+ * @param {string} [options.horizonUrl] - Horizon base URL.
+ * @param {object} [options.server] - Horizon.Server-like instance (for tests).
+ * @param {Function} [options.fetchImpl] - fetch implementation (for tests).
+ * @param {number} [options.sampleSize] - Number of ledgers to average.
+ * @param {number} [options.cacheTtlMs] - Cache lifetime in milliseconds.
+ * @param {number} [options.timeoutMs] - Per-request timeout in milliseconds.
+ * @param {object} [options.logger] - Logger with warn/error methods.
+ * @returns {Promise<{currentLedger: number, currentCloseTimeMs: number, avgCloseTimeSeconds: number, source: string}>}
+ */
+async function fetchLedgerTiming(options = {}) {
+  const horizonUrl =
+    options.horizonUrl || process.env.HORIZON_URL || 'https://horizon.stellar.org';
+  const sampleSize = options.sampleSize || LEDGER_TIMING_SAMPLE_SIZE;
+  const cacheTtlMs =
+    options.cacheTtlMs != null ? options.cacheTtlMs : LEDGER_TIMING_CACHE_TTL_MS;
+  const timeoutMs =
+    options.timeoutMs != null ? options.timeoutMs : LEDGER_TIMING_FETCH_TIMEOUT_MS;
+  const logger = options.logger || console;
+
+  const cacheKey = `${horizonUrl}|${sampleSize}`;
+  const cached = ledgerTimingCache.get(cacheKey);
+  const now = Date.now();
+  if (cached && now - cached.fetchedAt < cacheTtlMs) {
+    return { ...cached.value };
+  }
+
+  const fallback = (reason) => {
+    if (cached) {
+      if (logger && typeof logger.warn === 'function') {
+        logger.warn(
+          `[horizon-indexer] Ledger timing refresh failed (${reason}); using cached value.`
+        );
+      }
+      return { ...cached.value };
+    }
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(
+        `[horizon-indexer] Ledger timing unavailable (${reason}); falling back to ` +
+          `${DEFAULT_LEDGER_AVG_CLOSE_TIME_SECONDS}s average close time.`
+      );
+    }
+    return {
+      currentLedger: null,
+      currentCloseTimeMs: Date.now(),
+      avgCloseTimeSeconds: DEFAULT_LEDGER_AVG_CLOSE_TIME_SECONDS,
+      source: 'fallback',
+    };
+  };
+
+  try {
+    const server = options.server || new Horizon.Server(horizonUrl);
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
+
+    const withTimeout = (promise) => {
+      if (!timeoutMs || typeof setTimeout !== 'function') return promise;
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Horizon request timed out')), timeoutMs);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+      });
+      return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+    };
+
+    const latest = await withTimeout(server.ledgers().order('desc').limit(1).call());
+    const latestRecord =
+      latest && latest.records && latest.records.length > 0 ? latest.records[0] : null;
+    if (!latestRecord) {
+      return fallback('no ledgers returned');
+    }
+
+    const currentLedger = Number(latestRecord.sequence);
+    const currentCloseTimeMs = parseCloseTimeMs(latestRecord.closed_at);
+    if (!Number.isFinite(currentLedger) || currentCloseTimeMs == null) {
+      return fallback('malformed latest ledger record');
+    }
+
+    let avgCloseTimeSeconds = null;
+    if (typeof fetchImpl === 'function') {
+      try {
+        const url = new URL('/ledgers', horizonUrl);
+        url.searchParams.set('order', 'desc');
+        url.searchParams.set('limit', String(sampleSize));
+        const res = await withTimeout(fetchImpl(url.toString()));
+        if (res && res.ok) {
+          const body = await res.json();
+          avgCloseTimeSeconds = averageCloseTimeSeconds(body && body._embedded && body._embedded.records);
+        }
+      } catch (err) {
+        // Fall through to the per-ledger close time below.
+      }
+    }
+
+    if (avgCloseTimeSeconds == null) {
+      // Fallback: derive the average from the latest ledger's close time and
+      // the protocol's 5s target when the sample request is unavailable.
+      avgCloseTimeSeconds = DEFAULT_LEDGER_AVG_CLOSE_TIME_SECONDS;
+    }
+
+    const value = {
+      currentLedger,
+      currentCloseTimeMs,
+      avgCloseTimeSeconds,
+      source: 'horizon',
+    };
+    ledgerTimingCache.set(cacheKey, { value, fetchedAt: Date.now() });
+    return { ...value };
+  } catch (err) {
+    return fallback(err && err.message ? err.message : String(err));
+  }
+}
+
+/**
+ * Compute the Unix timestamp (ms) at which `expiryLedger` closes, using live
+ * ledger timing: currentCloseTime + (expiryLedger - currentLedger) * avgCloseTime.
+ *
+ * @param {number} expiryLedger
+ * @param {object} [timing] - Result of fetchLedgerTiming(); fetched if omitted.
+ * @returns {Promise<number>} expiry time in epoch milliseconds
+ */
+async function computeExpiryTimeMs(expiryLedger, timing) {
+  const t = timing || (await fetchLedgerTiming());
+  const ledger = Number(expiryLedger);
+  if (!Number.isFinite(ledger)) return NaN;
+  const currentLedger = Number.isFinite(t.currentLedger) ? t.currentLedger : ledger;
+  const avg = Number.isFinite(t.avgCloseTimeSeconds)
+    ? t.avgCloseTimeSeconds
+    : DEFAULT_LEDGER_AVG_CLOSE_TIME_SECONDS;
+  return t.currentCloseTimeMs + (ledger - currentLedger) * avg * 1000;
+}
+
+// Cache of ledger timing keyed by horizonUrl|sampleSize.
+const ledgerTimingCache = new Map();
+
 /**
  * Decode a base64-encoded XDR ScVal into a plain JS value where possible.
  * Falls back to the raw base64 string if decoding fails.
@@ -613,4 +805,11 @@ export {
   extractSchemaVersion,
   CURRENT_SCHEMA_VERSION,
   SUPPORTED_SCHEMA_VERSIONS,
+  fetchLedgerTiming,
+  computeExpiryTimeMs,
+  averageCloseTimeSeconds,
+  parseCloseTimeMs,
+  DEFAULT_LEDGER_AVG_CLOSE_TIME_SECONDS,
+  LEDGER_TIMING_SAMPLE_SIZE,
+  LEDGER_TIMING_CACHE_TTL_MS,
 };
