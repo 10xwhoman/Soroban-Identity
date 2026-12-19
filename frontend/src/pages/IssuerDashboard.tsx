@@ -126,19 +126,19 @@ export const IssuerDashboard: React.FC<IssuerAnalyticsProps> = ({
     for (let i = pointsCount - 1; i >= 0; i--) {
       const d = new Date(now);
       if (granularity === "daily") {
-        d.setDate(d.getDate() - i);
+        d.setUTCDate(d.getUTCDate() - i);
       } else if (granularity === "weekly") {
-        d.setDate(d.getDate() - i * 7);
+        d.setUTCDate(d.getUTCDate() - i * 7);
       } else {
-        d.setMonth(d.getMonth() - i);
+        d.setUTCMonth(d.getUTCMonth() - i);
       }
 
       const dateStr =
         granularity === "daily"
-          ? `${d.getMonth() + 1}/${d.getDate()}`
+          ? `${d.getUTCMonth() + 1}/${d.getUTCDate()}`
           : granularity === "weekly"
-          ? `Wk ${d.getDate()}/${d.getMonth() + 1}`
-          : `${d.toLocaleString("default", { month: "short" })} ${d.getFullYear()}`;
+          ? `Wk ${d.getUTCDate()}/${d.getUTCMonth() + 1}`
+          : `${d.toLocaleString("default", { month: "short", timeZone: "UTC" })} ${d.getUTCFullYear()}`;
 
       const issued = Math.floor(20 + Math.sin(i * 1.5) * 15 + i * 2);
       const revoked = Math.floor(1 + (i % 3));
@@ -167,9 +167,9 @@ export const IssuerDashboard: React.FC<IssuerAnalyticsProps> = ({
     const points: ReputationTrendPoint[] = [];
     for (let i = 10; i >= 0; i--) {
       const d = new Date();
-      d.setDate(d.getDate() - i * 3);
+      d.setUTCDate(d.getUTCDate() - i * 3);
       points.push({
-        date: `${d.getMonth() + 1}/${d.getDate()}`,
+        date: `${d.getUTCMonth() + 1}/${d.getUTCDate()}`,
         score: Math.min(100, Math.round(75 + Math.cos(i) * 10 + (10 - i) * 1.2)),
         confidence: Math.round(85 + Math.sin(i) * 5),
       });
