@@ -26,6 +26,7 @@ import {
   parseExpiry,
   parsePairs,
 } from "./context";
+import { fetchLedgerEntriesChunked, type FetchProgress } from "./shared";
 
 export interface GlobalOptions {
   json?: boolean;
@@ -267,6 +268,63 @@ export function registerCommands(program: Command): void {
       );
     });
 
+  program
+    .command("export-snapshot")
+    .description("export a state snapshot of a contract's ledger entries")
+    .option("--contract-id <id>", "contract id to snapshot")
+    .option("--keys <key>", "ledger key to include (repeatable)", collect, [])
+    .option("--out <file>", "write the snapshot JSON to this file")
+    .action(async (opts: Record<string, unknown>) => {
+      const global = program.opts<GlobalOptions>();
+      const contractId = await askValue({
+        provided: opts.contractId as string,
+        question: "Contract id?",
+        code: "CONTRACT_ID_REQUIRED",
+        yes: global.yes,
+      });
+      const keys = (opts.keys as string[]) ?? [];
+      const config = loadConfig(global);
+
+      if (global.dryRun) {
+        return printResult(
+          dryRunPayload(config, { contractId, keys, batchSize: SNAPSHOT_BATCH_SIZE }),
+          { json: global.json, command: "export-snapshot" }
+        );
+      }
+
+      // The RPC server rejects getLedgerEntries calls with more than 200 keys,
+      // so entries are fetched in batches of 100 and progress is reported.
+      const startedAt = Date.now();
+      const progress = createSnapshotProgress(global.json === true);
+      const entries = await fetchLedgerEntriesChunked(config.rpcUrl, keys, {
+        batchSize: SNAPSHOT_BATCH_SIZE,
+        onProgress: progress,
+      });
+      progress.done();
+
+      const snapshot = {
+        contractId,
+        exportedAt: new Date().toISOString(),
+        entryCount: entries.length,
+        entries,
+      };
+
+      if (opts.out) {
+        fs.mkdirSync(path.dirname(path.resolve(opts.out as string)), { recursive: true });
+        fs.writeFileSync(opts.out as string, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
+      }
+
+      return printResult(
+        {
+          contractId,
+          entryCount: entries.length,
+          out: (opts.out as string) ?? null,
+          elapsedMs: Date.now() - startedAt,
+        },
+        { json: global.json, command: "export-snapshot" }
+      );
+    });
+
   const configCommand = program.command("config").description("work with the CLI config file");
 
   configCommand
@@ -326,4 +384,30 @@ export function registerCommands(program: Command): void {
 /** Commander collector for repeatable `key=value` flags. */
 function collect(value: string, previous: string[]): string[] {
   return [...previous, value];
+}
+
+/** Keys per getLedgerEntries call — well under the RPC server's 200-entry cap. */
+const SNAPSHOT_BATCH_SIZE = 100;
+
+/**
+ * Renders "Fetching entries 100/450" style progress on stderr so it never
+ * pollutes `--json` output on stdout.
+ */
+function createSnapshotProgress(silent: boolean): FetchProgress & { done(): void } {
+  let lastLineLength = 0;
+  const write = (line: string) => {
+    if (silent) return;
+    process.stderr.write("\r" + line.padEnd(lastLineLength));
+    lastLineLength = line.length;
+  };
+  return {
+    onBatch(fetched: number, total: number) {
+      write(`Fetching entries ${fetched}/${total}`);
+    },
+    done() {
+      if (silent) return;
+      if (lastLineLength > 0) process.stderr.write("\n");
+      lastLineLength = 0;
+    },
+  };
 }

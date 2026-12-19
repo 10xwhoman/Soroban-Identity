@@ -4,6 +4,49 @@ import type { Credential } from "../../../sdk/src/types";
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const CHECK_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 
+/**
+ * Fallback average ledger close time (Stellar's ~5s target) used only when a
+ * credential carries an expiry ledger but no server-derived expiry timestamp.
+ */
+const DEFAULT_AVG_CLOSE_TIME_SECONDS = 5;
+/**
+ * Upper bound on how far ahead of "now" a ledger-derived expiry may be placed.
+ * Guards against a stale or bogus ledger sequence producing a far-future date.
+ */
+const MAX_LEDGER_HORIZON_MS = 365 * 24 * 60 * 60 * 1000;
+
+/**
+ * Resolve the expiry timestamp (ms) for a credential.
+ *
+ * Prefers the server/Horizon-derived `expiresAt` (seconds). When only an
+ * `expiryLedger` is available, it is projected from the current ledger using
+ * the average close time rather than a hardcoded estimate, so future ledgers
+ * are never reported as already expired (#1570).
+ */
+export function resolveExpiryMs(credential: Credential, now: number = Date.now()): number | null {
+  if (typeof credential.expiresAt === "number" && credential.expiresAt > 0) {
+    return credential.expiresAt * 1000;
+  }
+
+  const expiryLedger = (credential as Credential & { expiryLedger?: number }).expiryLedger;
+  if (typeof expiryLedger !== "number" || expiryLedger <= 0) return null;
+
+  const currentLedger = (credential as Credential & { currentLedger?: number }).currentLedger;
+  const avgCloseTime =
+    (credential as Credential & { avgCloseTimeSeconds?: number }).avgCloseTimeSeconds ??
+    DEFAULT_AVG_CLOSE_TIME_SECONDS;
+
+  if (typeof currentLedger !== "number" || currentLedger <= 0) {
+    // Without a reference ledger we cannot place the expiry in time; treat it
+    // as not-yet-expired rather than guessing.
+    return now + MAX_LEDGER_HORIZON_MS;
+  }
+
+  const deltaLedgers = expiryLedger - currentLedger;
+  const projected = now + deltaLedgers * avgCloseTime * 1000;
+  return Math.min(projected, now + MAX_LEDGER_HORIZON_MS);
+}
+
 export interface ExpiryNotification {
   count: number;
   credentials: Credential[];
@@ -36,8 +79,9 @@ export function notifyBatchCredentialsUpdated(detail: BatchUpdateDetail = {}): v
 }
 
 function isExpiringSoon(credential: Credential, now: number): boolean {
-  if (credential.expiresAt === 0 || credential.revoked) return false;
-  const expiryMs = credential.expiresAt * 1000;
+  if (credential.revoked) return false;
+  const expiryMs = resolveExpiryMs(credential, now);
+  if (expiryMs === null) return false;
   return expiryMs > now && expiryMs - now <= SEVEN_DAYS_MS;
 }
 

@@ -4,9 +4,22 @@ import { formatTimestamp } from "../utils/formatDate";
 
 export type AttestationStatus = "verified" | "expired" | "revoked";
 
+/**
+ * Resolve the expiry timestamp (Unix seconds) for a credential.
+ *
+ * The server derives `expiresAt` from Horizon's current ledger close time and
+ * sequence (average close time over the last 100 ledgers), so we trust that
+ * value directly instead of re-estimating from a hardcoded ledger duration.
+ * A value of 0 means the credential never expires.
+ */
+export function getExpiryTimestamp(cred: Credential): number {
+  return cred.expiresAt;
+}
+
 export function getAttestationStatus(cred: Credential, nowSec = Date.now() / 1000): AttestationStatus {
   if (cred.revoked) return "revoked";
-  if (cred.expiresAt !== 0 && cred.expiresAt < nowSec) return "expired";
+  const expiry = getExpiryTimestamp(cred);
+  if (expiry !== 0 && expiry < nowSec) return "expired";
   return "verified";
 }
 
@@ -23,6 +36,7 @@ interface Props {
 
 export default function AttestationCard({ credential, onRevoke }: Props) {
   const status = getAttestationStatus(credential);
+  const expiry = getExpiryTimestamp(credential);
   return (
     <div className="card attestation-card" data-testid="attestation-card">
       <div className="attestation-header">
@@ -35,7 +49,7 @@ export default function AttestationCard({ credential, onRevoke }: Props) {
         <dt>Claim type</dt>
         <dd>{credential.credentialType}</dd>
         <dt>Expiry</dt>
-        <dd>{credential.expiresAt === 0 ? "Never" : formatTimestamp(credential.expiresAt)}</dd>
+        <dd>{expiry === 0 ? "Never" : formatTimestamp(expiry)}</dd>
       </dl>
       {onRevoke && status === "verified" && (
         <button className="btn-danger" onClick={() => onRevoke(credential)}>

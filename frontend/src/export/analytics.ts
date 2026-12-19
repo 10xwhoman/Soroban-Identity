@@ -52,6 +52,120 @@ export interface AnalyticsReport {
 
 const DEFAULT_TITLE = 'Credential Analytics Report';
 
+/**
+ * Version-independent localStorage key for the analytics opt-out preference.
+ * Previously the preference was stored under a versioned key
+ * (e.g. `app_v1_analytics_optout`) which was lost whenever the app version
+ * was bumped.
+ */
+export const ANALYTICS_OPTOUT_KEY = 'analytics_optout';
+
+/**
+ * Matches legacy versioned analytics opt-out keys, e.g. `app_v1_analytics_optout`.
+ */
+const LEGACY_ANALYTICS_OPTOUT_PATTERN = /^app_v\d+_analytics_optout$/;
+
+function getStorage(): Storage | null {
+  try {
+    if (typeof localStorage === 'undefined') {
+      return null;
+    }
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns true if the user has opted out of analytics.
+ * New installs (no stored preference) default to opted-in (returns false).
+ */
+export function isAnalyticsOptedOut(): boolean {
+  const storage = getStorage();
+  if (!storage) {
+    return false;
+  }
+  try {
+    return storage.getItem(ANALYTICS_OPTOUT_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Persist the user's analytics opt-out preference under the
+ * version-independent key.
+ */
+export function setAnalyticsOptedOut(optedOut: boolean): void {
+  const storage = getStorage();
+  if (!storage) {
+    return;
+  }
+  try {
+    storage.setItem(ANALYTICS_OPTOUT_KEY, optedOut ? 'true' : 'false');
+  } catch {
+    // Ignore storage failures (e.g. quota exceeded, private mode).
+  }
+}
+
+/**
+ * One-time migration that copies any legacy versioned analytics opt-out key
+ * (e.g. `app_v1_analytics_optout`) to the version-independent key and then
+ * removes the legacy key.
+ *
+ * - If the new key already exists, the legacy key is simply removed.
+ * - If no legacy key exists (new install), nothing happens.
+ *
+ * Returns true if a legacy key was migrated/removed.
+ */
+export function migrateAnalyticsOptOut(): boolean {
+  const storage = getStorage();
+  if (!storage) {
+    return false;
+  }
+
+  let legacyKeys: string[] = [];
+  try {
+    for (let i = 0; i < storage.length; i += 1) {
+      const key = storage.key(i);
+      if (key && LEGACY_ANALYTICS_OPTOUT_PATTERN.test(key)) {
+        legacyKeys.push(key);
+      }
+    }
+  } catch {
+    return false;
+  }
+
+  if (legacyKeys.length === 0) {
+    return false;
+  }
+
+  let migrated = false;
+  try {
+    const hasNewKey = storage.getItem(ANALYTICS_OPTOUT_KEY) !== null;
+    if (!hasNewKey) {
+      // Prefer the most recent versioned key if several exist.
+      const sorted = [...legacyKeys].sort((a, b) => {
+        const va = Number(a.match(/^app_v(\d+)_/)?.[1] ?? 0);
+        const vb = Number(b.match(/^app_v(\d+)_/)?.[1] ?? 0);
+        return vb - va;
+      });
+      const value = storage.getItem(sorted[0]);
+      if (value !== null) {
+        storage.setItem(ANALYTICS_OPTOUT_KEY, value);
+        migrated = true;
+      }
+    }
+    for (const key of legacyKeys) {
+      storage.removeItem(key);
+    }
+  } catch {
+    return migrated;
+  }
+
+  return migrated;
+}
+
 function escapeCsvValue(value: unknown): string {
   if (value === null || value === undefined) {
     return '';
@@ -282,6 +396,9 @@ export function exportAnalyticsPdf(report: AnalyticsReport, filename?: string): 
   const blob = doc.output('blob');
   downloadFile(blob, name, 'application/pdf');
 }
+
+// Run the one-time migration when this module is loaded by the app.
+migrateAnalyticsOptOut();
 ```
 
 Note: This file imports `downloadFile` from `./download`. If your existing `downloadFile` utility lives at a different path (e.g. `./index` or `../utils/download`), adjust the import accordingly. The `exportAnalyticsCsv` and `exportAnalyticsPdf` functions should be re-exported from `frontend/src/export/index.ts`:

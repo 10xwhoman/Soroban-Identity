@@ -1269,6 +1269,228 @@ export async function readDidHistory(config, did, { limit = 50, cursor } = {}) {
 
   return { items, nextCursor, total };
 }
+
+// ── IPFS pin reference counting (#1575 / BUG-64) ─────────────────────────────
+// Pins are stored in <dataDir>/ipfs-pins.json as:
+//   { pins: { [cid]: { cid, reference_count, profiles: string[], pinnedAt, updatedAt } } }
+// A CID may be shared by several profiles (e.g. default avatars), so a pin is
+// only released once its reference_count drops to zero. All mutations go
+// through the per-file mutex so concurrent uploads/deletions cannot lose
+// reference-count updates.
+
+/**
+ * Resolve the on-disk path of the IPFS pin index.
+ *
+ * @param {object} config
+ * @returns {string}
+ */
+export function getIpfsPinsPath(config) {
+  return path.join(config?.dataDir || './data', 'ipfs-pins.json');
+}
+
+/**
+ * Read the raw pin index (uncached). Returns an empty map when the file does
+ * not exist yet.
+ *
+ * @param {object} config
+ * @returns {Promise<Record<string, object>>}
+ */
+async function _readIpfsPins(config) {
+  const filePath = getIpfsPinsPath(config);
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed.pins === 'object' && parsed.pins !== null ? parsed.pins : {};
+  } catch (error) {
+    if (error.code === 'ENOENT') return {};
+    throw error;
+  }
+}
+
+/**
+ * Persist the pin index atomically.
+ *
+ * @param {object} config
+ * @param {Record<string, object>} pins
+ * @returns {Promise<void>}
+ */
+async function _writeIpfsPins(config, pins) {
+  const filePath = getIpfsPinsPath(config);
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await writeAtomic(filePath, JSON.stringify({ pins }, null, 2));
+}
+
+/**
+ * Normalise a pin record, deriving a reference count from the profile list
+ * when the stored count is missing or stale.
+ *
+ * @param {object} record
+ * @returns {{cid: string, reference_count: number, profiles: string[], pinnedAt: string|null, updatedAt: string|null}}
+ */
+function _normalizePinRecord(record) {
+  const profiles = Array.isArray(record?.profiles) ? [...new Set(record.profiles.filter(Boolean))] : [];
+  const stored = Number(record?.reference_count);
+  const reference_count = Number.isFinite(stored) && stored >= 0 ? stored : profiles.length;
+  return {
+    cid: record?.cid,
+    reference_count,
+    profiles,
+    pinnedAt: record?.pinnedAt ?? null,
+    updatedAt: record?.updatedAt ?? null,
+  };
+}
+
+/**
+ * Record a pin reference for a CID on behalf of a profile. Increments the
+ * reference count (idempotent per profile: re-uploading the same CID for the
+ * same profile does not double count).
+ *
+ * @param {object} config
+ * @param {string} cid
+ * @param {string} [profileId] - Profile that references the CID
+ * @returns {Promise<{cid: string, reference_count: number, profiles: string[], pinnedAt: string|null, updatedAt: string|null}>}
+ */
+export async function registerIpfsPin(config, cid, profileId) {
+  if (!cid || typeof cid !== 'string') throw new Error('registerIpfsPin requires a CID');
+  const filePath = getIpfsPinsPath(config);
+  const release = await _acquireFileLock(filePath);
+  try {
+    const pins = await _readIpfsPins(config);
+    const now = new Date().toISOString();
+    const existing = pins[cid] ? _normalizePinRecord(pins[cid]) : null;
+    const profiles = existing ? [...existing.profiles] : [];
+
+    if (profileId && !profiles.includes(profileId)) profiles.push(profileId);
+
+    const reference_count = profileId
+      ? profiles.length
+      : (existing ? existing.reference_count + 1 : 1);
+
+    const record = {
+      cid,
+      reference_count,
+      profiles,
+      pinnedAt: existing?.pinnedAt ?? now,
+      updatedAt: now,
+    };
+    pins[cid] = record;
+    await _writeIpfsPins(config, pins);
+    return record;
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Release a pin reference for a CID on behalf of a profile. Decrements the
+ * reference count and removes the pin record only when the count reaches zero.
+ *
+ * @param {object} config
+ * @param {string} cid
+ * @param {string} [profileId] - Profile whose reference is being released
+ * @returns {Promise<{cid: string, reference_count: number, shouldUnpin: boolean, remainingProfiles: string[]}>}
+ */
+export async function releaseIpfsPin(config, cid, profileId) {
+  if (!cid || typeof cid !== 'string') throw new Error('releaseIpfsPin requires a CID');
+  const filePath = getIpfsPinsPath(config);
+  const release = await _acquireFileLock(filePath);
+  try {
+    const pins = await _readIpfsPins(config);
+    const existing = pins[cid] ? _normalizePinRecord(pins[cid]) : null;
+    if (!existing) {
+      return { cid, reference_count: 0, shouldUnpin: false, remainingProfiles: [] };
+    }
+
+    const profiles = profileId
+      ? existing.profiles.filter((p) => p !== profileId)
+      : [...existing.profiles];
+
+    const reference_count = profileId
+      ? profiles.length
+      : Math.max(0, existing.reference_count - 1);
+
+    if (reference_count <= 0) {
+      delete pins[cid];
+      await _writeIpfsPins(config, pins);
+      return { cid, reference_count: 0, shouldUnpin: true, remainingProfiles: [] };
+    }
+
+    pins[cid] = {
+      ...existing,
+      reference_count,
+      profiles,
+      updatedAt: new Date().toISOString(),
+    };
+    await _writeIpfsPins(config, pins);
+    return { cid, reference_count, shouldUnpin: false, remainingProfiles: profiles };
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Check whether a CID is still referenced by any profile other than the one
+ * being deleted.
+ *
+ * @param {object} config
+ * @param {string} cid
+ * @param {string} [excludeProfileId] - Profile being deleted
+ * @returns {Promise<{referenced: boolean, reference_count: number, profiles: string[]}>}
+ */
+export async function isIpfsCidReferenced(config, cid, excludeProfileId) {
+  if (!cid || typeof cid !== 'string') return { referenced: false, reference_count: 0, profiles: [] };
+  const pins = await _readIpfsPins(config);
+  const existing = pins[cid] ? _normalizePinRecord(pins[cid]) : null;
+  if (!existing) return { referenced: false, reference_count: 0, profiles: [] };
+
+  const remaining = excludeProfileId
+    ? existing.profiles.filter((p) => p !== excludeProfileId)
+    : existing.profiles;
+  const reference_count = excludeProfileId
+    ? remaining.length
+    : existing.reference_count;
+
+  return { referenced: reference_count > 0, reference_count, profiles: remaining };
+}
+
+/**
+ * GDPR deletion path: release the deleted profile's reference to a CID and
+ * schedule an IPFS unpin only when no other profile still references it.
+ *
+ * @param {object} config
+ * @param {string} cid
+ * @param {string} profileId - Profile being deleted
+ * @param {Function} [unpinFn] - Optional unpin callback; defaults to a no-op
+ * @returns {Promise<{cid: string, unpinned: boolean, reference_count: number}>}
+ */
+export async function handleGdprIpfsDeletion(config, cid, profileId, unpinFn) {
+  if (!cid || typeof cid !== 'string') {
+    return { cid: cid ?? null, unpinned: false, reference_count: 0 };
+  }
+
+  const { referenced, reference_count } = await isIpfsCidReferenced(config, cid, profileId);
+  if (referenced) {
+    // Another profile still uses this CID — keep the pin, just drop our ref.
+    const result = await releaseIpfsPin(config, cid, profileId);
+    logger.info(
+      { cid, profileId, reference_count: result.reference_count },
+      'Skipping IPFS unpin: CID still referenced by other profiles',
+    );
+    return { cid, unpinned: false, reference_count: result.reference_count };
+  }
+
+  const result = await releaseIpfsPin(config, cid, profileId);
+  if (!result.shouldUnpin) {
+    return { cid, unpinned: false, reference_count: result.reference_count };
+  }
+
+  if (typeof unpinFn === 'function') {
+    await unpinFn(cid);
+  }
+  logger.info({ cid, profileId }, 'Scheduled IPFS unpin: reference count reached zero');
+  return { cid, unpinned: true, reference_count: 0 };
+}
+
 // ── Expiry scanner watermark persistence ──────────────────────────────────────
 /**
  * Get the path where the expiry watermark is stored.

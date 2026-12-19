@@ -42,3 +42,21 @@ SELECT add_continuous_aggregate_policy('metrics_1h',
 SELECT add_retention_policy('metrics',    INTERVAL '7 days',  if_not_exists => TRUE);
 SELECT add_retention_policy('metrics_1m', INTERVAL '30 days', if_not_exists => TRUE);
 SELECT add_retention_policy('metrics_1h', INTERVAL '365 days', if_not_exists => TRUE);
+
+-- Track how many profiles reference each pinned CID so shared pins are not
+-- unpinned when a single user is deleted (issue #1575 / BUG-64).
+ALTER TABLE ipfs_pins
+  ADD COLUMN IF NOT EXISTS reference_count INTEGER NOT NULL DEFAULT 1;
+
+-- Backfill existing rows: any pin already referenced by more than one profile
+-- gets the actual number of referencing profiles; everything else stays at 1.
+UPDATE ipfs_pins p
+   SET reference_count = GREATEST(
+         COALESCE((
+           SELECT count(*)
+             FROM profiles pr
+            WHERE pr.avatar_cid = p.cid
+         ), 0),
+         1
+       )
+ WHERE p.reference_count IS NULL OR p.reference_count < 1;

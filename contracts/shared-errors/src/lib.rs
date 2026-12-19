@@ -80,6 +80,10 @@ pub enum IdentityRegistryError {
     DidDeactivated = 32,
     /// The supplied CID is empty or otherwise malformed.
     InvalidCid = 33,
+    /// The requested DID is already frozen; a duplicate freeze call is rejected.
+    AlreadyFrozen = 34,
+    /// The supplied service endpoint URL is invalid (e.g. not an `https://` URL).
+    InvalidServiceUrl = 35,
 }
 
 /// Errors returned by the credential-manager contract.
