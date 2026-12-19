@@ -1,4 +1,4 @@
-import { readCredentials } from './storage.js';
+import { readCredentials, listAttestationsForDids } from './storage.js';
 
 /**
  * DataLoader implementation for batching and caching per-request data loading.
@@ -120,7 +120,15 @@ export class DataLoader {
 }
 
 /**
- * Instantiate request-scoped DataLoaders for DIDs, Credentials, and Reputation.
+ * Instantiate request-scoped DataLoaders for DIDs, Credentials, Reputation,
+ * and Attestations.
+ *
+ * Credential-backed loaders share one request-scoped snapshot of the store
+ * (#1078). The first loader (or an explicit `prefetchCredentials()` call)
+ * reads the store once; every other credential, list, and reputation lookup
+ * in the same request reuses that read instead of making its own round trip.
+ * Once loaded, every credential in the snapshot is primed into
+ * `credentialLoader`, so by-id lookups resolve from cache.
  *
  * Credential-backed loaders share one request-scoped snapshot of the store
  * (#1078). The first loader (or an explicit `prefetchCredentials()` call)
@@ -134,6 +142,18 @@ export class DataLoader {
  * @param {object} [context.soroban]
  * @param {(config: object) => Promise<object[]>} [context.readAll] - Store
  *   reader, injectable for tests. Defaults to `readCredentials`.
+ * @param {(dids: string[]) => Promise<Map<string, object[]>>}
+ *   [context.readAttestationsForDids] - Batched attestation reader,
+ *   injectable for tests. Defaults to `listAttestationsForDids`, which reads
+ *   the attestation index once per batch (#1494).
+ * @returns {object}
+ */
+export function createDataLoaders({
+  config,
+  soroban,
+  readAll = readCredentials,
+  readAttestationsForDids = listAttestationsForDids,
+}) {
  * @returns {object}
  */
 export function createDataLoaders({ config, soroban, readAll = readCredentials }) {
@@ -246,10 +266,24 @@ export function createDataLoaders({ config, soroban, readAll = readCredentials }
     });
   });
 
+  // Batch loader for Attestations (#1494). Every DID queued in the same tick
+  // — e.g. `loadMany` for a list of identities — is resolved with a single
+  // call to the batched storage helper, which reads the attestation index
+  // once, instead of one store read per identity (the old N+1). Repeat loads
+  // of a DID within the request are served from the loader cache.
+  const attestationLoader = new DataLoader(async (dids) => {
+    const grouped = await readAttestationsForDids(dids);
+    return dids.map((did) => {
+      const result = grouped instanceof Map ? grouped.get(did) : grouped?.[did];
+      return Array.isArray(result) ? result : [];
+    });
+  });
+
   return {
     credentialLoader,
     didLoader,
     reputationLoader,
+    attestationLoader,
     prefetchCredentials,
     invalidateCredentials,
   };
