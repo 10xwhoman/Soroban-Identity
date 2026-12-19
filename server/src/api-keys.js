@@ -21,6 +21,7 @@ export class ApiKeyService {
       : path.join(config.dataDir || path.resolve(process.cwd(), 'data'), 'api-keys.json');
     this.keys = new Map();
     this.byHash = new Map();
+    this.graceKeys = new Map();
     this.loaded = false;
   }
 
@@ -33,10 +34,18 @@ export class ApiKeyService {
       const list = Array.isArray(parsed.keys) ? parsed.keys : [];
       this.keys.clear();
       this.byHash.clear();
+      this.graceKeys.clear();
       for (const record of list) {
         this.keys.set(record.id, record);
         if (record.hashedKey) {
           this.byHash.set(record.hashedKey, record.id);
+        }
+      }
+      const graceList = Array.isArray(parsed.graceKeys) ? parsed.graceKeys : [];
+      const now = Date.now();
+      for (const entry of graceList) {
+        if (entry && entry.hashedKey && entry.id && entry.expiresAt > now) {
+          this.graceKeys.set(entry.hashedKey, { id: entry.id, expiresAt: entry.expiresAt });
         }
       }
       this.loaded = true;
@@ -44,6 +53,7 @@ export class ApiKeyService {
       if (err.code === 'ENOENT') {
         this.keys.clear();
         this.byHash.clear();
+        this.graceKeys.clear();
         this.loaded = true;
         return;
       }
@@ -55,7 +65,11 @@ export class ApiKeyService {
   async persist() {
     try {
       await fs.mkdir(path.dirname(this.storePath), { recursive: true });
-      const payload = JSON.stringify({ keys: Array.from(this.keys.values()) }, null, 2);
+      const now = Date.now();
+      const graceKeys = Array.from(this.graceKeys.entries())
+        .filter(([, entry]) => entry.expiresAt > now)
+        .map(([hashedKey, entry]) => ({ hashedKey, id: entry.id, expiresAt: entry.expiresAt }));
+      const payload = JSON.stringify({ keys: Array.from(this.keys.values()), graceKeys }, null, 2);
       await writeAtomic(this.storePath, payload);
     } catch (err) {
       logger.error({ error: err.message, path: this.storePath }, 'Failed to persist API keys store');
@@ -123,7 +137,22 @@ export class ApiKeyService {
     if (!this.loaded) await this.load();
 
     const hashed = hashApiKey(rawKey);
-    const keyId = this.byHash.get(hashed);
+    const now = Date.now();
+    let keyId = this.byHash.get(hashed);
+    let viaGrace = false;
+    if (!keyId) {
+      // Purge expired grace entries lazily
+      for (const [graceHash, entry] of this.graceKeys.entries()) {
+        if (entry.expiresAt <= now) {
+          this.graceKeys.delete(graceHash);
+        }
+      }
+      const graceEntry = this.graceKeys.get(hashed);
+      if (graceEntry && graceEntry.expiresAt > now) {
+        keyId = graceEntry.id;
+        viaGrace = true;
+      }
+    }
     if (!keyId) {
       // Dummy constant-time comparison to protect against side-channels
       crypto.timingSafeEqual(Buffer.alloc(32), Buffer.alloc(32));
@@ -133,11 +162,10 @@ export class ApiKeyService {
     const record = this.keys.get(keyId);
     if (!record) return null;
 
-    if (record.status !== 'active') {
+    if (!viaGrace && record.status !== 'active') {
       return null;
     }
 
-    const now = Date.now();
     if (record.expiresAt && record.expiresAt < now) {
       return null;
     }
@@ -211,6 +239,11 @@ export class ApiKeyService {
     record.status = 'revoked';
     record.revokedAt = Date.now();
     this.byHash.delete(record.hashedKey);
+    for (const [graceHash, entry] of this.graceKeys.entries()) {
+      if (entry.id === id) {
+        this.graceKeys.delete(graceHash);
+      }
+    }
     await this.persist();
     return true;
   }
@@ -224,6 +257,11 @@ export class ApiKeyService {
     if (!record) return false;
 
     this.byHash.delete(record.hashedKey);
+    for (const [graceHash, entry] of this.graceKeys.entries()) {
+      if (entry.id === id) {
+        this.graceKeys.delete(graceHash);
+      }
+    }
     this.keys.delete(id);
     await this.persist();
     return true;
@@ -237,8 +275,17 @@ export class ApiKeyService {
     const record = this.keys.get(id);
     if (!record) return null;
 
-    // Remove old hash mapping
-    this.byHash.delete(record.hashedKey);
+    const now = Date.now();
+    const previousHashedKey = record.hashedKey;
+    // Remove old hash mapping, but keep the previous key valid for a short
+    // grace period so in-flight requests using it are not rejected mid-flight.
+    this.byHash.delete(previousHashedKey);
+    if (previousHashedKey) {
+      this.graceKeys.set(previousHashedKey, {
+        id: record.id,
+        expiresAt: now + 60_000,
+      });
+    }
 
     const rawSecret = crypto.randomBytes(32).toString('hex');
     const newRawKey = `sk_${rawSecret}`;
@@ -247,7 +294,6 @@ export class ApiKeyService {
     // would mean a rotation prompted by a suspected leak still honoured
     // signatures made with the compromised material.
     const newSigningSecret = `ss_${crypto.randomBytes(32).toString('hex')}`;
-    const now = Date.now();
     const expiresAt = expiresInDays ? now + expiresInDays * 24 * 60 * 60 * 1000 : record.expiresAt;
 
     record.signingSecret = newSigningSecret;
