@@ -159,6 +159,7 @@ import { handleLongPollRequest } from "./long-poll.js";
 import { logger } from "./logger.js";
 import { AnalyticsService, detectCountry } from "./analytics.js";
 import { createRateLimiter } from "./middleware/ratelimit.js";
+import { createIdempotencyMiddleware } from "./middleware/idempotency.js";
 import { ApiKeyService } from "./api-keys.js";
 import { OAuthService, OAuthError } from "./oauth.js";
 import { computeEtag, matchesIfNoneMatch, matchesIfMatch } from "./etag.js";
@@ -434,6 +435,15 @@ export function createApp({
     ttlMs: config.requestDeduplicationTtlMs ?? 5000,
   });
 
+  // #1567: idempotency keys for POST /identity, POST /attestation and
+  // POST /attestation/:id/revoke. Cached responses live in Redis for 24h and
+  // are scoped per authenticated user so retries never duplicate on-chain work.
+  const idempotency = createIdempotencyMiddleware({
+    redisClient,
+    ttlSeconds: config.idempotencyTtlSeconds ?? 24 * 60 * 60,
+    logger,
+  });
+
   // #1273–#1276: REST surface for identity resolution, identity registration,
   // attestation issuance and attestation revocation. The router owns its own
   // validation, auth, rate limiting and metrics so the handlers below stay
@@ -658,6 +668,21 @@ export function createApp({
 
         if (await handleMockApiRequest(req, res, config)) return;
 
+    // #1567: idempotency for the POST endpoints that trigger on-chain work.
+    // A duplicate request carrying the same Idempotency-Key (scoped to the
+    // authenticated user) replays the cached response instead of re-submitting.
+    const isIdempotentRoute =
+      req.method === "POST" &&
+      (pathname === "/identity" ||
+        pathname === "/attestation" ||
+        /^\/attestation\/[^/]+\/revoke$/.test(pathname));
+    if (isIdempotentRoute) {
+      const idemHandled = await idempotency(req, res, {
+        userId: req.userId ?? req.apiKeyId ?? req.auth?.apiKey?.id ?? null,
+      });
+      if (idemHandled) return;
+    }
+
     // Identity and attestation REST endpoints (#1273–#1276). Dispatched
     // before the legacy DID routes so /identity/* is owned by the router.
     if (await identityRouter(req, res, { url, pathname, tenantId })) return;
@@ -748,7 +773,10 @@ export function createApp({
       }
     }
 
-    // Extract tier and API key ID from API key or headers early if present
+    // Extract tier and API key ID from API key or headers early if present.
+    // #1564: API key validation runs before the rate limiter so trusted
+    // issuer keys can bypass the per-IP budget and be governed by their own
+    // per-key quota instead.
     const authHeader = req.headers["authorization"] || req.headers["x-api-key"];
     if (authHeader) {
       const token = typeof authHeader === "string" ? authHeader.replace(/^Bearer\s+/i, "") : "";
@@ -778,6 +806,41 @@ export function createApp({
         }
       } catch {
         // fallback
+      }
+    }
+
+    // #1564: trusted issuer tier. A validated API key with a configured
+    // per-key quota bypasses the standard per-IP rate limit and is governed
+    // by its own sliding-window quota (requests/min and requests/day).
+    const trustedKey = req.auth?.apiKey ?? null;
+    const trustedQuota = trustedKey?.quota ?? null;
+    if (trustedKey && trustedQuota && (trustedQuota.requestsPerMinute || trustedQuota.requestsPerDay)) {
+      const quotaVerdict = await limiter.checkKeyQuota?.(trustedKey.id, trustedQuota, {
+        redisClient,
+        now: Date.now(),
+      });
+      if (quotaVerdict) {
+        res.setHeader("X-RateLimit-Bypass", "trusted_issuer");
+        res.setHeader("X-RateLimit-Scope", "api_key_quota");
+        res.setHeader("X-RateLimit-Limit", String(quotaVerdict.limit));
+        res.setHeader("X-RateLimit-Remaining", String(quotaVerdict.remaining));
+        res.setHeader("X-RateLimit-Reset", String(quotaVerdict.resetAt));
+        if (!quotaVerdict.allowed) {
+          res.setHeader("Retry-After", String(Math.max(1, quotaVerdict.retryAfter)));
+          return sendJson(res, 429, {
+            error: "rate_limit_exceeded",
+            code: "API_KEY_QUOTA_EXCEEDED",
+            scope: "api_key_quota",
+            keyId: trustedKey.id,
+            window: quotaVerdict.window,
+            limit: quotaVerdict.limit,
+            remaining: 0,
+            resetAt: quotaVerdict.resetAt,
+            retryAfter: Math.max(1, quotaVerdict.retryAfter),
+            message: `API key quota exceeded (${quotaVerdict.limit} requests per ${quotaVerdict.window}). Retry in ${Math.max(1, quotaVerdict.retryAfter)}s.`,
+          });
+        }
+        req.rateLimitBypassed = true;
       }
     }
 
@@ -910,8 +973,8 @@ export function createApp({
       }
     }
 
-    if (!isExempt) {
-      const rateResult = limiter.check(req, url.pathname);
+    if (!isExempt && !req.rateLimitBypassed) {
+      const rateResult = limiter.check(req, url.pathname, { apiKey: req.auth?.apiKey ?? null });
 
       if (rateResult.whitelisted) {
         res.setHeader("X-RateLimit-Bypass", rateResult.bypass ?? "whitelist");
@@ -954,6 +1017,18 @@ export function createApp({
               retry_after: rateResult.retryAfter,
             },
           );
+        }
+
+        if (rateResult.scope === "api_key_quota") {
+          return sendJson(res, 429, {
+            error: "rate_limit_exceeded",
+            code: "API_KEY_QUOTA_EXCEEDED",
+            scope: "api_key_quota",
+            keyId: req.apiKeyId ?? null,
+            limit: rateResult.limit,
+            retryAfter: rateResult.retryAfter,
+            message: `API key quota exceeded (${rateResult.limit} requests per window). Retry in ${rateResult.retryAfter}s.`,
+          });
         }
 
         if (!isEndpointDenial && rateResult.tier === "free") {
@@ -2807,6 +2882,53 @@ export function createApp({
             keyId: id,
           });
           return sendJson(res, 200, rotated);
+        }
+
+        // #1564: per-key quota configuration for trusted issuer keys. The
+        // quota is read from the key record on every request, so an update
+        // takes effect immediately without restarting the server.
+        const apiKeyQuotaMatch = url.pathname.match(/^\/admin\/api-keys\/([^/]+)\/quota$/);
+        if (apiKeyQuotaMatch) {
+          const id = decodeURIComponent(apiKeyQuotaMatch[1]);
+          if (req.method === "GET") {
+            if (!await requireAuth(req, res, config, ['admin:read'])) return;
+            const keyMeta = await apiKeyService.getKey(id);
+            if (!keyMeta) return notFound(res);
+            return sendJson(res, 200, {
+              keyId: id,
+              quota: keyMeta.quota ?? null,
+            });
+          }
+          if (req.method === "PUT" || req.method === "PATCH") {
+            if (!await requireAuth(req, res, config, ['admin:write'])) return;
+            if (validateContentType(req, res)) return;
+            const body = await readJson(req, config);
+            if (body.__payloadTooLarge) {
+              return sendJson(res, 413, { code: "PAYLOAD_TOO_LARGE", message: "Request body exceeds the size limit." });
+            }
+            const requestsPerMinute = body.requestsPerMinute ?? body.requests_per_minute ?? null;
+            const requestsPerDay = body.requestsPerDay ?? body.requests_per_day ?? null;
+            const isPositiveInt = (v) => v === null || (Number.isInteger(v) && v > 0);
+            if (!isPositiveInt(requestsPerMinute) || !isPositiveInt(requestsPerDay)) {
+              return sendJson(res, 400, {
+                error: "invalid_quota",
+                code: "INVALID_QUOTA",
+                message: "requestsPerMinute and requestsPerDay must be positive integers.",
+              });
+            }
+            const updated = await apiKeyService.updateQuota?.(id, {
+              requestsPerMinute,
+              requestsPerDay,
+            });
+            if (!updated) return notFound(res);
+            await appendAuditLog(config, {
+              action: "update_api_key_quota",
+              actor: req.headers["x-actor"] ?? config.adminActor,
+              keyId: id,
+              quota: updated.quota ?? null,
+            });
+            return sendJson(res, 200, { keyId: id, quota: updated.quota ?? null });
+          }
         }
 
         // ── Issuer reputation API (#1478) ───────────────────────────────────

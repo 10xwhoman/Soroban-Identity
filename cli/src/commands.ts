@@ -26,6 +26,7 @@ import {
   parseExpiry,
   parsePairs,
 } from "./context";
+import { exportSnapshot, importSnapshot, type SnapshotEntry } from "./snapshot";
 import { fetchLedgerEntriesChunked, type FetchProgress } from "./shared";
 
 export interface GlobalOptions {
@@ -377,6 +378,130 @@ export function registerCommands(program: Command): void {
       return printResult(
         { configPath: resolved.configPath ?? null, config: resolved.config, origin: resolved.origin },
         { json: global.json, command: "config show" }
+      );
+    });
+
+  const snapshotCommand = program
+    .command("snapshot")
+    .description("export and re-import contract state snapshots");
+
+  snapshotCommand
+    .command("export")
+    .description("export contract persistent storage at a ledger sequence as JSON")
+    .requiredOption("--ledger <sequence>", "ledger sequence to snapshot")
+    .requiredOption("--output <file>", "path of the JSON snapshot to write")
+    .option("--page-size <n>", "entries requested per getLedgerEntries page", "200")
+    .action(async (opts: Record<string, unknown>) => {
+      const global = program.opts<GlobalOptions>();
+      const ledger = Number(opts.ledger);
+      if (!Number.isInteger(ledger) || ledger <= 0) {
+        throw new CliFailure(
+          "INVALID_LEDGER",
+          `--ledger must be a positive integer, got "${String(opts.ledger)}"`,
+          EXIT_CODES.usage
+        );
+      }
+      const pageSize = Number(opts.pageSize ?? 200);
+      if (!Number.isInteger(pageSize) || pageSize <= 0) {
+        throw new CliFailure(
+          "INVALID_PAGE_SIZE",
+          `--page-size must be a positive integer, got "${String(opts.pageSize)}"`,
+          EXIT_CODES.usage
+        );
+      }
+      const output = path.resolve(String(opts.output));
+      const config = loadConfig(global);
+
+      if (global.dryRun) {
+        return printResult(
+          dryRunPayload(config, { ledger, output, pageSize }),
+          { json: global.json, command: "snapshot export" }
+        );
+      }
+
+      const snapshot = await exportSnapshot({
+        rpcUrl: config.rpcUrl,
+        networkPassphrase: config.networkPassphrase,
+        ledger,
+        pageSize,
+        contractIds: {
+          identityRegistryId: config.identityRegistryId,
+          credentialManagerId: config.credentialManagerId,
+          reputationId: config.reputationId,
+        },
+      });
+
+      fs.mkdirSync(path.dirname(output), { recursive: true });
+      fs.writeFileSync(output, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
+
+      return printResult(
+        {
+          ledger: snapshot.ledger,
+          output,
+          dids: snapshot.dids.length,
+          attestations: snapshot.attestations.length,
+          issuers: snapshot.issuers.length,
+          entries: snapshot.entries.length,
+        },
+        { json: global.json, command: "snapshot export" }
+      );
+    });
+
+  snapshotCommand
+    .command("import")
+    .description("replay a snapshot into a local test contract environment")
+    .requiredOption("--input <file>", "path of the JSON snapshot to read")
+    .option("--verify", "verify the replayed state matches the snapshot", true)
+    .action(async (opts: Record<string, unknown>) => {
+      const global = program.opts<GlobalOptions>();
+      const input = path.resolve(String(opts.input));
+      if (!fs.existsSync(input)) {
+        throw new CliFailure(
+          "SNAPSHOT_NOT_FOUND",
+          `snapshot file not found: ${input}`,
+          EXIT_CODES.usage
+        );
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(fs.readFileSync(input, "utf8"));
+      } catch (error) {
+        throw new CliFailure(
+          "INVALID_SNAPSHOT",
+          `snapshot is not valid JSON: ${(error as Error).message}`,
+          EXIT_CODES.usage
+        );
+      }
+      const entries = (parsed as { entries?: SnapshotEntry[] }).entries;
+      if (!Array.isArray(entries)) {
+        throw new CliFailure(
+          "INVALID_SNAPSHOT",
+          "snapshot is missing an `entries` array",
+          EXIT_CODES.usage
+        );
+      }
+      const config = loadConfig(global);
+
+      if (global.dryRun) {
+        return printResult(
+          dryRunPayload(config, { input, entries: entries.length }),
+          { json: global.json, command: "snapshot import" }
+        );
+      }
+
+      const result = await importSnapshot({
+        snapshot: parsed as Parameters<typeof importSnapshot>[0]["snapshot"],
+        verify: opts.verify !== false,
+      });
+
+      return printResult(
+        {
+          input,
+          ledger: result.ledger,
+          replayed: result.replayed,
+          verified: result.verified,
+        },
+        { json: global.json, command: "snapshot import" }
       );
     });
 }

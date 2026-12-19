@@ -1,6 +1,11 @@
 import { logger } from './logger.js';
 import { renderQuotaSubject, renderQuotaBody } from './email.js';
 
+const ONE_MINUTE_MS = 60 * 1000;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_REQUESTS_PER_MINUTE = 60;
+const DEFAULT_REQUESTS_PER_DAY = 10_000;
+
 /**
  * API Quota Tracking (#748)
  *
@@ -20,8 +25,6 @@ export const QUOTA_TIERS = {
 
 /** Fractions of a period's limit that trigger a usage notification. */
 export const QUOTA_WARNING_THRESHOLDS = [0.8, 1.0];
-
-const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 function startOfNextUtcDay(date) {
   return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1));
@@ -317,5 +320,204 @@ export async function notifyQuotaThresholdOwner({ config, apiKeyService, emailTr
     logger.info({ apiKeyId, tier, period, threshold, recipient }, 'Quota threshold notification delivered');
   } catch (error) {
     logger.error({ apiKeyId, tier, period, threshold, error: error.message }, 'Quota threshold notification failed');
+  }
+}
+
+/**
+ * Per-API-key quota configuration (#1564)
+ *
+ * Trusted enterprise issuers bypass the per-IP rate limiter and are instead
+ * governed by a quota stored on their API key record. The admin-facing
+ * methods persist the new limits and invalidate the in-memory cache so a
+ * change takes effect on the next request without restarting the server.
+ */
+export class ApiKeyQuotaConfig {
+  /**
+   * @param {object} options
+   * @param {{ getKey: (id: string) => Promise<object|null>, updateKey?: (id: string, patch: object) => Promise<object> }} options.apiKeyService
+   * @param {() => number} [options.now]
+   */
+  constructor({ apiKeyService, now = () => Date.now() } = {}) {
+    this.apiKeyService = apiKeyService;
+    this.now = now;
+    this.cache = new Map();
+  }
+
+  /** Normalise a stored quota record, falling back to defaults. */
+  static normalize(record) {
+    const requestsPerMinute = Number.isFinite(record?.requestsPerMinute) && record.requestsPerMinute > 0
+      ? Math.floor(record.requestsPerMinute)
+      : DEFAULT_REQUESTS_PER_MINUTE;
+    const requestsPerDay = Number.isFinite(record?.requestsPerDay) && record.requestsPerDay > 0
+      ? Math.floor(record.requestsPerDay)
+      : DEFAULT_REQUESTS_PER_DAY;
+    return { requestsPerMinute, requestsPerDay };
+  }
+
+  /** Read the quota for an API key, using the cache when warm. */
+  async getQuota(apiKeyId) {
+    if (!apiKeyId) return ApiKeyQuotaConfig.normalize(null);
+    const cached = this.cache.get(apiKeyId);
+    if (cached) return cached;
+    const record = await this.apiKeyService?.getKey(apiKeyId);
+    const quota = ApiKeyQuotaConfig.normalize(record);
+    this.cache.set(apiKeyId, quota);
+    return quota;
+  }
+
+  /** Drop any cached quota for a key so the next read hits the store. */
+  invalidate(apiKeyId) {
+    if (apiKeyId) this.cache.delete(apiKeyId);
+    else this.cache.clear();
+  }
+
+  /**
+   * Admin update: persist new per-minute/per-day limits on the key record and
+   * invalidate the cache so the change applies immediately.
+   */
+  async updateQuota(apiKeyId, { requestsPerMinute, requestsPerDay } = {}) {
+    if (!apiKeyId) throw new Error('apiKeyId is required');
+    const patch = {};
+    if (requestsPerMinute !== undefined) {
+      if (!Number.isFinite(requestsPerMinute) || requestsPerMinute <= 0) {
+        throw new Error('requestsPerMinute must be a positive number');
+      }
+      patch.requestsPerMinute = Math.floor(requestsPerMinute);
+    }
+    if (requestsPerDay !== undefined) {
+      if (!Number.isFinite(requestsPerDay) || requestsPerDay <= 0) {
+        throw new Error('requestsPerDay must be a positive number');
+      }
+      patch.requestsPerDay = Math.floor(requestsPerDay);
+    }
+    if (Object.keys(patch).length === 0) {
+      throw new Error('At least one of requestsPerMinute or requestsPerDay is required');
+    }
+
+    const updated = this.apiKeyService?.updateKey
+      ? await this.apiKeyService.updateKey(apiKeyId, patch)
+      : { ...(await this.apiKeyService?.getKey(apiKeyId)), ...patch };
+
+    this.invalidate(apiKeyId);
+    const quota = ApiKeyQuotaConfig.normalize(updated);
+    this.cache.set(apiKeyId, quota);
+    return quota;
+  }
+}
+
+/**
+ * Redis-backed sliding-window quota accounting for trusted API keys (#1564).
+ *
+ * Each window is a sorted set keyed by the API key id whose members are
+ * request ids scored by timestamp. On each request the expired entries are
+ * trimmed (ZREMRANGEBYSCORE), the remaining count is read (ZCARD), and — if
+ * the request fits — the new entry is added (ZADD). When a window is full the
+ * Retry-After value is derived from the oldest surviving entry, i.e. the time
+ * until that entry falls out of the window.
+ */
+export class SlidingWindowQuota {
+  /**
+   * @param {object} options
+   * @param {object} options.redis - Redis client exposing zremrangebyscore/zcard/zadd/pexpire
+   * @param {ApiKeyQuotaConfig} [options.config] - Quota configuration source
+   * @param {() => number} [options.now] - Injectable clock for tests
+   * @param {string} [options.prefix] - Key namespace prefix
+   */
+  constructor({ redis, config, now = () => Date.now(), prefix = 'quota:sw' } = {}) {
+    this.redis = redis;
+    this.config = config;
+    this.now = now;
+    this.prefix = prefix;
+    this.sequence = 0;
+  }
+
+  minuteKey(apiKeyId) {
+    return `${this.prefix}:${apiKeyId}:minute`;
+  }
+
+  dayKey(apiKeyId) {
+    return `${this.prefix}:${apiKeyId}:day`;
+  }
+
+  /**
+   * Check and consume one unit of quota for an API key.
+   *
+   * @returns {Promise<{allowed:boolean, retryAfter:number, scope:'minute'|'day'|null, minute:object, day:object}>}
+   */
+  async consume(apiKeyId) {
+    const quota = await this.config.getQuota(apiKeyId);
+    const now = this.now();
+
+    const minute = await this.checkWindow(this.minuteKey(apiKeyId), ONE_MINUTE_MS, quota.requestsPerMinute, now);
+    if (!minute.allowed) {
+      return {
+        allowed: false,
+        retryAfter: minute.retryAfter,
+        scope: 'minute',
+        minute: { limit: quota.requestsPerMinute, used: minute.used, remaining: 0 },
+        day: { limit: quota.requestsPerDay, used: null, remaining: null },
+      };
+    }
+
+    const day = await this.checkWindow(this.dayKey(apiKeyId), ONE_DAY_MS, quota.requestsPerDay, now);
+    if (!day.allowed) {
+      return {
+        allowed: false,
+        retryAfter: day.retryAfter,
+        scope: 'day',
+        minute: { limit: quota.requestsPerMinute, used: minute.used, remaining: Math.max(0, quota.requestsPerMinute - minute.used) },
+        day: { limit: quota.requestsPerDay, used: day.used, remaining: 0 },
+      };
+    }
+
+    return {
+      allowed: true,
+      retryAfter: 0,
+      scope: null,
+      minute: { limit: quota.requestsPerMinute, used: minute.used, remaining: Math.max(0, quota.requestsPerMinute - minute.used) },
+      day: { limit: quota.requestsPerDay, used: day.used, remaining: Math.max(0, quota.requestsPerDay - day.used) },
+    };
+  }
+
+  /**
+   * Trim expired entries, count the window, and add the new entry if there is
+   * room. Returns the count after the operation and, when full, the number of
+   * seconds until the oldest entry expires.
+   */
+  async checkWindow(key, windowMs, limit, now) {
+    const cutoff = now - windowMs;
+    await this.redis.zremrangebyscore(key, '-inf', cutoff);
+    const used = await this.redis.zcard(key);
+
+    if (used >= limit) {
+      const oldest = await this.redis.zrange(key, 0, 0, 'WITHSCORES');
+      const oldestScore = Array.isArray(oldest) && oldest.length >= 2
+        ? Number(oldest[1])
+        : (Array.isArray(oldest) && oldest.length === 1 ? Number(oldest[0]) : now);
+      const retryAfterMs = Math.max(0, oldestScore + windowMs - now);
+      return { allowed: false, used, retryAfter: Math.max(1, Math.ceil(retryAfterMs / 1000)) };
+    }
+
+    this.sequence += 1;
+    const member = `${now}:${this.sequence}`;
+    await this.redis.zadd(key, now, member);
+    await this.redis.pexpire(key, windowMs);
+    return { allowed: true, used: used + 1, retryAfter: 0 };
+  }
+
+  /** Read current usage for an API key without consuming quota. */
+  async peek(apiKeyId) {
+    const quota = await this.config.getQuota(apiKeyId);
+    const now = this.now();
+    const minuteKey = this.minuteKey(apiKeyId);
+    const dayKey = this.dayKey(apiKeyId);
+    await this.redis.zremrangebyscore(minuteKey, '-inf', now - ONE_MINUTE_MS);
+    await this.redis.zremrangebyscore(dayKey, '-inf', now - ONE_DAY_MS);
+    const minuteUsed = await this.redis.zcard(minuteKey);
+    const dayUsed = await this.redis.zcard(dayKey);
+    return {
+      minute: { limit: quota.requestsPerMinute, used: minuteUsed, remaining: Math.max(0, quota.requestsPerMinute - minuteUsed) },
+      day: { limit: quota.requestsPerDay, used: dayUsed, remaining: Math.max(0, quota.requestsPerDay - dayUsed) },
+    };
   }
 }
