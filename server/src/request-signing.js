@@ -256,10 +256,16 @@ export class RedisNonceStore {
     try {
       // `NX` only sets the key when it does not already exist, and `EX` makes
       // Redis expire it after the freshness window. A null reply means the key
-      // was already there — a replay.
+      // was already there - a replay.
       const result = await this.redis.set(key, '1', { NX: true, EX: this.ttlSeconds });
-      if (result === null || result === undefined) return false;
-      if (result === false) return false;
+      if (result === null || result === undefined || result === false) return false;
+
+      // Set TTL unconditionally on write so the nonce key cannot persist
+      // forever when a Redis client ignores EX or the write path partially
+      // applies (which would otherwise make failed requests block retries).
+      if (typeof this.redis.expire === 'function') {
+        await this.redis.expire(key, this.ttlSeconds);
+      }
       return true;
     } catch {
       // Redis is down or misconfigured. Fall back to the in-process store so
