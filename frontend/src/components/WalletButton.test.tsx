@@ -255,4 +255,25 @@ describe("WalletButton Copy Functionality", () => {
       expect(screen.getByText(/Transaction pending/)).toBeInTheDocument();
     });
   });
+
+  describe("Wallet picker modal layering", () => {
+    it("renders the picker backdrop at z-index 9999, above toasts (9000)", () => {
+      renderWithContext({
+        ...mockWalletContext,
+        connected: false,
+        publicKey: null,
+      });
+
+      fireEvent.click(
+        screen.getByRole("button", { name: /connect wallet/i }),
+      );
+
+      const dialog = screen.getByRole("dialog");
+      // The fixed backdrop wrapping the dialog carries the modal z-index.
+      expect(dialog.parentElement).toHaveStyle({ zIndex: "9999" });
+      expect(
+        Number((dialog.parentElement as HTMLElement).style.zIndex),
+      ).toBeGreaterThan(9000);
+    });
+  });
 });
