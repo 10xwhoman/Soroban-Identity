@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useBiometricAuth } from '../hooks/useBiometricAuth';
 
@@ -22,7 +23,7 @@ const formatDate = (value?: string | number): string => {
   if (Number.isNaN(date.getTime())) {
     return '—';
   }
-  return date.toLocaleString();
+  return date.toLocaleString(formatLocale.language);
 };
 
 const BiometricDeviceManager: React.FC<BiometricDeviceManagerProps> = ({

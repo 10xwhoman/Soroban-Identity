@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import ConfirmDialog from "./ConfirmDialog";
 import type { CredentialType } from "../../../sdk/src/types";
@@ -241,7 +242,7 @@ function getStatusTooltip(credential: Credential, status: CredentialStatus): str
 const STATUS_REFRESH_INTERVAL_MS = 30_000;
 
 function formatCheckedAt(ts: number): string {
-  return new Date(ts).toLocaleTimeString();
+  return new Date(ts).toLocaleTimeString(formatLocale.language);
 }
 
 function getStatusSortRank(credential: Credential): number {

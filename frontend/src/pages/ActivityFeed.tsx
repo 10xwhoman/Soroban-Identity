@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useContractEvents } from '../hooks/useContractEvents';
 import CredentialTimeline from '../components/CredentialTimeline';
@@ -27,7 +28,7 @@ const ACTIVITY_TYPES: ActivityType[] = ['issued', 'verified', 'revoked'];
 const formatTimestamp = (ts: number): string => {
   const date = new Date(ts);
   if (Number.isNaN(date.getTime())) return '';
-  return date.toLocaleString();
+  return date.toLocaleString(formatLocale.language);
 };
 
 const formatGasCost = (gasCost?: string | number): string => {

@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useTranslation } from "react-i18next";
@@ -373,7 +374,7 @@ export default function ConnectedAccountsPanel({ wallet }: Props) {
       {activeSession && (
         <p className="accounts-hint">
           {t("accounts.sessionExpiry", {
-            expiry: new Date(activeSession.expiresAt).toLocaleString(),
+            expiry: new Date(activeSession.expiresAt).toLocaleString(formatLocale.language),
           })}
         </p>
       )}
