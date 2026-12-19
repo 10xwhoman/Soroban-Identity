@@ -36,6 +36,8 @@ pub enum ContractError {
     BatchTooLarge = 15,
     /// `create_dids_batch` was called with an empty entry list.
     EmptyBatch = 16,
+    /// `bulk_resolve_identities` was called with more than 20 controllers.
+    BulkResolveTooLarge = 39,
     /// `set_recovery_address` / `initiate_recovery` called but no recovery address is stored.
     RecoveryNotSet = 17,
     /// `initiate_recovery` called while a recovery request is already pending.
@@ -1209,6 +1211,29 @@ impl IdentityRegistry {
             }
         }
         result
+    }
+
+    /// Resolve several active DID documents in one read-only call.
+    /// Missing and deactivated DIDs are skipped so a list view can resolve a
+    /// mixed set without a separate error-prone call for each entry.
+    pub fn bulk_resolve_identities(
+        env: Env,
+        controllers: Vec<Address>,
+    ) -> Result<Vec<DidDocument>, ContractError> {
+        if controllers.len() > 20 {
+            return Err(ContractError::BulkResolveTooLarge);
+        }
+
+        let mut result = Vec::new(&env);
+        for controller in controllers.iter() {
+            let key = Self::did_key(&env, &controller);
+            if let Some(document) = env.storage().persistent().get::<_, DidDocument>(&key) {
+                if document.active {
+                    result.push_back(document);
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn get_storage_stats(env: Env) -> IdentityStorageStats {

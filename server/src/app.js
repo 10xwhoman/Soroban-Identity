@@ -268,6 +268,7 @@ export function createApp({
   redisClient = didCache?.client ?? null,
   dbClient = null,
   webhookService = new WebhookDeliveryService(config),
+  indexerNotificationService = null,
   apiKeyService = new ApiKeyService(config),
   oauthService = new OAuthService(config),
   credentialIssueQueue = config.credentialIssueQueue ?? null,
@@ -1470,7 +1471,19 @@ export function createApp({
           });
           if (!validated.ok) return;
           const credentials = await readCredentials(config, { tenantId });
-          const credential = credentials.find((c) => c.id === credentialId);
+          let credential = credentials.find((c) => c.id === credentialId);
+          if (!credential && wantsJsonLd(req, url) && typeof soroban?.getAttestationById === "function") {
+            const attestation = await soroban.getAttestationById(credentialId);
+            if (attestation) {
+              credential = {
+                ...attestation,
+                id: attestation.id ?? credentialId,
+                claims: attestation.claims ?? attestation.data ?? {},
+                issuedAt: attestation.issuedAt ?? attestation.issued_at ?? attestation.createdAt,
+                expiresAt: attestation.expiresAt ?? attestation.expiry ?? 0,
+              };
+            }
+          }
           if (!credential) return notFound(res, req);
 
           // W3C JSON-LD form (#753), opt-in so existing clients keep the
@@ -2598,6 +2611,46 @@ export function createApp({
             issuer,
           });
           return sendFormatted(req, res, 200, { issuer });
+        }
+
+        if (pathname === "/admin/notifications/subscribers" && req.method === "GET") {
+          if (!await requireAuth(req, res, config, ['admin:read'])) return;
+          if (!indexerNotificationService) return sendJson(res, 503, { error: "notification_service_unavailable" });
+          return sendJson(res, 200, { subscribers: await indexerNotificationService.listSubscribers() });
+        }
+
+        if (pathname === "/admin/notifications/subscribers" && req.method === "POST") {
+          if (!await requireAuth(req, res, config, ['admin:write'])) return;
+          if (!indexerNotificationService) return sendJson(res, 503, { error: "notification_service_unavailable" });
+          if (validateContentType(req, res)) return;
+          const body = await readJson(req, config);
+          if (body.__payloadTooLarge) return sendFormatted(req, res, 413, { error: "payload_too_large" });
+          try {
+            const subscriber = await indexerNotificationService.subscribe(body);
+            await appendAuditLog(config, {
+              action: "add_notification_subscriber",
+              actor: req.headers["x-actor"] ?? config.adminActor,
+              subscriberId: subscriber.id,
+              channel: subscriber.channel,
+            });
+            return sendJson(res, 201, subscriber);
+          } catch (error) {
+            return sendJson(res, 400, { error: "invalid_subscriber", message: error.message });
+          }
+        }
+
+        const notificationSubscriberMatch = pathname.match(/^\/admin\/notifications\/subscribers\/([^/]+)$/);
+        if (req.method === "DELETE" && notificationSubscriberMatch) {
+          if (!await requireAuth(req, res, config, ['admin:write'])) return;
+          if (!indexerNotificationService) return sendJson(res, 503, { error: "notification_service_unavailable" });
+          const id = decodeURIComponent(notificationSubscriberMatch[1]);
+          if (!await indexerNotificationService.unsubscribe(id)) return notFound(res);
+          await appendAuditLog(config, {
+            action: "remove_notification_subscriber",
+            actor: req.headers["x-actor"] ?? config.adminActor,
+            subscriberId: id,
+          });
+          return sendJson(res, 200, { success: true, id });
         }
 
         if (req.method === "GET" && pathname === "/admin/expiry-report") {

@@ -52,6 +52,7 @@ export const IDENTITY_REGISTRY_ERRORS: Record<number, string> = {
   5: 'Empty metadata not allowed',
   6: 'Unauthorized: caller is not the admin/controller',
   7: 'DID already exists for this address',
+  39: 'Bulk identity resolution accepts at most 20 controllers',
 };
 
 export const CREDENTIAL_MANAGER_ERRORS: Record<number, string> = {

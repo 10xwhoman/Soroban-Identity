@@ -134,6 +134,7 @@ class HorizonIndexer {
         ? options.deadLetterPublisher
         : deadLetterPublisherFromEnv();
     this.onDeadLetter = options.onDeadLetter || null;
+    this.onEvent = options.onEvent || null;
     // eventId -> consecutive processing failures
     this.eventAttempts = new Map();
     // eventIds already moved to the DLQ; never dead-letter twice
@@ -300,6 +301,15 @@ class HorizonIndexer {
         await this.upsertEvent(ev);
         this.eventAttempts.delete(ev.id);
         count += 1;
+        if (this.onEvent) {
+          try {
+            await this.onEvent(ev);
+          } catch (notificationError) {
+            this.logger.error(
+              `[horizon-indexer] Notification callback failed for ${ev.id}: ${notificationError.message}`,
+            );
+          }
+        }
       } catch (err) {
         const attempts = (this.eventAttempts.get(ev.id) || 0) + 1;
         this.eventAttempts.set(ev.id, attempts);
