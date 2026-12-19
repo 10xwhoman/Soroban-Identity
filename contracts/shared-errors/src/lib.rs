@@ -78,6 +78,10 @@ pub enum IdentityRegistryError {
     InvalidUpgradeVersion = 31,
     /// The requested DID has been deactivated.
     DidDeactivated = 32,
+    /// The requested DID is already frozen; a duplicate freeze call is rejected.
+    AlreadyFrozen = 33,
+    /// The supplied service endpoint URL is invalid (e.g. not an `https://` URL).
+    InvalidServiceUrl = 34,
 }
 
 /// Errors returned by the credential-manager contract.
