@@ -147,7 +147,13 @@ impl DidBridge {
         let mut leaf_data = did_identifier.clone().to_xdr(&env);
         leaf_data.append(&document.clone().to_xdr(&env));
         let mut node: BytesN<32> = env.crypto().sha256(&leaf_data).into();
-        for i in 0..siblings.len() {
+        // Bound the proof depth again here so a corrupted or oversized vector
+        // can never drive an unbounded hashing loop.
+        let depth = siblings.len();
+        if depth > MAX_PROOF_DEPTH {
+            return Err(BridgeError::ProofTooDeep);
+        }
+        for i in 0..depth {
             let sibling = siblings.get(i).ok_or(BridgeError::InvalidProof)?;
             let on_left = sibling_on_left.get(i).ok_or(BridgeError::InvalidProof)?;
             let mut pair = Bytes::new(&env);
@@ -202,7 +208,8 @@ impl DidBridge {
             return Err(BridgeError::InvalidInput);
         }
         let bytes = did_identifier.to_bytes();
-        if bytes.len() < 5 {
+        let byte_len = bytes.len();
+        if byte_len < 5 || byte_len > 256 {
             return Err(BridgeError::InvalidInput);
         }
         let prefix = [b'd', b'i', b'd', b':'];
@@ -212,7 +219,7 @@ impl DidBridge {
             }
         }
         // Reject control characters and whitespace that could confuse adapters.
-        for i in 0..bytes.len() {
+        for i in 0..byte_len {
             let b = bytes.get(i).ok_or(BridgeError::InvalidInput)?;
             if b <= 0x20 || b == 0x7f {
                 return Err(BridgeError::InvalidInput);
@@ -416,6 +423,70 @@ mod test {
         assert_eq!(
             client.try_resolve_external_did(&resolver, &1, &did, &document, &Vec::new(&env), &Vec::new(&env), &Vec::new(&env)),
             Err(Ok(BridgeError::RootExpired))
+        );
+        assert!(client.get_cached_did(&1, &did).is_none());
+    }
+
+    #[test]
+    fn fuzz_regression_malformed_resolve_inputs_do_not_trap_or_cache() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let oracle = Address::generate(&env);
+        let resolver = Address::generate(&env);
+        let id = env.register_contract(None, DidBridge);
+        let client = DidBridgeClient::new(&env, &id);
+        client.initialize(&admin, &oracle);
+        client.set_chain(&admin, &1, &String::from_str(&env, "Ethereum"), &true);
+
+        // Inputs shaped like the fuzz_resolve_external_did crash artifact:
+        // a DID with only the prefix, an oversized document, and a proof whose
+        // sibling vectors disagree in length. All must return typed errors.
+        let document = Bytes::from_slice(&env, b"doc");
+        let prefix_only = String::from_str(&env, "did:");
+        assert_eq!(
+            client.try_resolve_external_did(&resolver, &1, &prefix_only, &document, &Vec::new(&env), &Vec::new(&env), &Vec::new(&env)),
+            Err(Ok(BridgeError::InvalidInput))
+        );
+        assert!(client.get_cached_did(&1, &prefix_only).is_none());
+
+        let did = String::from_str(&env, "did:ethr:0xabc");
+        let mut huge = Vec::new(&env);
+        for _ in 0..(MAX_DOCUMENT_BYTES + 1) {
+            huge.push_back(0u8);
+        }
+        let huge_doc = Bytes::from_slice(&env, &[0u8; 1]);
+        let _ = huge;
+        let oversized = Bytes::from_slice(&env, &[b'x'; 1]);
+        let _ = oversized;
+        let mut big_doc = Bytes::new(&env);
+        for _ in 0..(MAX_DOCUMENT_BYTES + 1) {
+            big_doc.push_back(0u8);
+        }
+        assert_eq!(
+            client.try_resolve_external_did(&resolver, &1, &did, &big_doc, &Vec::new(&env), &Vec::new(&env), &Vec::new(&env)),
+            Err(Ok(BridgeError::InvalidInput))
+        );
+        assert!(client.get_cached_did(&1, &did).is_none());
+
+        let mut siblings = Vec::new(&env);
+        siblings.push_back(BytesN::from_array(&env, &[9u8; 32]));
+        let mut on_left = Vec::new(&env);
+        on_left.push_back(true);
+        on_left.push_back(false);
+        assert_eq!(
+            client.try_resolve_external_did(&resolver, &1, &did, &document, &siblings, &on_left, &Vec::new(&env)),
+            Err(Ok(BridgeError::InvalidProof))
+        );
+        assert!(client.get_cached_did(&1, &did).is_none());
+
+        // A well-formed but wrong proof must not poison the cache either.
+        let root = leaf(&env, &did, &document);
+        client.publish_state_root(&oracle, &1, &root, &50_000);
+        let wrong = Bytes::from_slice(&env, b"tampered");
+        assert_eq!(
+            client.try_resolve_external_did(&resolver, &1, &did, &wrong, &Vec::new(&env), &Vec::new(&env), &Vec::new(&env)),
+            Err(Ok(BridgeError::InvalidProof))
         );
         assert!(client.get_cached_did(&1, &did).is_none());
     }

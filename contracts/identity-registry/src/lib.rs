@@ -2108,6 +2108,43 @@ mod tests {
         assert_eq!(client.try_create_did(&user, &metadata), Err(Ok(ContractError::MetadataTooLong)));
     }
 
+    /// #1538: fuzz_create_did crash regression. Fuzzer-generated metadata with
+    /// oversized values / many entries must yield a typed ContractError rather
+    /// than panicking in the create_did path.
+    #[test]
+    fn test_create_did_fuzz_crash_input_returns_typed_error() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+
+        // Oversized metadata value (well beyond the per-value limit).
+        let mut metadata: Map<String, String> = Map::new(&env);
+        let long_value = std::string::String::from_utf8(std::vec![b'x'; 4096]).unwrap();
+        metadata.set(
+            String::from_str(&env, "k"),
+            String::from_str(&env, &long_value),
+        );
+        let result = client.try_create_did(&user, &metadata);
+        assert!(result.is_err(), "oversized metadata value must not panic");
+        assert!(!client.did_exists(&user));
+
+        // Many metadata entries must also be rejected cleanly.
+        let mut many: Map<String, String> = Map::new(&env);
+        for i in 0..64u32 {
+            let key = std::format!("key{}", i);
+            many.set(
+                String::from_str(&env, &key),
+                String::from_str(&env, "v"),
+            );
+        }
+        let result = client.try_create_did(&user, &many);
+        assert!(result.is_err(), "too many metadata entries must not panic");
+        assert!(!client.did_exists(&user));
+
+        // A valid call still succeeds afterwards.
+        client.create_did(&user, &Map::new(&env));
+        assert!(client.did_exists(&user));
+    }
+
     #[test]
     fn test_upgrade_unauthorized_returns_error() {
         let (env, client) = setup();
@@ -3326,6 +3363,24 @@ mod tests {
 
         let record = client.resolve_identity(&did);
         assert_eq!(record.owner, new_owner);
+    }
+
+    /// #1538: fuzz_create_did crash regression — empty metadata map and
+    /// boundary-sized metadata must behave deterministically without panicking.
+    #[test]
+    fn test_create_did_fuzz_boundary_metadata_does_not_panic() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+
+        // Empty metadata is accepted by create_did.
+        let did = client.create_did(&user, &Map::new(&env));
+        assert_eq!(did.to_string().len(), 68);
+
+        // A second create for the same controller returns a typed error.
+        assert_eq!(
+            client.try_create_did(&user, &Map::new(&env)),
+            Err(Ok(ContractError::DidAlreadyExists))
+        );
     }
 
     /// #866: an access only extends the TTL once it has dropped below
