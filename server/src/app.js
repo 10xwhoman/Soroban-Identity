@@ -165,6 +165,7 @@ import { createCompressionMiddleware } from "./compression.js";
 import { executeBatch } from "./batch.js";
 import { readNotificationLog, summarizeNotificationLog } from "./notification-log.js";
 import { UsageTracker } from "./analytics/usage.js";
+import { IssuerReputationService } from "./issuer-reputation.js";
 import { EmailTransport } from "./email.js";
 import { pickQuotaBinding, QuotaTracker, notifyQuotaThresholdOwner } from "./quota.js";
 import { DeprecationRegistry, notifyDeprecatedEndpointOwner } from "./deprecation.js";
@@ -224,6 +225,7 @@ const CREDENTIAL_FIELDS = [
 ];
 
 const usageTracker = new UsageTracker();
+const issuerReputation = new IssuerReputationService();
 
 function sendAccountLinksError(res, error) {
   if (!(error instanceof AccountLinksError)) throw error;
@@ -747,8 +749,14 @@ export function createApp({
       try {
         const keyRecord = await apiKeyService.validateKey(token);
         if (keyRecord) {
+          const usage = await apiKeyService.consumeUsage(keyRecord.id);
+          if (!usage.allowed) {
+            res.setHeader("Retry-After", String(Math.max(1, Math.ceil((usage.resetAt - Date.now()) / 1000))));
+            return sendJson(res, 429, { error: "rate_limit_exceeded", code: "API_KEY_RATE_LIMIT_EXCEEDED", scope: "api_key", keyId: keyRecord.id, limit: usage.rateLimit.maxRequests, remaining: 0, resetAt: usage.resetAt });
+          }
           req.apiKeyId = keyRecord.id;
           req.userTier = keyRecord.tier || 'free';
+          req.apiKeyUsage = usage;
           req.auth = { apiKey: keyRecord };
         } else {
           const parts = token.split(":");
@@ -1960,6 +1968,7 @@ export function createApp({
           const credential = validated.data.body;
           try {
             await createAndPersistCredential(config, credential, { tenantId });
+            if (credential.issuer) issuerReputation.recordActivity(credential.issuer, "attestationIssued").catch(() => {});
             await appendAuditLog(config, { action: "issue_credential", credentialId: credential.id });
             webhookService.trigger("credential.issued", credential).catch(() => {});
             realtime?.emitCredentialEvent("issued", credential);
@@ -2020,6 +2029,7 @@ export function createApp({
 
           const revoked = await revokeAndPersistCredential(config, credentialId, { tenantId });
           if (!revoked) return notFound(res);
+          if (revoked.issuer) issuerReputation.recordActivity(revoked.issuer, "attestationRevoked").catch(() => {});
           await appendAuditLog(config, { action: "revoke_credential", credentialId });
           webhookService.trigger("credential.revoked", { id: credentialId, revokedAt: revoked.revokedAt }).catch(() => {});
           realtime?.emitCredentialEvent("revoked", revoked);
@@ -2661,6 +2671,7 @@ export function createApp({
             owner: keyInput.owner ?? (req.headers["x-actor"] || config.adminActor),
             scopes: keyInput.scopes ?? ["credentials:read"],
             tier: keyInput.tier ?? "free",
+            rateLimit: keyInput.rateLimit ?? null,
             expiresInDays: keyInput.expiresInDays ?? null,
           });
 
@@ -2731,6 +2742,26 @@ export function createApp({
             keyId: id,
           });
           return sendJson(res, 200, rotated);
+        }
+
+        // ── Issuer reputation API (#1478) ───────────────────────────────────
+        const reputationMatch = url.pathname.match(/^\/issuer-reputation\/([^/]+)$/);
+        const adminReputationMatch = url.pathname.match(/^\/admin\/issuer-reputation\/([^/]+)$/);
+        if (req.method === "GET" && (reputationMatch || adminReputationMatch)) {
+          if (!await requireAuth(req, res, config, ["admin:read", "credentials:read"])) return;
+          const issuer = decodeURIComponent((reputationMatch || adminReputationMatch)[1]);
+          return sendJson(res, 200, await issuerReputation.getScore(issuer));
+        }
+        if (req.method === "GET" && url.pathname === "/admin/issuer-reputation") {
+          if (!await requireAuth(req, res, config, ["admin:read"])) return;
+          return sendJson(res, 200, { issuers: await issuerReputation.listScores() });
+        }
+        if (req.method === "POST" && url.pathname === "/admin/issuer-reputation/activity") {
+          if (!await requireAuth(req, res, config, ["admin:write"])) return;
+          if (validateContentType(req, res)) return;
+          const body = await readJson(req, config);
+          if (!body.issuer || !body.activity) return sendJson(res, 400, { error: "issuer and activity are required" });
+          return sendJson(res, 200, await issuerReputation.recordActivity(body.issuer, body.activity, body.count));
         }
 
         // ── Audit Log Query API (#720) ─────────────────────────────────

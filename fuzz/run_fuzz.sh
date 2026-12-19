@@ -29,6 +29,7 @@ ALL_TARGETS=(
   "fuzz_verify_credentials_batch"
   "fuzz_revoke_and_delegate"
   "fuzz_resolve_external_did"
+  "fuzz_delegate_did"
 )
 if [ "$#" -gt 0 ]; then
   TARGETS=("$@")

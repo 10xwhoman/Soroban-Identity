@@ -52,6 +52,8 @@ jobs:
             contract: credential-manager
           - target: fuzz_resolve_external_did
             contract: did-bridge
+          - target: fuzz_delegate_did
+            contract: identity-registry
 
     steps:
       - name: Checkout code

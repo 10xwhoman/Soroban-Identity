@@ -230,6 +230,8 @@ pub struct Delegation {
     pub scope: String,
     pub depth: u32,
     pub created_at: u64,
+    /// Ledger sequence at which the delegation expires (inclusive).
+    pub expiry_ledger: u32,
     pub active: bool,
 }
 
@@ -1408,6 +1410,105 @@ impl IdentityRegistry {
             return Err(ContractError::DidDeactivated);
         }
         Ok(doc.services)
+    }
+
+    // ── Temporary key delegation (#1479) ─────────────────────────────────────
+
+    /// Grants `delegate_key` permission to act for `controller` within `scope`
+    /// until `expiry_ledger`. The DID controller must authorize the call.
+    pub fn delegate(
+        env: Env,
+        controller: Address,
+        delegate_key: Address,
+        scope: String,
+        expiry_ledger: u32,
+    ) -> Result<(), ContractError> {
+        controller.require_auth();
+        Self::require_not_paused(&env)?;
+        let did_key = Self::did_key(&env, &controller);
+        let doc: DidDocument = env
+            .storage()
+            .persistent()
+            .get(&did_key)
+            .ok_or(ContractError::DidNotFound)?;
+        if !doc.active {
+            return Err(ContractError::DidDeactivated);
+        }
+        if scope.len() == 0 || scope.len() > MAX_DELEGATION_SCOPE_LEN {
+            return Err(ContractError::MetadataTooLong);
+        }
+        if expiry_ledger <= env.ledger().sequence() {
+            return Err(ContractError::InvalidDid);
+        }
+        let key = (DELEGATION, controller.clone(), delegate_key.clone(), scope.clone());
+        let record = Delegation {
+            parent: controller.clone(),
+            child: delegate_key.clone(),
+            scope: scope.clone(),
+            depth: 1,
+            created_at: env.ledger().timestamp(),
+            expiry_ledger,
+            active: true,
+        };
+        env.storage().persistent().set(&key, &record);
+        let scopes_key = (DELEGATION_CHILDREN, controller.clone(), delegate_key.clone());
+        let mut scopes: Vec<String> = env.storage().persistent().get(&scopes_key).unwrap_or_else(|| Vec::new(&env));
+        if !scopes.contains(&scope) { scopes.push_back(scope.clone()); }
+        env.storage().persistent().set(&scopes_key, &scopes);
+        env.storage().persistent().extend_ttl(&scopes_key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        env.storage().persistent().extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        env.events().publish(
+            (IDENTITY, symbol_short!("delegated")),
+            (EVENT_VERSION, controller, delegate_key, scope, expiry_ledger),
+        );
+        Ok(())
+    }
+
+    /// Returns a temporary delegation if it is active and has not expired.
+    pub fn get_delegation(
+        env: Env,
+        controller: Address,
+        delegate_key: Address,
+        scope: String,
+    ) -> Option<Delegation> {
+        let key = (DELEGATION, controller, delegate_key, scope);
+        let record: Option<Delegation> = env.storage().persistent().get(&key);
+        record.filter(|delegation| delegation.active && delegation.expiry_ledger >= env.ledger().sequence())
+    }
+
+    /// Checks whether a delegate key may perform an operation in `scope`.
+    pub fn is_delegated(
+        env: Env,
+        controller: Address,
+        delegate_key: Address,
+        scope: String,
+    ) -> bool {
+        Self::get_delegation(env, controller, delegate_key, scope).is_some()
+    }
+
+    /// Revokes all delegations for a delegate key owned by the controller.
+    pub fn revoke_delegation(
+        env: Env,
+        controller: Address,
+        delegate_key: Address,
+    ) -> Result<(), ContractError> {
+        controller.require_auth();
+        let scopes_key = (DELEGATION_CHILDREN, controller.clone(), delegate_key.clone());
+        let scopes: Vec<String> = env.storage().persistent().get(&scopes_key).unwrap_or_else(|| Vec::new(&env));
+        if scopes.is_empty() { return Err(ContractError::DidNotFound); }
+        let mut found = false;
+        for scope in scopes.iter() {
+            let key = (DELEGATION, controller.clone(), delegate_key.clone(), scope);
+            if let Some(mut record) = env.storage().persistent().get::<_, Delegation>(&key) {
+                record.active = false;
+                env.storage().persistent().set(&key, &record);
+                found = true;
+            }
+        }
+        if !found {
+            return Err(ContractError::DidNotFound);
+        }
+        Ok(())
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

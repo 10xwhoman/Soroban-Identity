@@ -464,3 +464,40 @@ fn update_did_with_empty_metadata_returns_empty_metadata() {
         Err(Ok(IdentityError::EmptyMetadata))
     );
 }
+
+#[test]
+fn temporary_did_delegation_is_scoped_and_expires() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let identity_id = env.register_contract(None, IdentityRegistry);
+    let identity = IdentityRegistryClient::new(&env, &identity_id);
+    let admin = Address::generate(&env);
+    let controller = Address::generate(&env);
+    let delegate = Address::generate(&env);
+    identity.initialize(&admin);
+    identity.create_did(&controller, &Map::new(&env));
+
+    let expiry = env.ledger().sequence() + 10;
+    identity.delegate(
+        &controller,
+        &delegate,
+        &String::from_str(&env, "credentials:read"),
+        &expiry,
+    );
+    assert!(identity.is_delegated(
+        &controller,
+        &delegate,
+        &String::from_str(&env, "credentials:read")
+    ));
+    assert!(!identity.is_delegated(
+        &controller,
+        &delegate,
+        &String::from_str(&env, "credentials:write")
+    ));
+    env.ledger().with_mut(|ledger| ledger.sequence_number = expiry + 1);
+    assert!(!identity.is_delegated(
+        &controller,
+        &delegate,
+        &String::from_str(&env, "credentials:read")
+    ));
+}

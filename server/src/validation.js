@@ -272,7 +272,16 @@ export const schemas = {
   testWebhook: looseObject({ body: looseObject({ event: optionalText }) }),
   webhookLogsQuery: looseObject({ query: looseObject({ ...queryFields, limit: z.coerce.number().int().min(1).max(200).optional() }) }),
   createApiKey: looseObject({
-    body: looseObject({ name: z.string().min(1).optional(), scopes: z.array(z.string()).optional(), tier: optionalText }),
+    body: looseObject({
+      name: z.string().min(1).optional(),
+      scopes: z.array(z.string()).optional(),
+      tier: optionalText,
+      expiresInDays: z.coerce.number().int().min(1).max(3650).nullable().optional(),
+      rateLimit: looseObject({
+        maxRequests: z.coerce.number().int().min(1).max(1_000_000),
+        windowMs: z.coerce.number().int().min(1_000).max(86_400_000),
+      }).optional(),
+    }),
   }),
   rotateApiKey: looseObject({ body: looseObject({ name: optionalText }) }),
   keyExchange: looseObject({
