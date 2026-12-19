@@ -1,8 +1,39 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useState } from "react";
 
-export type ThemePreference = 'system' | 'light' | 'dark';
+export type Theme = "light" | "dark";
+const STORAGE_KEY = "theme";
 
-const THEME_STORAGE_KEY = 'theme-preference';
+function initialTheme(): Theme {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY);
+    if (stored === "light" || stored === "dark") return stored;
+  } catch { /* storage unavailable */ }
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+/** Persists theme in localStorage and applies the `dark` class on <html> (Tailwind class strategy). */
+export function useTheme() {
+  const [theme, setTheme] = useState<Theme>(initialTheme);
+
+  useEffect(() => {
+    const html = document.documentElement;
+    html.classList.toggle("dark", theme === "dark");
+    html.classList.toggle("light", theme === "light");
+    try { localStorage.setItem(STORAGE_KEY, theme); } catch { /* ignore */ }
+  }, [theme]);
+
+  return { theme, isDark: theme === "dark", toggle: () => setTheme((t) => (t === "dark" ? "light" : "dark")) };
+import { useState, useEffect, useCallback } from 'react';
+import {
+  applyThemePreference,
+  getSystemThemeQuery,
+  readThemePreference,
+  THEME_CHANGE_EVENT,
+  THEME_STORAGE_KEY,
+  type ThemePreference,
+} from '../utils/themePreference';
+
+export type { ThemePreference } from '../utils/themePreference';
 
 /**
  * Custom hook for theme management with system preference support.
@@ -12,70 +43,86 @@ const THEME_STORAGE_KEY = 'theme-preference';
  * - setTheme: Function to update the theme preference
  * - isDarkMode: Boolean indicating if dark mode is active (considering system preference)
  */
+function readPreAppliedPreference(): ThemePreference | null {
+  if (typeof document === 'undefined') return null;
+  const attr = document.documentElement.getAttribute('data-theme-preference');
+  if (attr === 'light' || attr === 'dark' || attr === 'system') return attr;
+  return null;
+}
+
+function readPreAppliedDark(): boolean | null {
+  if (typeof document === 'undefined') return null;
+  const cls = document.documentElement.classList;
+  if (cls.contains('dark')) return true;
+  if (cls.contains('light')) return false;
+  return null;
+}
+
 export function useTheme(): [ThemePreference, (theme: ThemePreference) => void, boolean] {
-  const [theme, setThemeState] = useState<ThemePreference>(() => {
-    // Try to load from localStorage first
-    const stored = localStorage.getItem(THEME_STORAGE_KEY);
-    if (stored === 'light' || stored === 'dark' || stored === 'system') {
-      return stored as ThemePreference;
-    }
-    // Default to system
-    return 'system';
+  const [theme, setThemeState] = useState<ThemePreference>(
+    () => readPreAppliedPreference() ?? readThemePreference(),
+  );
+  const [systemDark, setSystemDark] = useState(() => {
+    const preApplied = readPreAppliedDark();
+    if (preApplied !== null) return preApplied;
+    return getSystemThemeQuery()?.matches ?? false;
   });
+  const isDarkMode = theme === 'dark' || (theme === 'system' && systemDark);
 
-  // Apply theme to document
+  // App and ThemeProvider both consume this hook. Keep them (and other tabs)
+  // on one preference rather than letting them overwrite each other's classes.
   useEffect(() => {
-    const html = document.documentElement;
-    
-    // Remove any existing theme classes
-    html.classList.remove('light', 'dark');
-    
-    if (theme === 'light') {
-      html.classList.add('light');
-    } else if (theme === 'dark') {
-      html.classList.add('dark');
-    }
-    // If theme is 'system', we don't add any class - CSS media query handles it
-    
-    // Persist to localStorage
-    localStorage.setItem(THEME_STORAGE_KEY, theme);
-    
-    // Ensure no flash of wrong theme by setting attribute immediately
-    html.setAttribute('data-theme', theme);
-  }, [theme]);
+    const handlePreference = (event: Event) => {
+      const preference = (event as CustomEvent<ThemePreference>).detail;
+      if (preference === 'light' || preference === 'dark' || preference === 'system') {
+        setThemeState(preference);
+      }
+    };
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === THEME_STORAGE_KEY || event.key === null) setThemeState(readThemePreference());
+    };
+    window.addEventListener(THEME_CHANGE_EVENT, handlePreference);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(THEME_CHANGE_EVENT, handlePreference);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, []);
 
-  // Determine if dark mode is active (for UI indicators)
-  const [isDarkMode, setIsDarkMode] = useState(() => {
-    if (theme === 'light') return false;
-    if (theme === 'dark') return true;
-    // For 'system', check system preference
-    return window.matchMedia('(prefers-color-scheme: dark)').matches;
-  });
-
-  // Listen for system preference changes when theme is 'system'
   useEffect(() => {
-    if (theme !== 'system') {
-      setIsDarkMode(theme === 'dark');
+    if (theme !== 'system') return;
+    const query = getSystemThemeQuery();
+    if (!query) {
+      setSystemDark(false);
       return;
     }
-
-    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-    
-    const handleChange = () => {
-      setIsDarkMode(mediaQuery.matches);
-    };
-    
-    // Set initial value
-    setIsDarkMode(mediaQuery.matches);
-    
-    // Listen for changes
-    mediaQuery.addEventListener('change', handleChange);
-    return () => mediaQuery.removeEventListener('change', handleChange);
+    const handleChange = () => setSystemDark(query.matches);
+    handleChange();
+    if (typeof query.addEventListener === 'function') {
+      query.addEventListener('change', handleChange);
+      return () => query.removeEventListener('change', handleChange);
+    }
+    if (typeof query.addListener === 'function') {
+      query.addListener(handleChange);
+      return () => query.removeListener(handleChange);
+    }
   }, [theme]);
 
-  const setTheme = (newTheme: ThemePreference) => {
+  useEffect(() => {
+    applyThemePreference(theme, systemDark);
+  }, [theme, systemDark]);
+
+  const setTheme = useCallback((newTheme: ThemePreference) => {
+    if (!['system', 'light', 'dark'].includes(newTheme)) return;
     setThemeState(newTheme);
-  };
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, newTheme);
+      localStorage.removeItem('dark-mode');
+    } catch {
+      // Manual overrides still work when persistence is unavailable.
+    }
+    window.dispatchEvent(new CustomEvent(THEME_CHANGE_EVENT, { detail: newTheme }));
+  }, []);
 
   return [theme, setTheme, isDarkMode];
 }

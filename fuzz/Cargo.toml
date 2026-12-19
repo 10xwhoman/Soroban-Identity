@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+# Keep cargo-fuzz from treating this as a regular Cargo manifest. Without this
+# marker, the nightly crash job exits before running the target and uploads a
+# misleading crash artifact (issue #999).
+[package.metadata]
+cargo-fuzz = true
+
 # cargo-fuzz requires the workspace to be declared here so it is isolated
 [workspace]
 members = ["."]
@@ -11,10 +17,14 @@ members = ["."]
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1.3", features = ["derive"] }
-soroban-sdk = { version = "21.0.0", features = ["testutils"] }
-identity-registry = { path = "../contracts/identity-registry" }
-credential-manager = { path = "../contracts/credential-manager" }
-reputation = { path = "../contracts/reputation" }
+# Keep the fuzz workspace on the same SDK as the contracts. Mixing the former
+# 21.x harness SDK with the 30.x contract graph selected incompatible host
+# crypto dependencies and prevented every target from building.
+soroban-sdk = { version = "=30.0.0", features = ["testutils"] }
+identity-registry = { path = "../contracts/identity-registry", features = ["testutils"] }
+credential-manager = { path = "../contracts/credential-manager", features = ["testutils"] }
+reputation = { path = "../contracts/reputation", features = ["testutils"] }
+did-bridge = { path = "../contracts/bridge", features = ["testutils"] }
 
 [[bin]]
 name = "fuzz_create_did"
@@ -31,6 +41,24 @@ doc = false
 [[bin]]
 name = "fuzz_submit_score"
 path = "fuzz_targets/fuzz_submit_score.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_verify_credentials_batch"
+path = "fuzz_targets/fuzz_verify_credentials_batch.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_revoke_and_delegate"
+path = "fuzz_targets/fuzz_revoke_and_delegate.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_resolve_external_did"
+path = "fuzz_targets/fuzz_resolve_external_did.rs"
 test = false
 doc = false
 

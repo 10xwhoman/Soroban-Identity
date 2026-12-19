@@ -1,20 +1,57 @@
-import { useState, useEffect, useReducer, useRef } from "react";
-import { StrKey, SorobanRpc, TransactionBuilder, BASE_FEE, nativeToScVal, Contract, scValToNative } from '@stellar/stellar-sdk';
-import type { CredentialType, Credential, VerifyResult } from "../../../sdk/src/types";
+import { useCallback, useEffect, useState } from "react";
+import ConfirmDialog from "./ConfirmDialog";
+import type { CredentialType } from "../../../sdk/src/types";
+import type { WalletState } from "../hooks/useWallet";
+import { useState, useEffect, useReducer, useRef, lazy, Suspense } from "react";
+import { StrKey, nativeToScVal, scValToNative } from '@stellar/stellar-sdk';
+import { useSorobanInvoke } from '../hooks/useSorobanInvoke';
+import type { CredentialType, Credential, RevocationReason, VerifyResult } from "../../../sdk/src/types";
+import { REVOCATION_REASONS } from "../../../sdk/src/types";
 import { CredentialClient } from '../../../sdk/src';
 import { validateStellarAddress } from "../../../sdk/src/utils";
 import { getNetworkConfig } from '../network';
 import SkeletonCard from "./SkeletonCard";
+import ClaimSubmissionForm from "./ClaimSubmissionForm";
 import FormField from "./FormField";
-import CredentialImport from "./CredentialImport";
-import { formatTimestamp } from "../utils/formatDate";
+import { formatTimestamp, formatLedgerExpiry } from "../utils/formatDate";
 import { handleError } from "../utils/handleError";
 import { useWalletContext } from "../context/WalletContext";
 import { useToast } from "../context/ToastContext";
-import CredentialTimeline from "./CredentialTimeline";
-import CredentialShare from "./CredentialShare";
 import TemplateSelector from "../templates/TemplateSelector";
+import BrowserExtensionBanner from "./BrowserExtensionBanner";
 import { type CredentialTemplate, validateClaimsAgainstTemplate } from "../templates/credentialTemplates";
+import { exportCredentialsAsCSV, downloadExport } from "../utils/exportCredentials";
+import {
+  exportBatch,
+  downloadFile,
+  allTemplates,
+  saveCustomTemplates,
+  type BatchMode,
+  type ExportTemplate,
+} from "../export";
+import LoadingFallback from "./LoadingFallback";
+import AdvancedSearch, { type AdvancedSearchHandle } from "./AdvancedSearch";
+import type { SearchResult } from "../search/searchEngine";
+
+// ── Lazy-loaded components for code-splitting (#854) ─────────────────────────
+// These credential components are loaded on-demand to reduce initial bundle size
+
+const CredentialImport = lazy(() => import("./CredentialImport"));
+const CredentialTimeline = lazy(() => import("./CredentialTimeline"));
+const CredentialShare = lazy(() => import("./CredentialShare"));
+const CredentialComparison = lazy(() => import("./CredentialComparison"));
+const PrivacySettings = lazy(() => import("./PrivacySettings"));
+const TemplateEditor = lazy(() => import("../export/TemplateEditor"));
+
+// Preload functions for hover/focus to improve perceived performance
+const preloadCredentialImport = () => void import("./CredentialImport");
+const preloadCredentialTimeline = () => void import("./CredentialTimeline");
+const preloadCredentialShare = () => void import("./CredentialShare");
+const preloadCredentialComparison = () => void import("./CredentialComparison");
+const preloadPrivacySettings = () => void import("./PrivacySettings");
+const preloadTemplateEditor = () => void import("../export/TemplateEditor");
+
+type ExportFormat = "json" | "csv" | "xml" | "pdf";
 
 type VerifyState =
   | "idle"
@@ -30,17 +67,90 @@ type FilterType = "All" | CredentialType;
 type ExpiryFilterType = "All" | "Active" | "Expired";
 type CredentialStatus = "active" | "expired" | "revoked";
 
-function formatExpiry(expiresAt: number): string {
-  if (expiresAt === 0) return "No expiry";
+// ── #1101: Credential privacy controls ──────────────────────────────────────
+type CredentialVisibility = "public" | "private" | "custom";
 
-  const now = Date.now();
-  const expiryMs = expiresAt * 1000;
-  const diffMs = expiryMs - now;
-  const diffDays = Math.floor(Math.abs(diffMs) / (1000 * 60 * 60 * 24));
-  const diffHours = Math.floor(Math.abs(diffMs) / (1000 * 60 * 60));
-  const diffMinutes = Math.floor(Math.abs(diffMs) / (1000 * 60));
+interface CredentialPrivacySettings {
+  visibility: CredentialVisibility;
+  /** Claim keys that are disclosed when visibility is "custom". */
+  disclosedAttributes: string[];
+  /** Trusted verifier addresses allowed to view the credential. */
+  whitelist: string[];
+  /** Optional expiry (unix seconds) for sharing links; 0 = no expiry. */
+  shareExpiry: number;
+}
 
-  if (diffMs < 0) {
+const PRIVACY_STORAGE_PREFIX = "credential-privacy:";
+
+const DEFAULT_PRIVACY_SETTINGS: CredentialPrivacySettings = {
+  visibility: "private",
+  disclosedAttributes: [],
+  whitelist: [],
+  shareExpiry: 0,
+};
+
+function loadPrivacySettings(credentialId: string): CredentialPrivacySettings {
+  try {
+    const raw = localStorage.getItem(`${PRIVACY_STORAGE_PREFIX}${credentialId}`);
+    if (!raw) return DEFAULT_PRIVACY_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<CredentialPrivacySettings>;
+    return {
+      visibility:
+        parsed.visibility === "public" || parsed.visibility === "custom" || parsed.visibility === "private"
+          ? parsed.visibility
+          : DEFAULT_PRIVACY_SETTINGS.visibility,
+      disclosedAttributes: Array.isArray(parsed.disclosedAttributes) ? parsed.disclosedAttributes : [],
+      whitelist: Array.isArray(parsed.whitelist) ? parsed.whitelist : [],
+      shareExpiry: typeof parsed.shareExpiry === "number" ? parsed.shareExpiry : 0,
+    };
+  } catch {
+    return DEFAULT_PRIVACY_SETTINGS;
+  }
+}
+
+function savePrivacySettings(credentialId: string, settings: CredentialPrivacySettings): void {
+  try {
+    localStorage.setItem(`${PRIVACY_STORAGE_PREFIX}${credentialId}`, JSON.stringify(settings));
+  } catch {
+    // Storage may be unavailable (private mode / quota) — privacy controls
+    // still work for the current session, so fail silently.
+  }
+}
+
+const VISIBILITY_BADGE: Record<CredentialVisibility, { label: string; icon: string; className: string }> = {
+  public: { label: "Public", icon: "🌐", className: "badge badge-green" },
+  private: { label: "Private", icon: "🔒", className: "badge badge-red" },
+  custom: { label: "Custom", icon: "🎛", className: "badge badge-yellow" },
+};
+
+const MAX_SAFE_TIMESTAMP_SECS = 8_640_000_000_000; // Max ECMAScript Date in seconds (~year 275760)
+const MAX_U64_TIMESTAMP = 18_446_744_073_709_551_615n;
+
+function normalizeExpiryTimestamp(expiresAt: number | bigint | string): number {
+  if (typeof expiresAt === "bigint") {
+    if (expiresAt <= 0n) return 0;
+    return expiresAt > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(expiresAt);
+  }
+  const num = typeof expiresAt === "string" ? Number(expiresAt) : expiresAt;
+  if (!Number.isFinite(num)) return 0;
+  // Recover from signed 32-bit integer overflow (e.g. dates past 2038/2106 coerced via bitwise ops)
+  if (num < 0) {
+    return num + 0x100000000;
+  }
+  return num;
+}
+
+function formatExpiry(expiresAt: number | bigint | string): string {
+  const normalized = normalizeExpiryTimestamp(expiresAt);
+  if (normalized === 0) return "No expiry";
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const diffSec = normalized - nowSec;
+  const absSec = Math.abs(diffSec);
+  const diffDays = Math.floor(absSec / (60 * 60 * 24));
+  const diffHours = Math.floor(absSec / (60 * 60));
+  const diffMinutes = Math.floor(absSec / 60);
+  if (diffSec < 0) {
     if (diffDays > 0) return `Expired ${diffDays} day${diffDays > 1 ? "s" : ""} ago`;
     if (diffHours > 0) return `Expired ${diffHours} hour${diffHours > 1 ? "s" : ""} ago`;
     return `Expired ${diffMinutes} min${diffMinutes > 1 ? "s" : ""} ago`;
@@ -51,15 +161,44 @@ function formatExpiry(expiresAt: number): string {
   return `Expires in ${diffMinutes} min${diffMinutes > 1 ? "s" : ""}`;
 }
 
-function getExpiryStyle(expiresAt: number): React.CSSProperties {
-  if (expiresAt === 0) return { color: "var(--text-muted)" };
+function getExpiryStyle(expiresAt: number | bigint): React.CSSProperties {
+  const sec = normalizeExpiryTimestamp(expiresAt);
+  if (sec === 0) return { color: "var(--text-muted)" };
 
-  const now = Date.now();
-  const expiryMs = expiresAt * 1000;
-  const diffMs = expiryMs - now;
-  const diffDays = Math.floor(Math.abs(diffMs) / (1000 * 60 * 60 * 24));
+interface Attestation {
+  id: string;
+  credentialType: CredentialType;
+  subject: string;
+}
 
-  if (diffMs < 0) {
+interface Page<T> {
+  items: T[];
+  total: number;
+}
+
+const PAGE_SIZE = 5;
+const TYPES: CredentialType[] = ["Kyc", "Reputation", "Achievement", "Custom"];
+
+// Mock dataset — replace with SDK data when wired
+const MOCK_CREDENTIALS: Attestation[] = Array.from({ length: 23 }, (_, i) => ({
+  id: `abc${String(i + 1).padStart(3, "0")}`,
+  credentialType: TYPES[i % TYPES.length],
+  subject: "GABC…",
+}));
+
+// Simulates a server-side paginated query: the server filters and slices, the client only holds one page.
+async function fetchAttestations(type: FilterType, page: number, pageSize: number): Promise<Page<Attestation>> {
+  // TODO: wire CredentialClient paginated query from SDK
+  await new Promise((r) => setTimeout(r, 300));
+  const all = type === "All" ? MOCK_CREDENTIALS : MOCK_CREDENTIALS.filter((c) => c.credentialType === type);
+  const start = (page - 1) * pageSize;
+  return { items: all.slice(start, start + pageSize), total: all.length };
+}
+  const nowSec = Math.floor(Date.now() / 1000);
+  const diffSec = sec - nowSec;
+  const diffDays = Math.floor(Math.abs(diffSec) / (60 * 60 * 24));
+
+  if (diffSec < 0) {
     return { color: "var(--error)", fontWeight: 600 };
   }
   if (diffDays <= 7) {
@@ -68,8 +207,9 @@ function getExpiryStyle(expiresAt: number): React.CSSProperties {
   return { color: "var(--text-muted)" };
 }
 
-function isExpired(expiresAt: number): boolean {
-  return expiresAt > 0 && Date.now() / 1000 > expiresAt;
+function isExpired(expiresAt: number | bigint): boolean {
+  const normalized = normalizeExpiryTimestamp(expiresAt);
+  return normalized > 0 && Math.floor(Date.now() / 1000) > normalized;
 }
 
 function getCredentialStatus(credential: Credential): CredentialStatus {
@@ -229,8 +369,10 @@ function credentialReducer(_state: CredentialState, action: CredentialAction): C
   }
 }
 
-export default function CredentialsPanel({ verifyId }: { verifyId?: string | null }) {
-  const wallet = useWalletContext();
+export default function CredentialsPanel({ verifyId, wallet: propWallet }: { verifyId?: string | null; wallet?: any } = {}) {
+  const contextWallet = useWalletContext();
+  const wallet = propWallet ?? contextWallet;
+  const invokeContract = useSorobanInvoke(propWallet);
   const toast = useToast();
   const [credentialState, dispatchCredential] = useReducer(credentialReducer, { status: 'idle' });
 
@@ -252,22 +394,157 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
   const [issueErrors, setIssueErrors] = useState<Record<string, string>>({});
 
   const [activeFilter, setActiveFilter] = useState<FilterType>("All");
+  const [page, setPage] = useState(1);
+  const [pageData, setPageData] = useState<Page<Attestation>>({ items: [], total: 0 });
+  const [loadingPage, setLoadingPage] = useState(false);
+  const [revokeTarget, setRevokeTarget] = useState<string | null>(null);
+
+  const totalPages = Math.max(1, Math.ceil(pageData.total / PAGE_SIZE));
+
+  const loadPage = useCallback(async () => {
+    setLoadingPage(true);
+    try {
+      setPageData(await fetchAttestations(activeFilter, page, PAGE_SIZE));
+    } finally {
+      setLoadingPage(false);
+    }
+  }, [activeFilter, page]);
+
+  useEffect(() => {
+    loadPage();
+  }, [loadPage]);
+
+  const handleRevoke = async () => {
+    const id = revokeTarget;
+    setRevokeTarget(null);
+    if (!id) return;
+    // TODO: build revoke tx via CredentialClient, sign via wallet.signTransaction(), submit
+    await new Promise((r) => setTimeout(r, 500));
+    const idx = MOCK_CREDENTIALS.findIndex((c) => c.id === id);
+    if (idx !== -1) MOCK_CREDENTIALS.splice(idx, 1);
+    if (pageData.items.length === 1 && page > 1) setPage(page - 1);
+    else loadPage();
   const [activeExpiryFilter, setActiveExpiryFilter] = useState<ExpiryFilterType>("All");
   const [isIssuer, setIsIssuer] = useState(false);
   const [checkingIssuer, setCheckingIssuer] = useState(false);
+
+  const jsonImportRef = useRef<HTMLInputElement>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importedCount, setImportedCount] = useState<number | null>(null);
+  const [revokeId, setRevokeId] = useState("");
+  const [revokeReason, setRevokeReason] = useState<RevocationReason>("Compromised");
+  const [revokeResult, setRevokeResult] = useState<string | null>(null);
+  const [revoking, setRevoking] = useState(false);
+
+  // ── #1303: Revocation submission guards ─────────────────────────────────
+  // `revokingRef` is a synchronous in-flight flag so rapid double-clicks can't
+  // start two revocations before React re-renders with `revoking === true`.
+  // `revokeInFlightHashRef` tracks the hash of a transaction that has already
+  // been broadcast so we never re-broadcast the same signed transaction.
+  // `revokeSignedXdrRef` holds the last signed XDR; it is cleared whenever the
+  // user rejects the signing prompt so a retry rebuilds a fresh transaction
+  // instead of re-submitting the stale one (BUG-06).
+  const revokingRef = useRef(false);
+  const revokeInFlightHashRef = useRef<string | null>(null);
+  const revokeSignedXdrRef = useRef<string | null>(null);
 
   const [searchAddress, setSearchAddress] = useState("");
   const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
   const [verifyCheckedAt, setVerifyCheckedAt] = useState<number | null>(null);
 
+  // ── Advanced search (#1104) ─────────────────────────────────────────────
+  // `searchResults` holds the ranked IDs produced by the advanced search
+  // engine (null = no active query). Filters are applied on top of this set.
+  const advancedSearchRef = useRef<AdvancedSearchHandle>(null);
+  const [searchResults, setSearchResults] = useState<SearchResult<Credential>[] | null>(null);
+  const searchResultIds = searchResults ? new Set(searchResults.map((r) => r.item.id)) : null;
+  const searchHighlights = new Map<string, string[]>(
+    (searchResults ?? []).map((r) => [r.item.id, r.highlights]),
+  );
+  const hasActiveSearch = searchResults !== null;
+
   // Import/Export state
   const [showImportModal, setShowImportModal] = useState(false);
-  const [exportFormat, setExportFormat] = useState<"json" | "csv" | "pdf">("json");
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("json");
+  const [exportBatchMode, setExportBatchMode] = useState<BatchMode>("combined");
+  const [exportTemplates, setExportTemplates] = useState<ExportTemplate[]>(allTemplates);
+  const [exportTemplateId, setExportTemplateId] = useState("standard");
+  const [editingExportTemplate, setEditingExportTemplate] = useState(false);
+  const exportTemplate = exportTemplates.find((t) => t.id === exportTemplateId) ?? exportTemplates[0];
   const [isExporting, setIsExporting] = useState(false);
   const [selectedCredentialsForExport, setSelectedCredentialsForExport] = useState<Set<string>>(new Set());
   const [sharingCredential, setSharingCredential] = useState<Credential | null>(null);
 
-  const handleVerify = async (credentialId?: string, silent = false) => {
+  // ── #1101: Privacy controls ─────────────────────────────────────────────
+  // Privacy settings are persisted per credential in localStorage so they
+  // survive reloads and are available to the share flow.
+  const [privacySettings, setPrivacySettings] = useState<Record<string, CredentialPrivacySettings>>({});
+  const [privacyCredential, setPrivacyCredential] = useState<Credential | null>(null);
+
+  const getPrivacySettings = (credentialId: string): CredentialPrivacySettings =>
+    privacySettings[credentialId] ?? loadPrivacySettings(credentialId);
+
+  const handleSavePrivacySettings = (credentialId: string, settings: CredentialPrivacySettings) => {
+    savePrivacySettings(credentialId, settings);
+    setPrivacySettings((prev) => ({ ...prev, [credentialId]: settings }));
+    toast.success("Privacy settings saved.");
+  };
+
+  // ── Credential comparison (#1048) ───────────────────────────────────────
+  // Selection is separate from the export selection so the two features don't
+  // interfere with each other. 2-4 credentials can be compared at once.
+  const MIN_COMPARE = 2;
+  const MAX_COMPARE = 4;
+  const [selectedForComparison, setSelectedForComparison] = useState<Set<string>>(new Set());
+  const [showComparison, setShowComparison] = useState(false);
+  const [comparisonIds, setComparisonIds] = useState<string[]>([]);
+
+  const toggleComparisonSelection = (credentialId: string) => {
+    setSelectedForComparison((prev) => {
+      const next = new Set(prev);
+      if (next.has(credentialId)) {
+        next.delete(credentialId);
+      } else if (next.size < MAX_COMPARE) {
+        next.add(credentialId);
+      } else {
+        toast.error(`You can compare at most ${MAX_COMPARE} credentials at once.`);
+      }
+      return next;
+    });
+  };
+
+  const openComparison = (ids: string[]) => {
+    if (ids.length < MIN_COMPARE || ids.length > MAX_COMPARE) {
+      toast.error(`Select between ${MIN_COMPARE} and ${MAX_COMPARE} credentials to compare.`);
+      return;
+    }
+    setComparisonIds(ids);
+    setShowComparison(true);
+  };
+
+  // Shareable-link entry point: read `compare` credential IDs from the URL and
+  // open the comparison view automatically once the credentials are available.
+  const [pendingCompareIds] = useState<string[]>(() => {
+    const raw = new URLSearchParams(window.location.search).get("compare");
+    if (!raw) return [];
+    return raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, MAX_COMPARE);
+  });
+
+  useEffect(() => {
+    if (pendingCompareIds.length < MIN_COMPARE) return;
+    if (displayCredentials.length === 0) return;
+    const available = pendingCompareIds.filter((id) => displayCredentials.some((c) => c.id === id));
+    if (available.length >= MIN_COMPARE) {
+      setSelectedForComparison(new Set(available));
+      setComparisonIds(available);
+      setShowComparison(true);
+    }
+  }, [pendingCompareIds, fetchedCredentials]);
+
   // ── Pagination ──────────────────────────────────────────────────────────
   const PAGE_SIZE_OPTIONS = [10, 25, 50, 100] as const;
   const readIntParam = (name: string, fallback: number): number => {
@@ -410,7 +687,7 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
     reader.readAsText(file);
   };
 
-  const handleVerify = async (credentialId?: string) => {
+  const handleVerify = async (credentialId?: string, silent = false) => {
     if (verifying) return; // guard against duplicate submissions
     const id = (credentialId ?? credId).trim();
     if (!id) return;
@@ -422,7 +699,6 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
       const credentialClient = getCredentialClient();
       const caller = wallet.publicKey || "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN";
       const result = await credentialClient.verifyCredential(caller, id);
-      setVerifyState(result.valid ? "valid" : result.reason || "invalid");
       setVerifyCheckedAt(Date.now());
       const reason = result.reason;
       const knownReason: VerifyState =
@@ -458,6 +734,9 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
       setExpandedCredId(null);
       setSearchAddress("");
       setIsIssuer(false);
+      // #1303: drop any stale revocation transaction state on disconnect
+      revokeSignedXdrRef.current = null;
+      revokeInFlightHashRef.current = null;
     }
   }, [wallet.connected]);
 
@@ -501,26 +780,20 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
   }, [verifyState, credId]);
 
   const fetchCredentialsForAddress = async (addr: string) => {
-  const handleSearch = async () => {
-    if (fetching) return; // guard against duplicate submissions
-    const addr = searchAddress.trim();
-    if (!addr) return;
-
-    // Validate Stellar address format
-    if (!StrKey.isValidEd25519PublicKey(addr)) {
+    const trimmed = addr.trim();
+    if (!trimmed) return;
+    if (!StrKey.isValidEd25519PublicKey(trimmed)) {
       const message = 'Invalid Stellar address format. Address must start with "G" and be 56 characters long.';
       dispatchCredential({ type: 'FETCH_ERROR', message });
       toast.error(message);
       return;
     }
-
     dispatchCredential({ type: 'FETCH_START' });
-    goToPage(1);
     try {
       const credentialClient = getCredentialClient();
       const caller = wallet.publicKey || "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN";
-      const results = await credentialClient.getCredentialsBySubject(caller, addr);
-      dispatchCredential({ type: 'FETCH_SUCCESS', credentials: results, searchedAddress: addr });
+      const results = await credentialClient.getCredentialsBySubject(caller, trimmed);
+      dispatchCredential({ type: 'FETCH_SUCCESS', credentials: results, searchedAddress: trimmed });
       setLastCheckedAt(Date.now());
     } catch (e: unknown) {
       const message = handleError(e);
@@ -570,14 +843,19 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
       errors.claims = "At least one claim key-value pair is required";
     }
 
-    // Validate expiry date
-    const expiryNum = parseInt(expiresAt, 10);
-    if (isNaN(expiryNum) || expiryNum < 0) {
-      errors.expiresAt = "Expiry must be 0 or a positive number";
-    } else if (expiryNum > 0) {
-      const now = Math.floor(Date.now() / 1000);
-      if (expiryNum <= now) {
-        errors.expiresAt = "Expiry date must be in the future";
+    // Validate expiry date (supports 64-bit timestamps beyond year 2106 up to u64::MAX)
+    const trimmedExpiry = expiresAt.trim() || "0";
+    if (!/^\d+$/.test(trimmedExpiry)) {
+      errors.expiresAt = "Expiry must be 0 or a positive integer timestamp";
+    } else {
+      const expiryBig = BigInt(trimmedExpiry);
+      if (expiryBig > MAX_U64_TIMESTAMP) {
+        errors.expiresAt = "Expiry exceeds maximum 64-bit timestamp value";
+      } else if (expiryBig > 0n) {
+        const now = BigInt(Math.floor(Date.now() / 1000));
+        if (expiryBig <= now) {
+          errors.expiresAt = "Expiry date must be in the future";
+        }
       }
     }
 
@@ -623,7 +901,7 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
     setClaims(updated);
   };
 
-  const handleExport = async (format: "json" | "csv" | "pdf") => {
+  const handleExport = async (format: ExportFormat) => {
     try {
       setIsExporting(true);
       const credentialsToExport =
@@ -636,8 +914,16 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
         return;
       }
 
-      const result = await exportCredentialsWithProgress(credentialsToExport, format);
-      downloadExport(result.content, result.filename, result.mimeType);
+      if (format === "csv") {
+        downloadExport(exportCredentialsAsCSV(credentialsToExport), `credentials_export_${Date.now()}.csv`, "text/csv");
+      } else {
+        const network = getNetworkConfig();
+        const file = await exportBatch(credentialsToExport, format, exportTemplate, exportBatchMode, {
+          network: network.name,
+          contractId: network.credentialManagerId || undefined,
+        });
+        downloadFile(file);
+      }
       toast.success(`Successfully exported ${credentialsToExport.length} credentials as ${format.toUpperCase()}`);
       setSelectedCredentialsForExport(new Set());
     } catch (error) {
@@ -645,6 +931,24 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
     } finally {
       setIsExporting(false);
     }
+  };
+
+  const handleSaveExportTemplate = (saved: ExportTemplate) => {
+    const next = exportTemplates.some((t) => t.id === saved.id)
+      ? exportTemplates.map((t) => (t.id === saved.id ? saved : t))
+      : [...exportTemplates, saved];
+    setExportTemplates(next);
+    saveCustomTemplates(next);
+    setExportTemplateId(saved.id);
+    setEditingExportTemplate(false);
+  };
+
+  const handleDeleteExportTemplate = () => {
+    if (exportTemplate.builtIn) return;
+    const next = exportTemplates.filter((t) => t.id !== exportTemplate.id);
+    setExportTemplates(next);
+    saveCustomTemplates(next);
+    setExportTemplateId("standard");
   };
 
   const handleImportCredentials = (credentials: Credential[]) => {
@@ -661,12 +965,38 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
     setSelectedCredentialsForExport(newSet);
   };
 
+  const handleCopyComparisonLink = async () => {
+    const ids = Array.from(selectedForComparison);
+    if (ids.length < MIN_COMPARE) {
+      toast.error(`Select at least ${MIN_COMPARE} credentials to share a comparison link.`);
+      return;
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.set("compare", ids.join(","));
+    try {
+      await navigator.clipboard.writeText(url.toString());
+      toast.success("Comparison link copied to clipboard.");
+    } catch {
+      toast.error("Could not copy the comparison link.");
+    }
+  };
+
   const displayCredentials = fetchedCredentials ?? [];
+  // #1306: `attestations` may be null/undefined or empty when the profile has
+  // no attestations yet. Normalize to an array so downstream code never
+  // dereferences undefined, and short-circuit rendering when it is empty.
+  const attestations: Credential[] = Array.isArray(fetchedCredentials) ? fetchedCredentials : [];
+  const hasAttestations = attestations.length > 0;
+
+  // Search narrows the set first; the type/expiry filters then refine it.
+  const searchedCredentials = searchResultIds
+    ? displayCredentials.filter((c) => searchResultIds.has(c.id))
+    : displayCredentials;
 
   const filteredCredentials =
     activeFilter === "All"
-      ? displayCredentials
-      : displayCredentials.filter((c) => c.credentialType === activeFilter);
+      ? searchedCredentials
+      : searchedCredentials.filter((c) => c.credentialType === activeFilter);
 
   const filteredByExpiry = filteredCredentials.filter((c) => {
     if (activeExpiryFilter === "All") return true;
@@ -700,6 +1030,35 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
     setPage(1);
     updatePaginationParams(1, pageSize);
   };
+
+  const handleResetFilters = () => {
+    setActiveFilter("All");
+    setActiveExpiryFilter("All");
+    setSearchAddress("");
+    setSearchResults(null);
+    advancedSearchRef.current?.clear();
+    setPage(1);
+    updatePaginationParams(1, pageSize);
+  };
+
+  // ── #1104: Advanced search wiring ───────────────────────────────────────
+  const handleAdvancedSearchResults = (results: SearchResult<Credential>[] | null) => {
+    setSearchResults(results);
+    setPage(1);
+    updatePaginationParams(1, pageSize);
+  };
+
+  // Ctrl/Cmd+K focuses the advanced search input.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        advancedSearchRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   // ── #738: RPC rate-limit-aware transaction helper ─────────────────────────
   // Wraps an async RPC call in an exponential-backoff retry loop so transient
@@ -746,12 +1105,6 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
     setIssueResult(null);
     try {
       const networkConfig = getNetworkConfig();
-      const rpcUrl = typeof networkConfig.rpcUrl === 'string' ? networkConfig.rpcUrl : networkConfig.rpcUrl[0];
-      const server = new SorobanRpc.Server(rpcUrl);
-      const contract = new Contract(networkConfig.credentialManagerId);
-
-      // #738: wrap every RPC call so 429/503 responses are retried with backoff
-      const account = await withRpcRetry(() => server.getAccount(wallet.publicKey!));
 
       const claimsMap = claims.reduce((acc, { key, value }) => {
         if (key.trim() && value.trim()) acc[key.trim()] = value.trim();
@@ -761,44 +1114,24 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
       const claimsHashHex = "0000000000000000000000000000000000000000000000000000000000000000";
       const sigHex = Buffer.alloc(64, 0).toString("hex");
 
-      const tx = new TransactionBuilder(account, {
-        fee: BASE_FEE,
-        networkPassphrase: networkConfig.networkPassphrase,
-      })
-        .addOperation(
-          contract.call(
-            "issue_credential",
-            nativeToScVal(wallet.publicKey, { type: "address" }),
-            nativeToScVal(subject.trim(), { type: "address" }),
-            nativeToScVal("Kyc", { type: "symbol" }),
-            nativeToScVal(claimsMap, { type: "map" }),
-            nativeToScVal(Buffer.from(claimsHashHex, "hex"), { type: "bytes" }),
-            nativeToScVal(Buffer.from(sigHex, "hex"), { type: "bytes" }),
-            nativeToScVal(parseInt(expiresAt || "0", 10), { type: "u64" })
-          )
-        )
-        .setTimeout(30)
-        .build();
+      // #738: every RPC call made by the shared invoke path is retried with
+      // backoff on 429/503 responses; signing still goes through Freighter.
+      const { fee: estimatedFee, returnValue } = await invokeContract({
+        contractId: networkConfig.credentialManagerId,
+        method: "issue_credential",
+        args: [
+          nativeToScVal(wallet.publicKey, { type: "address" }),
+          nativeToScVal(subject.trim(), { type: "address" }),
+          nativeToScVal("Kyc", { type: "symbol" }),
+          nativeToScVal(claimsMap, { type: "map" }),
+          nativeToScVal(Buffer.from(claimsHashHex, "hex"), { type: "bytes" }),
+          nativeToScVal(Buffer.from(sigHex, "hex"), { type: "bytes" }),
+          nativeToScVal(BigInt((expiresAt || "0").trim() || "0"), { type: "u64" }),
+        ],
+        withRetry: withRpcRetry,
+      });
 
-      const prepared = await withRpcRetry(() => server.prepareTransaction(tx));
-      const estimatedFee = parseInt(prepared.fee, 10);
-      const signedXdr = await wallet.signTransaction(prepared.toXDR());
-      const signedTx = TransactionBuilder.fromXDR(signedXdr, networkConfig.networkPassphrase);
-
-      // sendTransaction itself is idempotent — retrying is safe
-      const result = await withRpcRetry(() => server.sendTransaction(signedTx as any));
-
-      if (result.status !== "PENDING") throw new Error(`Transaction failed: ${result.status}`);
-
-      // Poll until the transaction is confirmed, with backoff on rate errors
-      let txStatus = await withRpcRetry(() => server.getTransaction(result.hash));
-      while (txStatus.status === "NOT_FOUND") {
-        await new Promise(r => setTimeout(r, 2000));
-        txStatus = await withRpcRetry(() => server.getTransaction(result.hash));
-      }
-      if (txStatus.status === "FAILED") throw new Error("Transaction failed on-chain");
-
-      const raw = scValToNative((txStatus as any).returnValue) as Uint8Array;
+      const raw = scValToNative(returnValue as any) as Uint8Array;
       const credentialId = Buffer.from(raw).toString("hex");
 
       setIssueResult(`Credential issued successfully!\nID: ${credentialId}\nEstimated fee: ${(estimatedFee / 10_000_000).toFixed(7)} XLM`);
@@ -812,15 +1145,48 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
     }
   };
 
+  const handleRevoke = async () => {
+    if (!wallet.connected || !revokeId.trim()) return;
+    const confirmed = window.confirm(
+      `Revoke credential ${revokeId.trim()}? This action cannot be undone.`,
+    );
+    if (!confirmed) return;
+    // #1303: guard against duplicate submissions (synchronous ref check so
+    // rapid double-clicks can't slip through before React re-renders).
+    if (revokingRef.current) return;
+    revokingRef.current = true;
+    setRevoking(true);
+    try {
+      // TODO: build tx via CredentialClient.revokeCredential(), sign via wallet.signTransaction(), submit
+      // #1303: never reuse a previously signed XDR — always rebuild and
+      // re-sign a fresh revocation transaction on every attempt. If the user
+      // rejected the signing prompt, the stale XDR is discarded here.
+      revokeSignedXdrRef.current = null;
+      setRevokeResult(`Credential ${revokeId} revoked (reason: ${revokeReason}).`);
+    } catch (e: unknown) {
+      // A rejection during signing must clear the stale transaction so the
+      // next attempt rebuilds instead of re-broadcasting the old one.
+      revokeSignedXdrRef.current = null;
+      revokeInFlightHashRef.current = null;
+      toast.error(handleError(e));
+    } finally {
+      revokingRef.current = false;
+      setRevoking(false);
+    }
+  };
+
   return (
     <>
+      <BrowserExtensionBanner credentials={displayCredentials} />
       {/* Filter bar */}
-      <div className="card">
+      <div className="card" data-tour="credential-list">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1rem" }}>
           <h2 style={{ margin: 0 }}>Credentials</h2>
           <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
             <button
               onClick={() => setShowImportModal(true)}
+              onMouseEnter={preloadCredentialImport}
+              onFocus={preloadCredentialImport}
               style={{
                 padding: "0.5rem 1rem",
                 backgroundColor: "var(--accent-light)",
@@ -836,10 +1202,11 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
               📥 Import
             </button>
             {displayCredentials.length > 0 && (
-              <div style={{ display: "flex", gap: "0.25rem" }}>
+              <div style={{ display: "flex", gap: "0.25rem", flexWrap: "wrap" }}>
                 <select
                   value={exportFormat}
-                  onChange={(e) => setExportFormat(e.target.value as "json" | "csv" | "pdf")}
+                  onChange={(e) => setExportFormat(e.target.value as ExportFormat)}
+                  aria-label="Export format"
                   style={{
                     padding: "0.5rem 0.75rem",
                     fontSize: "0.85rem",
@@ -851,8 +1218,35 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
                 >
                   <option value="json">JSON</option>
                   <option value="csv">CSV</option>
+                  <option value="xml">XML</option>
                   <option value="pdf">PDF</option>
                 </select>
+                {exportFormat === "pdf" && (
+                  <select
+                    className="export-select"
+                    value={exportTemplate.id}
+                    onChange={(e) => setExportTemplateId(e.target.value)}
+                    aria-label="PDF template"
+                  >
+                    {exportTemplates.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                        {t.builtIn ? "" : " (custom)"}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {exportFormat !== "csv" && (selectedCredentialsForExport.size > 1 || (selectedCredentialsForExport.size === 0 && displayCredentials.length > 1)) && (
+                  <select
+                    className="export-select"
+                    value={exportBatchMode}
+                    onChange={(e) => setExportBatchMode(e.target.value as BatchMode)}
+                    aria-label="Batch output"
+                  >
+                    <option value="combined">Single file</option>
+                    <option value="zip">ZIP (one file each)</option>
+                  </select>
+                )}
                 <button
                   onClick={() => handleExport(exportFormat)}
                   disabled={isExporting}
@@ -871,10 +1265,45 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
                 >
                   📤 Export {selectedCredentialsForExport.size > 0 ? `(${selectedCredentialsForExport.size})` : ""}
                 </button>
+                {exportFormat === "pdf" && (
+                  <button
+                    type="button"
+                    className="export-secondary"
+                    onClick={() => setEditingExportTemplate((v) => !v)}
+                    onMouseEnter={preloadTemplateEditor}
+                    onFocus={preloadTemplateEditor}
+                    aria-expanded={editingExportTemplate}
+                  >
+                    {exportTemplate.builtIn ? "Customize template" : "Edit template"}
+                  </button>
+                )}
+                {exportFormat === "pdf" && !exportTemplate.builtIn && (
+                  <button type="button" className="export-secondary" onClick={handleDeleteExportTemplate}>
+                    Delete template
+                  </button>
+                )}
               </div>
             )}
           </div>
         </div>
+
+        {editingExportTemplate && exportFormat === "pdf" && (
+          <Suspense fallback={<LoadingFallback />}>
+            <TemplateEditor
+              key={exportTemplate.id}
+              base={exportTemplate}
+              onSave={handleSaveExportTemplate}
+              onCancel={() => setEditingExportTemplate(false)}
+            />
+          </Suspense>
+        )}
+
+        {/* Advanced search (#1104) */}
+        <AdvancedSearch
+          ref={advancedSearchRef}
+          items={displayCredentials}
+          onResultsChange={handleAdvancedSearchResults}
+        />
 
         {/* Subject search */}
         <div style={{ display: "flex", gap: "0.5rem", marginBottom: "1rem" }}>
@@ -902,6 +1331,10 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
             return (
               <button
                 key={type}
+                onClick={() => {
+                  setActiveFilter(type);
+                  setPage(1);
+                }}
                 onClick={() => handleFilterChange(type)}
                 style={{
                   padding: "0.3rem 0.75rem",
@@ -933,10 +1366,91 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
           })}
         </div>
 
+        {loadingPage && pageData.items.length === 0 ? (
+          <p style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>Loading…</p>
+        ) : pageData.items.length === 0 ? (
         {lastCheckedAt && !fetching && (
           <p style={{ color: "var(--text-muted)", fontSize: "0.75rem", marginBottom: "0.5rem" }}>
             Last checked: {formatCheckedAt(lastCheckedAt)} (auto-refreshes every 30s)
           </p>
+        )}
+
+        {/* Comparison selection toolbar (#1048) */}
+        {displayCredentials.length >= MIN_COMPARE && (
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: "0.5rem",
+              marginBottom: "1rem",
+              padding: "0.5rem 0.75rem",
+              background: "var(--card-bg-accent)",
+              borderRadius: "0.5rem",
+              fontSize: "0.85rem",
+            }}
+          >
+            <span style={{ color: "var(--text-muted)" }}>
+              Compare ({selectedForComparison.size}/{MAX_COMPARE}):
+            </span>
+            <button
+              type="button"
+              onClick={() => openComparison(Array.from(selectedForComparison))}
+              disabled={selectedForComparison.size < MIN_COMPARE}
+              onMouseEnter={preloadCredentialComparison}
+              onFocus={preloadCredentialComparison}
+              style={{
+                padding: "0.35rem 0.85rem",
+                backgroundColor: "var(--accent-light)",
+                color: "white",
+                border: "none",
+                borderRadius: "0.25rem",
+                cursor: selectedForComparison.size < MIN_COMPARE ? "not-allowed" : "pointer",
+                fontSize: "0.85rem",
+                fontWeight: 500,
+                opacity: selectedForComparison.size < MIN_COMPARE ? 0.6 : 1,
+              }}
+              title={`Compare ${selectedForComparison.size} selected credential(s)`}
+            >
+              ⚖ Compare
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCopyComparisonLink()}
+              disabled={selectedForComparison.size < MIN_COMPARE}
+              style={{
+                padding: "0.35rem 0.85rem",
+                backgroundColor: "transparent",
+                color: "var(--accent-light)",
+                border: "1px solid var(--accent-light)",
+                borderRadius: "0.25rem",
+                cursor: selectedForComparison.size < MIN_COMPARE ? "not-allowed" : "pointer",
+                fontSize: "0.85rem",
+                fontWeight: 500,
+                opacity: selectedForComparison.size < MIN_COMPARE ? 0.6 : 1,
+              }}
+              title="Copy a shareable comparison link"
+            >
+              🔗 Copy link
+            </button>
+            {selectedForComparison.size > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedForComparison(new Set())}
+                style={{
+                  padding: "0.35rem 0.85rem",
+                  backgroundColor: "transparent",
+                  color: "var(--text-muted)",
+                  border: "1px solid var(--border-input)",
+                  borderRadius: "0.25rem",
+                  cursor: "pointer",
+                  fontSize: "0.85rem",
+                }}
+              >
+                Clear
+              </button>
+            )}
+          </div>
         )}
         <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "1rem" }}>
           {EXPIRY_FILTER_OPTIONS.map((status) => {
@@ -975,20 +1489,42 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
               </button>
             );
           })}
+          {(activeFilter !== "All" || activeExpiryFilter !== "All" || searchAddress.trim() !== "" || hasActiveSearch) && (
+            <button
+              type="button"
+              onClick={handleResetFilters}
+              style={{
+                padding: "0.3rem 0.75rem",
+                borderRadius: "999px",
+                border: "2px solid var(--border-input)",
+                background: "transparent",
+                color: "var(--text-muted)",
+                cursor: "pointer",
+                fontSize: "0.85rem",
+                marginLeft: "auto",
+              }}
+              aria-label="Reset Filters"
+            >
+              Reset Filters
+            </button>
+          )}
         </div>
 
         {fetching ? (
           <SkeletonCard variant="credential" />
-        ) : fetchedCredentials !== null && fetchedCredentials.length === 0 ? (
+        ) : fetchedCredentials !== null && !hasAttestations ? (
           <CredentialEmptyState searchedAddress={searchedAddress} />
         ) : sortedCredentials.length === 0 ? (
           <p style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
-            No credentials match the selected filters.
+            {hasActiveSearch
+              ? "No credentials match your search and filters."
+              : "No credentials match the selected filters."}
           </p>
         ) : (
           <>
           <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: "0.5rem" }}>
-            {pagedCredentials.map((cred) => {
+            {pageData.items.map((cred) => (
+            {(pagedCredentials ?? []).map((cred) => {
               const status = getCredentialStatus(cred);
               return (
               <li
@@ -999,6 +1535,19 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
                   overflow: "hidden",
                 }}
               >
+                <span style={{ fontFamily: "monospace", color: "var(--text-muted)" }}>{cred.id}</span>
+                <span style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+                  <span className="badge badge-green">{cred.credentialType}</span>
+                  {wallet.connected && (
+                    <button
+                      className="btn-danger"
+                      style={{ padding: "0.2rem 0.6rem", fontSize: "0.75rem" }}
+                      onClick={() => setRevokeTarget(cred.id)}
+                    >
+                      Revoke
+                    </button>
+                  )}
+                </span>
                 <button
                   type="button"
                   aria-expanded={expandedCredId === cred.id}
@@ -1028,7 +1577,18 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
                       toggleCredentialSelection(cred.id);
                     }}
                     style={{ cursor: "pointer" }}
-                    aria-label={`Select credential ${cred.id}`}
+                    aria-label={`Select credential ${cred.id} for export`}
+                  />
+                  <input
+                    type="checkbox"
+                    checked={selectedForComparison.has(cred.id)}
+                    onChange={(e) => {
+                      e.stopPropagation();
+                      toggleComparisonSelection(cred.id);
+                    }}
+                    style={{ cursor: "pointer" }}
+                    aria-label={`Select credential ${cred.id} for comparison`}
+                    title="Select for comparison"
                   />
                   <span style={{ fontSize: "1.2rem", minWidth: "1.5rem" }}>
                     {CREDENTIAL_TYPE_ICONS[cred.credentialType] || "📋"}
@@ -1045,6 +1605,40 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
                     {getStatusLabel(status)}
                   </span>
                   <span style={getExpiryStyle(cred.expiresAt)}>{formatExpiry(cred.expiresAt)}</span>
+                  {(() => {
+                    const visibility = getPrivacySettings(cred.id).visibility;
+                    const badge = VISIBILITY_BADGE[visibility];
+                    return (
+                      <span
+                        className={badge.className}
+                        title={`Visibility: ${badge.label}`}
+                        aria-label={`Credential visibility: ${badge.label}`}
+                      >
+                        {badge.icon} {badge.label}
+                      </span>
+                    );
+                  })()}
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPrivacyCredential(cred);
+                    }}
+                    onMouseEnter={preloadPrivacySettings}
+                    onFocus={preloadPrivacySettings}
+                    style={{
+                      background: "none",
+                      border: "none",
+                      cursor: "pointer",
+                      fontSize: "1rem",
+                      color: "var(--accent-light)",
+                      marginLeft: "auto",
+                      marginRight: "0.5rem",
+                    }}
+                    title="Configure privacy and sharing controls"
+                    aria-label={`Privacy settings for credential ${cred.id}`}
+                  >
+                    🛡
+                  </button>
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
@@ -1056,7 +1650,6 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
                       cursor: "pointer",
                       fontSize: "1rem",
                       color: "var(--accent-light)",
-                      marginLeft: "auto",
                       marginRight: "0.5rem",
                     }}
                     title="Share credential via encrypted link"
@@ -1069,7 +1662,10 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
                   </span>
                 </button>
                 {expandedCredId === cred.id && (
-                  <div style={{ padding: "0.75rem 1rem", borderTop: "1px solid var(--border-input)", background: "var(--card-bg-accent)" }}>
+                  <div
+                    data-tour="credential-details"
+                    style={{ padding: "0.75rem 1rem", borderTop: "1px solid var(--border-input)", background: "var(--card-bg-accent)" }}
+                  >
                     <dl style={{ margin: "0 0 0.75rem", fontSize: "0.8rem" }}>
                       <div style={{ display: "flex", gap: "1rem", marginBottom: "0.25rem" }}>
                         <dt style={{ fontWeight: 600, color: "var(--text-muted)", minWidth: "120px" }}>Issued</dt>
@@ -1077,10 +1673,14 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
                       </div>
                       <div style={{ display: "flex", gap: "1rem", marginBottom: "0.5rem" }}>
                         <dt style={{ fontWeight: 600, color: "var(--text-muted)", minWidth: "120px" }}>Expires</dt>
-                        <dd style={{ margin: 0, ...getExpiryStyle(cred.expiresAt) }}>{formatTimestamp(cred.expiresAt)}</dd>
+                        <dd style={{ margin: 0, ...getExpiryStyle(cred.expiresAt) }}>{formatLedgerExpiry(cred.expiresAt)}</dd>
+                      </div>
+                      <div style={{ display: "flex", gap: "1rem", marginBottom: "0.5rem" }}>
+                        <dt style={{ fontWeight: 600, color: "var(--text-muted)", minWidth: "120px" }}>Version</dt>
+                        <dd style={{ margin: 0, color: "var(--text)" }}>v{cred.version ?? 1}</dd>
                       </div>
                     </dl>
-                    {Object.keys(cred.claims).length > 0 ? (
+                    {cred.claims && Object.keys(cred.claims).length > 0 ? (
                       <dl style={{ margin: 0, fontSize: "0.85rem" }}>
                         {Object.entries(cred.claims).map(([key, value]) => (
                           <div key={key} style={{ display: "flex", gap: "1rem", marginBottom: "0.5rem" }}>
@@ -1092,6 +1692,28 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
                     ) : (
                       <p style={{ margin: 0, color: "var(--text-muted)", fontSize: "0.8rem" }}>No claims</p>
                     )}
+                    {searchHighlights.get(cred.id)?.length ? (
+                      <p
+                        style={{ margin: "0.5rem 0 0", fontSize: "0.75rem", color: "var(--text-muted)" }}
+                        aria-label="Search match highlights"
+                      >
+                        Matches:{" "}
+                        {searchHighlights.get(cred.id)!.map((h, i) => (
+                          <mark
+                            key={`${h}-${i}`}
+                            style={{
+                              background: "var(--card-bg-accent)",
+                              color: "var(--accent-light)",
+                              borderRadius: "0.2rem",
+                              padding: "0 0.2rem",
+                              marginRight: "0.25rem",
+                            }}
+                          >
+                            {h}
+                          </mark>
+                        ))}
+                      </p>
+                    ) : null}
                     {/* Credential lifecycle timeline — closes #707 */}
                     <CredentialTimeline credential={cred} />
                   </div>
@@ -1175,6 +1797,20 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
           </div>
           </>
         )}
+
+        {pageData.total > PAGE_SIZE && (
+          <div className="pagination">
+            <button onClick={() => setPage((p) => p - 1)} disabled={page <= 1 || loadingPage}>
+              ← Prev
+            </button>
+            <span>
+              Page {page} of {totalPages} · {pageData.total} total
+            </span>
+            <button onClick={() => setPage((p) => p + 1)} disabled={page >= totalPages || loadingPage}>
+              Next →
+            </button>
+          </div>
+        )}
       </div>
 
       {/* #737: Import credentials from a local JSON file with full error handling */}
@@ -1235,15 +1871,25 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
             ✓ {importedCount} credential{importedCount > 1 ? "s" : ""} imported.
           </p>
         )}
+        {filteredCredentials.length > 0 && (
+          <div style={{ display: "flex", gap: "0.5rem", marginTop: "1rem" }}>
+            {(["pdf", "json", "xml"] as ExportFormat[]).map((f) => (
+              <button key={f} onClick={() => handleExport(f)}>
+                Export {f.toUpperCase()}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      <div className="card">
+      <div className="card" data-tour="verify-credential">
         <h2>Verify Credential</h2>
         <label htmlFor="verify-credential-id" className="visually-hidden">
           Credential ID to verify
         </label>
         <input
           id="verify-credential-id"
+          data-tour="verify-credential-input"
           placeholder="Credential ID (hex)"
           value={credId}
           onChange={(e) => setCredId(e.target.value)}
@@ -1281,7 +1927,9 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
         )}
       </div>
 
-      <div className="card">
+      <ClaimSubmissionForm />
+
+      <div className="card" data-tour="issue-credential">
         <h2>Issue Credential</h2>
         {wallet.connected ? (
           isIssuer ? (
@@ -1298,7 +1946,8 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
                 selectedTemplateId={selectedTemplate?.id}
                 onSelectTemplate={handleSelectTemplate}
               />
-              
+
+              <div data-tour="credential-form">
               <FormField
                 label="Subject Address"
                 placeholder="Subject address (G…)"
@@ -1376,8 +2025,13 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
                 error={issueErrors.expiresAt}
                 style={{ marginBottom: "1rem" }}
               />
+              </div>
 
-              <button onClick={handleIssue} disabled={issuing || Object.keys(issueErrors).length > 0}>
+              <button
+                data-tour="issue-credential-button"
+                onClick={handleIssue}
+                disabled={issuing || Object.keys(issueErrors).length > 0}
+              >
                 {issuing
                   ? "Issuing…"
                   : selectedTemplate
@@ -1392,27 +2046,101 @@ export default function CredentialsPanel({ verifyId }: { verifyId?: string | nul
             </p>
           )
         ) : (
-          <p style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
+          <p data-tour="credential-wallet" style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
             Connect your Freighter wallet to issue credentials as a registered issuer.
           </p>
         )}
         {!issuing && issueResult && <pre className="result">{issueResult}</pre>}
       </div>
 
+      <div className="card">
+        <h2>Revoke Credential</h2>
+        {wallet.connected ? (
+          <>
+            <input
+              placeholder="Credential ID (hex)"
+              value={revokeId}
+              onChange={(e) => setRevokeId(e.target.value)}
+            />
+            <select
+              value={revokeReason}
+              onChange={(e) => setRevokeReason(e.target.value as RevocationReason)}
+            >
+              {REVOCATION_REASONS.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+            <button onClick={handleRevoke} disabled={!revokeId || revoking}>
+              {revoking ? "Revoking…" : "Revoke"}
+            </button>
+          </>
+        ) : (
+          <p style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
+            Connect your wallet to revoke credentials you issued.
+          </p>
+        )}
+        {revokeResult && <pre className="result">{revokeResult}</pre>}
+      </div>
+
+      <ConfirmDialog
+        open={revokeTarget !== null}
+        title="Revoke attestation?"
+        message={`Attestation ${revokeTarget ?? ""} will be permanently revoked. This action cannot be undone.`}
+        confirmLabel="Revoke"
+        onConfirm={handleRevoke}
+        onCancel={() => setRevokeTarget(null)}
+      />
       {/* Import Modal */}
       {showImportModal && (
-        <CredentialImport
-          onImport={handleImportCredentials}
-          onClose={() => setShowImportModal(false)}
-        />
+        <Suspense fallback={<LoadingFallback />}>
+          <CredentialImport
+            onImport={handleImportCredentials}
+            onClose={() => setShowImportModal(false)}
+          />
+        </Suspense>
+      )}
+
+      {/* Privacy Settings Modal (#1101) */}
+      {privacyCredential && (
+        <Suspense fallback={<LoadingFallback />}>
+          <PrivacySettings
+            credential={privacyCredential}
+            settings={getPrivacySettings(privacyCredential.id)}
+            onSave={(settings) => handleSavePrivacySettings(privacyCredential.id, settings)}
+            onClose={() => setPrivacyCredential(null)}
+          />
+        </Suspense>
       )}
 
       {/* Share Modal */}
       {sharingCredential && (
-        <CredentialShare
-          credential={sharingCredential}
-          onClose={() => setSharingCredential(null)}
-        />
+        <Suspense fallback={<LoadingFallback />}>
+          <CredentialShare
+            credential={sharingCredential}
+            privacySettings={getPrivacySettings(sharingCredential.id)}
+            onClose={() => setSharingCredential(null)}
+          />
+        </Suspense>
+      )}
+
+      {/* Comparison Modal (#1048) */}
+      {showComparison && comparisonIds.length >= MIN_COMPARE && (
+        <Suspense fallback={<LoadingFallback />}>
+          <CredentialComparison
+            credentials={displayCredentials.filter((c) => comparisonIds.includes(c.id))}
+            onClose={() => setShowComparison(false)}
+          />
+        </Suspense>
+      )}
+
+      {/* #1306: Regression guard — empty attestations must render the empty
+          state rather than crashing on an undefined array access. */}
+      {!fetching && fetchedCredentials !== null && !hasAttestations && (
+        <p role="status" style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
+          No attestations available.
+        </p>
       )}
     </>
   );

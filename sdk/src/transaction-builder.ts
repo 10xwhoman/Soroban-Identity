@@ -3,7 +3,7 @@ import {
   TransactionBuilder,
   xdr,
   BASE_FEE,
-  SorobanRpc,
+  rpc as SorobanRpc,
 } from '@stellar/stellar-sdk';
 import type { SorobanIdentityConfig, FeeEstimate } from './types';
 import { SimulationError } from './types';
@@ -11,7 +11,7 @@ import type { Account } from '@stellar/stellar-sdk';
 
 // Compatibility for stellar-sdk versions that removed xdr.Operation.bumpSequence.
 if (!(xdr.Operation as any).bumpSequence) {
-  (xdr.Operation as any).bumpSequence = (attrs: { bumpTo: xdr.SequenceNumber }) =>
+  (xdr.Operation as any).bumpSequence = (attrs: { bumpTo: any }) =>
     new xdr.Operation({
       sourceAccount: null,
       body: xdr.OperationBody.bumpSequence(new xdr.BumpSequenceOp(attrs)),
@@ -27,6 +27,20 @@ try {
 }
 
 /**
+ * Maximum age of a cached fee estimate (Issue #1493).
+ *
+ * Fee estimates must not be served stale after a network upgrade, when
+ * post-upgrade fees can differ. Cached simulations therefore expire after
+ * 30 seconds and are re-simulated on the next request.
+ */
+export const FEE_ESTIMATE_CACHE_TTL_MS = 30_000;
+
+interface CachedFeeEstimate {
+  expiresAt: number;
+  estimate: FeeEstimate;
+}
+
+/**
  * Builder class for constructing Soroban transactions.
  * Separates transaction construction from submission for better testability.
  * 
@@ -39,6 +53,7 @@ export class SorobanTransactionBuilder {
   private config: SorobanIdentityConfig;
   private fee: number;
   private gasMultiplier: number = 1.0;
+  private feeEstimateCache = new Map<string, CachedFeeEstimate>();
 
   constructor(account: Account, config: SorobanIdentityConfig) {
     this.account = account;
@@ -188,18 +203,44 @@ export class SorobanTransactionBuilder {
    * provide accurate fee estimates that avoid "out of gas" errors (Issue #742).
    */
   async estimateFee(operation: xdr.Operation): Promise<FeeEstimate> {
-    const server = new SorobanRpc.Server(
-      Array.isArray(this.config.rpcUrl) ? this.config.rpcUrl[0] : this.config.rpcUrl,
-    );
-    const builder = new TransactionBuilder(this.account, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    });
+    const rpcUrl = Array.isArray(this.config.rpcUrl)
+      ? this.config.rpcUrl[0]
+      : this.config.rpcUrl;
 
     // Use the accumulated operations when available so the fee estimate
     // reflects the real multi-operation cost. Fall back to the single
     // operation argument only when the builder has no accumulated ops.
     const opsToEstimate = this.operations.length > 0 ? this.operations : [operation];
+    const multiplier = this.getRecommendedGasMultiplier();
+
+    // Serve a cached estimate only within the 30-second TTL (Issue #1493);
+    // anything older is pruned and re-simulated so post-upgrade fees are
+    // never served stale.
+    const now = Date.now();
+    for (const [key, entry] of this.feeEstimateCache) {
+      if (now >= entry.expiresAt) {
+        this.feeEstimateCache.delete(key);
+      }
+    }
+    const cacheKey = [
+      this.config.networkPassphrase,
+      rpcUrl,
+      this.account.accountId(),
+      // Sequence is intentionally excluded: TransactionBuilder.build()
+      // increments it on every estimate, so including it would defeat reuse.
+      opsToEstimate.map((op) => op.toXDR('base64')).join(','),
+      multiplier.toString(),
+    ].join('|');
+    const cached = this.feeEstimateCache.get(cacheKey);
+    if (cached && now < cached.expiresAt) {
+      return { ...cached.estimate };
+    }
+
+    const server = new SorobanRpc.Server(rpcUrl);
+    const builder = new TransactionBuilder(this.account, {
+      fee: BASE_FEE,
+      networkPassphrase: this.config.networkPassphrase,
+    });
     for (const op of opsToEstimate) {
       builder.addOperation(op);
     }
@@ -222,16 +263,23 @@ export class SorobanTransactionBuilder {
     );
 
     // Apply gas multiplier for batch operations
-    const multiplier = this.getRecommendedGasMultiplier();
     const adjustedResourceFee = Math.ceil(resourceFee * multiplier);
     const adjustedTotalFee = baseFee + adjustedResourceFee;
 
-    return {
+    const estimate: FeeEstimate = {
       baseFee,
       resourceFee: adjustedResourceFee,
       totalFee: adjustedTotalFee,
       gasMultiplier: multiplier,
       originalResourceFee: resourceFee,
     };
+
+    // Cache successful simulations only; errors above are never cached.
+    this.feeEstimateCache.set(cacheKey, {
+      expiresAt: Date.now() + FEE_ESTIMATE_CACHE_TTL_MS,
+      estimate,
+    });
+
+    return { ...estimate };
   }
 }

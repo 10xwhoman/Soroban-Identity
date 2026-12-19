@@ -21,6 +21,9 @@ export class ConnectionPool {
     this.inUse = new Set(); // In-use connections
     this.metrics = options.metrics ?? null;
     this.connectionFactory = options.connectionFactory ?? null;
+    // PgBouncer transaction pooling does not support prepared statements,
+    // so disable them by default (can be overridden via options).
+    this.preparedStatements = options.preparedStatements ?? false;
     
     this.poolStats = {
       totalConnections: 0,
@@ -85,9 +88,10 @@ export class ConnectionPool {
         this.poolStats.activeConnections = this.inUse.size;
         return conn;
       } else {
-        // Remove unhealthy connection
+        // Remove and close the unhealthy connection so its socket is not leaked
         this.connections.delete(conn.id);
         this.poolStats.totalConnections--;
+        await this._closeQuietly(conn);
       }
     }
 
@@ -133,12 +137,13 @@ export class ConnectionPool {
       return;
     }
 
-    // Return to available pool if healthy
+    // Return to available pool if healthy, otherwise close it
     if (await this._isConnectionHealthy(conn)) {
       this.available.push(conn);
     } else {
       this.connections.delete(conn.id);
       this.poolStats.totalConnections--;
+      await this._closeQuietly(conn);
     }
 
     this.poolStats.activeConnections = this.inUse.size;
@@ -146,11 +151,34 @@ export class ConnectionPool {
   }
 
   /**
+   * Run `fn` with a pooled connection, always releasing it afterwards
+   * (including when `fn` throws). Prefer this over manual acquire/release.
+   */
+  async withConnection(fn) {
+    const conn = await this.acquire();
+    try {
+      return await fn(conn);
+    } finally {
+      await this.release(conn);
+    }
+  }
+
+  async _closeQuietly(conn) {
+    try {
+      await conn.close?.();
+    } catch (error) {
+      logger.warn({ pool: this.name, connId: conn.id, error: error.message }, 'Error closing connection');
+    }
+  }
+
+  /**
    * Create a new connection.
    */
   async _createConnection() {
     const id = `conn-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    const conn = await this.connectionFactory(id);
+    const conn = await this.connectionFactory(id, {
+      preparedStatements: this.preparedStatements,
+    });
     return {
       id,
       ...conn,

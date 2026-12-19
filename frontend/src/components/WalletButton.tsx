@@ -531,6 +531,7 @@ export default function WalletButton({ wallet: propWallet, className }: WalletBu
                 alignItems: "center",
                 justifyContent: "center",
                 zIndex: 9999,
+                zIndex: 1000,
               }}
             >
               <div

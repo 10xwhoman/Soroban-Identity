@@ -18,11 +18,19 @@ const SCHEMA_CNT: Symbol = symbol_short!("SCHCNT");
 const TOTAL_SCH: Symbol = symbol_short!("TOTSCH");
 const ISSUER_SCH: Symbol = symbol_short!("ISSSCH");
 const TTL_MAX: u32 = 6_312_000;
+/// Extend a persistent entry's TTL only once it has dropped below this many
+/// ledgers (#866). With the threshold equal to the target, every access
+/// re-extended the TTL and paid rent again; now an entry that is read or
+/// written often is extended at most about once every 30 days
+/// (518_400 ledgers at 5 s), while never having less than ~11 months left.
+const TTL_BUMP_THRESHOLD: u32 = TTL_MAX - 518_400;
 const TTL_MIN: u32 = 17_280;
 const PAGE_CAP: u32 = 100;
 const MAX_SCHEMA_FIELDS: u32 = 50;
 const MAX_FIELD_NAME_LEN: u32 = 128;
 const MAX_FIELD_DESC_LEN: u32 = 512;
+/// Allowed characters for schema field names: `[a-zA-Z0-9_-]`.
+const FIELD_NAME_ALLOWED_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
 
 #[contracterror]
 #[derive(Clone, Debug, PartialEq, Copy)]
@@ -189,6 +197,7 @@ impl SchemaRegistry {
             if field.description.len() > MAX_FIELD_DESC_LEN {
                 return Err(ContractError::FieldDescriptionTooLong);
             }
+            Self::validate_field_name(&field.name)?;
         }
 
         let schema_id = Self::derive_schema_id(&env, &issuer, &schema_hash);
@@ -215,7 +224,7 @@ impl SchemaRegistry {
         env.storage().persistent().set(&key, &schema);
         env.storage()
             .persistent()
-            .extend_ttl(&key, TTL_MAX, TTL_MAX);
+            .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_MAX);
 
         let mut issuer_schemas = Self::fetch_issuer_schemas(&env, &issuer);
         issuer_schemas.push_back(schema_id.clone());
@@ -223,7 +232,7 @@ impl SchemaRegistry {
         env.storage().persistent().set(&issuer_key, &issuer_schemas);
         env.storage()
             .persistent()
-            .extend_ttl(&issuer_key, TTL_MAX, TTL_MAX);
+            .extend_ttl(&issuer_key, TTL_BUMP_THRESHOLD, TTL_MAX);
 
         let cnt: u32 = env
             .storage()
@@ -287,6 +296,7 @@ impl SchemaRegistry {
             if field.description.len() > MAX_FIELD_DESC_LEN {
                 return Err(ContractError::FieldDescriptionTooLong);
             }
+            Self::validate_field_name(&field.name)?;
         }
 
         Self::check_backward_compatibility(&env, &prev_schema.fields, &fields)?;
@@ -316,7 +326,7 @@ impl SchemaRegistry {
         env.storage().persistent().set(&key, &schema);
         env.storage()
             .persistent()
-            .extend_ttl(&key, TTL_MAX, TTL_MAX);
+            .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_MAX);
 
         let mut issuer_schemas = Self::fetch_issuer_schemas(&env, &issuer);
         issuer_schemas.push_back(schema_id.clone());
@@ -324,7 +334,7 @@ impl SchemaRegistry {
         env.storage().persistent().set(&issuer_key, &issuer_schemas);
         env.storage()
             .persistent()
-            .extend_ttl(&issuer_key, TTL_MAX, TTL_MAX);
+            .extend_ttl(&issuer_key, TTL_BUMP_THRESHOLD, TTL_MAX);
 
         let total: u32 = env
             .storage()
@@ -367,11 +377,10 @@ impl SchemaRegistry {
             return Err(ContractError::SchemaNotFound);
         }
 
-        if env.storage().persistent().has(&key) {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, TTL_MAX, TTL_MAX);
-        }
+        // The entry was just read, so no has() check is needed first.
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_MAX);
 
         let mut errors: Vec<String> = Vec::new(&env);
 
@@ -397,8 +406,9 @@ impl SchemaRegistry {
         match env.storage().persistent().get::<_, SchemaDefinition>(&key) {
             None => Err(ContractError::SchemaNotFound),
             Some(schema) => {
-                let ttl = TTL_MAX;
-                env.storage().persistent().extend_ttl(&key, ttl, ttl);
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_MAX);
                 Ok(schema)
             }
         }
@@ -429,7 +439,7 @@ impl SchemaRegistry {
         env.storage().persistent().set(&key, &schema);
         env.storage()
             .persistent()
-            .extend_ttl(&key, TTL_MAX, TTL_MAX);
+            .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_MAX);
 
         env.events().publish(
             (SCHEMA, symbol_short!("deactvtd")),
@@ -534,6 +544,23 @@ impl SchemaRegistry {
         (SCHEMA, id.clone())
     }
 
+    /// Validate that a field name is non-empty and only contains characters
+    /// from `[a-zA-Z0-9_-]`.
+    fn validate_field_name(name: &String) -> Result<(), ContractError> {
+        if name.len() == 0 {
+            return Err(ContractError::InvalidSchemaData);
+        }
+        let mut buf = [0u8; MAX_FIELD_NAME_LEN as usize];
+        let len = name.len() as usize;
+        name.copy_into_slice(&mut buf[..len]);
+        for b in buf[..len].iter() {
+            if !FIELD_NAME_ALLOWED_CHARS.contains(b) {
+                return Err(ContractError::InvalidSchemaData);
+            }
+        }
+        Ok(())
+    }
+
     fn issuer_schemas_key(issuer: &Address) -> (Symbol, Address) {
         (ISSUER_SCH, issuer.clone())
     }
@@ -543,7 +570,7 @@ impl SchemaRegistry {
         if env.storage().persistent().has(&key) {
             env.storage()
                 .persistent()
-                .extend_ttl(&key, TTL_MAX, TTL_MAX);
+                .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_MAX);
         }
         env.storage()
             .persistent()
@@ -687,6 +714,65 @@ mod tests {
     }
 
     #[test]
+    fn test_register_schema_accepts_hyphenated_and_underscored_field_names() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+
+        let mut fields: Vec<SchemaField> = Vec::new(&env);
+        fields.push_back(make_field(&env, "first-name", true));
+        fields.push_back(make_field(&env, "last_name", true));
+        fields.push_back(make_field(&env, "date-of-birth", false));
+        fields.push_back(make_field(&env, "id_Number-2", false));
+
+        let schema_hash = BytesN::from_array(&env, &[2u8; 32]);
+        let schema_id = client.register_schema(
+            &issuer,
+            &String::from_str(&env, "Hyphen Schema"),
+            &fields,
+            &schema_hash,
+        );
+
+        let schema = client.get_schema(&schema_id);
+        assert_eq!(schema.fields.len(), 4);
+        assert_eq!(
+            schema.fields.get(0).unwrap().name,
+            String::from_str(&env, "first-name")
+        );
+
+        let mut claims: Map<String, String> = Map::new(&env);
+        claims.set(
+            String::from_str(&env, "first-name"),
+            String::from_str(&env, "Alice"),
+        );
+        claims.set(
+            String::from_str(&env, "last_name"),
+            String::from_str(&env, "Smith"),
+        );
+        let result = client.validate_claims(&schema_id, &claims);
+        assert!(result.valid);
+    }
+
+    #[test]
+    fn test_register_schema_rejects_invalid_field_names() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+
+        let mut fields: Vec<SchemaField> = Vec::new(&env);
+        fields.push_back(make_field(&env, "bad name", true));
+
+        let schema_hash = BytesN::from_array(&env, &[3u8; 32]);
+        assert_eq!(
+            client.try_register_schema(
+                &issuer,
+                &String::from_str(&env, "Bad Schema"),
+                &fields,
+                &schema_hash,
+            ),
+            Err(Ok(ContractError::InvalidSchemaData))
+        );
+    }
+
+    #[test]
     fn test_deactivate_schema() {
         let (env, _admin, client) = setup();
         let issuer = Address::generate(&env);
@@ -715,5 +801,47 @@ mod tests {
             client.try_initialize(&admin),
             Err(Ok(ContractError::AlreadyInitialized))
         );
+    }
+
+    /// #866: an access only extends the TTL once it has dropped below
+    /// `TTL_BUMP_THRESHOLD`, instead of on every call.
+    #[test]
+    fn test_reads_extend_ttl_only_below_threshold() {
+        use soroban_sdk::testutils::storage::Persistent as _;
+        let (env, _admin, client) = setup();
+        let mut fields: Vec<SchemaField> = Vec::new(&env);
+        fields.push_back(make_field(&env, "name", true));
+        let schema_id = client.register_schema(
+            &Address::generate(&env),
+            &String::from_str(&env, "KYC Schema"),
+            &fields,
+            &BytesN::from_array(&env, &[1u8; 32]),
+        );
+        let ttl = || {
+            env.as_contract(&client.address, || {
+                env.storage()
+                    .persistent()
+                    .get_ttl(&SchemaRegistry::schema_key(&schema_id))
+            })
+        };
+        let full = ttl();
+        // Keep the contract instance itself alive across the ledger jumps below.
+        env.as_contract(&client.address, || {
+            env.storage().instance().extend_ttl(6_000_000, 6_000_000)
+        });
+        let mut claims = Map::new(&env);
+        claims.set(
+            String::from_str(&env, "name"),
+            String::from_str(&env, "Alice"),
+        );
+
+        env.ledger().with_mut(|li| li.sequence_number += 1_000);
+        client.get_schema(&schema_id);
+        client.validate_claims(&schema_id, &claims);
+        assert_eq!(ttl(), full - 1_000);
+
+        env.ledger().with_mut(|li| li.sequence_number += 518_400);
+        client.get_schema(&schema_id);
+        assert_eq!(ttl(), full);
     }
 }

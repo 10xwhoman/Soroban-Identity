@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { logger } from '../logger.js';
 import { requestContextStore } from '../request-context.js';
+import { correlationHeaders } from '../middleware/tracing.js';
 
 export const TraceSpanKind = {
   INTERNAL: 'INTERNAL',
@@ -84,6 +87,7 @@ export class TraceExporter {
     this.batch = [];
     this.maxBatchSize = options.maxBatchSize || 50;
     this.flushIntervalMs = options.flushIntervalMs || 2000;
+    this.traceStorePath = options.traceStorePath || process.env.TRACE_STORE_PATH || null;
     this._timer = null;
 
     if (this.exporterType !== 'console') {
@@ -106,6 +110,18 @@ export class TraceExporter {
     const spansToExport = [...this.batch];
     this.batch = [];
 
+    if (this.traceStorePath) {
+      try {
+        await fs.mkdir(path.dirname(this.traceStorePath), { recursive: true });
+        await fs.appendFile(
+          this.traceStorePath,
+          `${spansToExport.map((span) => JSON.stringify(span)).join('\n')}\n`,
+        );
+      } catch {
+        // Trace persistence is best effort and must never affect requests.
+      }
+    }
+
     if (this.exporterType === 'console') {
       for (const s of spansToExport) {
         logger.debug({ traceId: s.traceId, spanId: s.spanId, name: s.name, durationMs: s.endTime - s.startTime }, 'Exported Span');
@@ -127,14 +143,14 @@ export class TraceExporter {
         }));
         await fetch(this.endpoint, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...correlationHeaders() },
           body: JSON.stringify(zipkinSpans),
         }).catch(() => {});
       } else {
         // Jaeger / OTLP format
         await fetch(this.endpoint, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...correlationHeaders() },
           body: JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans: spansToExport }] }] }),
         }).catch(() => {});
       }
