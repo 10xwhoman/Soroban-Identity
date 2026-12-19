@@ -23,6 +23,10 @@ const DEFAULT_PAGE_LIMIT = 200;
 const DEFAULT_BACKOFF_BASE_MS = 1000;
 const DEFAULT_BACKOFF_MAX_MS = 60000;
 
+/** Schema version emitted by the current contract build. */
+const CURRENT_SCHEMA_VERSION = 1;
+const SUPPORTED_SCHEMA_VERSIONS = [1, 2];
+
 /**
  * Decode a base64-encoded XDR ScVal into a plain JS value where possible.
  * Falls back to the raw base64 string if decoding fails.
@@ -52,14 +56,39 @@ function decodeTopics(topics) {
 }
 
 /**
- * Normalize a raw Horizon contract event into a row suitable for the
- * `contract_events` table.
+ * Extract the schema_version from a raw Horizon event. The version is
+ * expected as the first topic (u32 ScVal) or as an explicit
+ * `schemaVersion` / `schema_version` field. Events without a version are
+ * treated as v1 for backwards compatibility with pre-versioning contracts.
  *
  * @param {object} event
- * @returns {object}
+ * @returns {number}
  */
-function normalizeEvent(event) {
-  return {
+function extractSchemaVersion(event) {
+  const explicit =
+    event.schemaVersion != null ? event.schemaVersion : event.schema_version;
+  if (explicit != null) {
+    const parsed = Number(explicit);
+    if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+  }
+
+  const rawTopics = event.topic || event.topics;
+  if (Array.isArray(rawTopics) && rawTopics.length > 0) {
+    const first = decodeScVal(rawTopics[0]);
+    if (typeof first === 'number' && Number.isInteger(first) && first >= 0) {
+      return first;
+    }
+  }
+
+  return CURRENT_SCHEMA_VERSION;
+}
+
+/**
+ * Versioned decoder registry. Each decoder receives the raw event and
+ * returns the normalized row fields (without `raw`).
+ */
+const EVENT_DECODERS = {
+  1: (event) => ({
     id: event.id,
     contract_id: event.contractId || event.contract_id || null,
     ledger: event.ledger != null ? Number(event.ledger) : null,
@@ -74,6 +103,34 @@ function normalizeEvent(event) {
         : event.in_successful_contract_call != null
           ? event.in_successful_contract_call
           : null,
+  }),
+  2: (event) => {
+    const base = EVENT_DECODERS[1](event);
+    // v2 carries a leading schema_version topic; strip it from topics.
+    const rawTopics = event.topic || event.topics;
+    if (Array.isArray(rawTopics) && rawTopics.length > 0) {
+      base.topics = decodeTopics(rawTopics.slice(1));
+    }
+    return base;
+  },
+};
+
+/**
+ * Normalize a raw Horizon contract event into a row suitable for the
+ * `contract_events` table, dispatching to the decoder for its
+ * schema_version. Returns null when the version is unknown so the caller
+ * can route the event to the holding table.
+ *
+ * @param {object} event
+ * @returns {object|null}
+ */
+function normalizeEvent(event) {
+  const schemaVersion = extractSchemaVersion(event);
+  const decoder = EVENT_DECODERS[schemaVersion];
+  if (!decoder) return null;
+  return {
+    schema_version: schemaVersion,
+    ...decoder(event),
     raw: event,
   };
 }
@@ -193,9 +250,10 @@ class HorizonIndexer {
   async upsertEvent(ev) {
     await this.db.query(
       `INSERT INTO contract_events
-         (id, contract_id, ledger, ledger_closed_at, paging_token, type, topics, value, in_successful_contract_call, raw, indexed_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+         (id, schema_version, contract_id, ledger, ledger_closed_at, paging_token, type, topics, value, in_successful_contract_call, raw, indexed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
        ON CONFLICT (id) DO UPDATE SET
+         schema_version = EXCLUDED.schema_version,
          contract_id = EXCLUDED.contract_id,
          ledger = EXCLUDED.ledger,
          ledger_closed_at = EXCLUDED.ledger_closed_at,
@@ -208,6 +266,7 @@ class HorizonIndexer {
          indexed_at = NOW()`,
       [
         ev.id,
+        ev.schema_version != null ? ev.schema_version : CURRENT_SCHEMA_VERSION,
         ev.contract_id,
         ev.ledger,
         ev.ledger_closed_at,
@@ -217,6 +276,33 @@ class HorizonIndexer {
         JSON.stringify(ev.value),
         ev.in_successful_contract_call,
         JSON.stringify(ev.raw),
+      ]
+    );
+  }
+
+  /**
+   * Write an event with an unknown schema_version to the holding table
+   * for manual review. Idempotent on the event id.
+   *
+   * @param {object} rawEvent
+   * @param {number} schemaVersion
+   * @returns {Promise<void>}
+   */
+  async holdUnknownEvent(rawEvent, schemaVersion) {
+    await this.db.query(
+      `INSERT INTO contract_events_holding
+         (id, schema_version, contract_id, raw, reason, created_at)
+       VALUES ($1, $2, $3, $4, $5, NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         schema_version = EXCLUDED.schema_version,
+         raw = EXCLUDED.raw,
+         reason = EXCLUDED.reason`,
+      [
+        rawEvent.id,
+        schemaVersion,
+        rawEvent.contractId || rawEvent.contract_id || null,
+        JSON.stringify(rawEvent),
+        `unsupported schema_version ${schemaVersion}`,
       ]
     );
   }
@@ -270,6 +356,14 @@ class HorizonIndexer {
   async replayDeadLetter(message) {
     const raw = message && message.event ? message.event : message;
     const ev = normalizeEvent(raw);
+    if (!ev) {
+      const schemaVersion = extractSchemaVersion(raw);
+      await this.holdUnknownEvent(raw, schemaVersion);
+      this.logger.warn(
+        `[horizon-indexer] Replayed event ${raw && raw.id} has unsupported schema_version ${schemaVersion}; moved to holding table.`
+      );
+      return;
+    }
     await this.upsertEvent(ev);
     this.eventAttempts.delete(ev.id);
     this.deadLetteredEventIds.delete(ev.id);
@@ -377,7 +471,26 @@ class HorizonIndexer {
         break;
       }
 
-      const normalized = events.map(normalizeEvent);
+      const normalized = [];
+      for (const rawEvent of events) {
+        const ev = normalizeEvent(rawEvent);
+        if (ev) {
+          normalized.push(ev);
+          continue;
+        }
+        const schemaVersion = extractSchemaVersion(rawEvent);
+        this.logger.warn(
+          `[horizon-indexer] Event ${rawEvent && rawEvent.id} has unsupported schema_version ${schemaVersion}; writing to holding table.`
+        );
+        try {
+          await this.holdUnknownEvent(rawEvent, schemaVersion);
+        } catch (holdErr) {
+          this.logger.error(
+            `[horizon-indexer] Failed to write event ${rawEvent && rawEvent.id} to holding table:`,
+            holdErr && holdErr.message ? holdErr.message : holdErr
+          );
+        }
+      }
       await this.upsertEvents(normalized);
 
       if (nextCursor && nextCursor !== cursor) {
@@ -492,4 +605,12 @@ class HorizonIndexer {
   }
 }
 
-export { HorizonIndexer, decodeScVal, decodeTopics, normalizeEvent };
+export {
+  HorizonIndexer,
+  decodeScVal,
+  decodeTopics,
+  normalizeEvent,
+  extractSchemaVersion,
+  CURRENT_SCHEMA_VERSION,
+  SUPPORTED_SCHEMA_VERSIONS,
+};

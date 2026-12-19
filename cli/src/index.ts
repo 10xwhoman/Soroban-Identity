@@ -5,6 +5,7 @@ import { createDidCommand } from './commands/create-did';
 import { issueCommand } from './commands/issue';
 import { revokeCommand } from './commands/revoke';
 import { verifyCommand } from './commands/verify';
+import { snapshotCommand } from './commands/snapshot';
 import { output, printError } from './output';
 import { promptState } from './prompts';
 import type { GlobalOptions } from './commands/shared';
@@ -33,6 +34,7 @@ program.addCommand(issueCommand());
 program.addCommand(verifyCommand());
 program.addCommand(revokeCommand());
 program.addCommand(configCommand());
+program.addCommand(snapshotCommand());
 
 program.parseAsync(process.argv).catch((err: unknown) => {
   // Ctrl+C inside an @inquirer prompt.

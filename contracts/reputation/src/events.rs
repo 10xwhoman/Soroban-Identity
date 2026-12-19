@@ -12,6 +12,12 @@ use soroban_sdk::{Address, BytesN, Env, String};
 
 use crate::{ContractError, Reputation};
 
+/// Schema version emitted with every event from this contract.
+///
+/// Indexers use this field to route events to the correct decoder. Bump this
+/// value whenever the payload layout of an event changes.
+pub const EVENT_SCHEMA_VERSION: u32 = 1;
+
 /// Configuration for automatic reputation adjustments based on credential events.
 pub struct ReputationEventConfig {
     /// Score to add when a credential is issued (e.g., +10 for KYC credential)
@@ -103,7 +109,7 @@ pub fn handle_credential_issued(
             subject,
             credential_id,
         ),
-        config.credential_issued_score,
+        (EVENT_SCHEMA_VERSION, config.credential_issued_score),
     );
 
     Ok(())
@@ -155,7 +161,7 @@ pub fn handle_credential_revoked(
             subject,
             credential_id,
         ),
-        config.credential_revoked_penalty,
+        (EVENT_SCHEMA_VERSION, config.credential_revoked_penalty),
     );
 
     Ok(())
@@ -178,7 +184,7 @@ pub fn emit_staked(
 ) {
     env.events().publish(
         (soroban_sdk::symbol_short!("staked"), staker),
-        (amount, reputation_boost, staked_at),
+        (EVENT_SCHEMA_VERSION, amount, reputation_boost, staked_at),
     );
 }
 
@@ -205,7 +211,13 @@ pub fn emit_stake_deposited(
 ) {
     env.events().publish(
         (soroban_sdk::symbol_short!("stk_dep"), staker),
-        (amount, total_staked, reputation_boost, staked_at),
+        (
+            EVENT_SCHEMA_VERSION,
+            amount,
+            total_staked,
+            reputation_boost,
+            staked_at,
+        ),
     );
 }
 
@@ -229,7 +241,7 @@ pub fn emit_unstake_requested(
 ) {
     env.events().publish(
         (soroban_sdk::symbol_short!("stk_req"), staker),
-        (amount, unlock_at, requested_at),
+        (EVENT_SCHEMA_VERSION, amount, unlock_at, requested_at),
     );
 }
 
@@ -253,6 +265,7 @@ pub fn emit_stake_withdrawn(
     env.events().publish(
         (soroban_sdk::symbol_short!("stk_wdr"), staker),
         (
+            EVENT_SCHEMA_VERSION,
             amount,
             total_staked,
             reputation_boost_removed,
@@ -278,7 +291,12 @@ pub fn emit_unstaked(
 ) {
     env.events().publish(
         (soroban_sdk::symbol_short!("unstaked"), staker),
-        (amount, reputation_boost_removed, unstaked_at),
+        (
+            EVENT_SCHEMA_VERSION,
+            amount,
+            reputation_boost_removed,
+            unstaked_at,
+        ),
     );
 }
 
@@ -299,7 +317,7 @@ pub fn emit_slashed(
 ) {
     env.events().publish(
         (soroban_sdk::symbol_short!("slashed"), staker),
-        (amount, reason_code, slashed_at),
+        (EVENT_SCHEMA_VERSION, amount, reason_code, slashed_at),
     );
 }
 
@@ -328,6 +346,7 @@ pub fn emit_stake_slashed(
     env.events().publish(
         (soroban_sdk::symbol_short!("stk_sls"), staker),
         (
+            EVENT_SCHEMA_VERSION,
             amount,
             remaining_stake,
             reputation_penalty,
@@ -354,7 +373,7 @@ pub fn emit_reward_applied(
 ) {
     env.events().publish(
         (soroban_sdk::symbol_short!("stk_rwd"), staker),
-        (amount, reputation_delta, applied_at),
+        (EVENT_SCHEMA_VERSION, amount, reputation_delta, applied_at),
     );
 }
 
@@ -375,7 +394,7 @@ pub fn emit_penalty_applied(
 ) {
     env.events().publish(
         (soroban_sdk::symbol_short!("stk_pen"), staker),
-        (amount, reputation_delta, applied_at),
+        (EVENT_SCHEMA_VERSION, amount, reputation_delta, applied_at),
     );
 }
 
@@ -396,7 +415,7 @@ pub fn emit_rewards_distributed(
 ) {
     env.events().publish(
         (soroban_sdk::symbol_short!("stk_dis"), staker),
-        (amount, total_staked, distributed_at),
+        (EVENT_SCHEMA_VERSION, amount, total_staked, distributed_at),
     );
 }
 
@@ -417,7 +436,7 @@ pub fn emit_delegation_created(
 ) {
     env.events().publish(
         (soroban_sdk::symbol_short!("stk_dlg"), delegator),
-        (delegatee, amount, created_at),
+        (EVENT_SCHEMA_VERSION, delegatee, amount, created_at),
     );
 }
 
@@ -438,7 +457,7 @@ pub fn emit_delegation_revoked(
 ) {
     env.events().publish(
         (soroban_sdk::symbol_short!("stk_dlr"), delegator),
-        (delegatee, amount, revoked_at),
+        (EVENT_SCHEMA_VERSION, delegatee, amount, revoked_at),
     );
 }
 
@@ -481,7 +500,7 @@ pub fn subscribe_to_credential_events(
 
     env.events().publish(
         (soroban_sdk::symbol_short!("sub_cred"),),
-        (reputation_contract,),
+        (EVENT_SCHEMA_VERSION, reputation_contract),
     );
 
     Ok(())
@@ -514,7 +533,7 @@ pub fn unsubscribe_from_credential_events(
 
     env.events().publish(
         (soroban_sdk::symbol_short!("uns_cred"),),
-        (reputation_contract,),
+        (EVENT_SCHEMA_VERSION, reputation_contract),
     );
 
     Ok(())
@@ -561,6 +580,10 @@ mod tests {
 
         let events = env.events().all();
         assert_eq!(events.len(), 5);
+        for (_, _, data) in events.iter() {
+            let (schema_version, _): (u32, i32) = data.try_into().unwrap();
+            assert_eq!(schema_version, EVENT_SCHEMA_VERSION);
+        }
     }
 
     #[test]
@@ -579,5 +602,9 @@ mod tests {
 
         let events = env.events().all();
         assert_eq!(events.len(), 7);
+        for (_, _, data) in events.iter() {
+            let (schema_version, _): (u32, soroban_sdk::Val) = data.try_into().unwrap();
+            assert_eq!(schema_version, EVENT_SCHEMA_VERSION);
+        }
     }
 }
