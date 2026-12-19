@@ -10,11 +10,19 @@ HEALTH_URL="${HEALTH_URL:?Set HEALTH_URL to the candidate health endpoint}"
 SMOKE_URL="${SMOKE_URL:-${HEALTH_URL%/health}/info}"
 HEALTH_ATTEMPTS="${HEALTH_ATTEMPTS:-30}"
 HEALTH_INTERVAL="${HEALTH_INTERVAL:-5}"
+DRAIN_SECONDS="${DRAIN_SECONDS:-30}"
+DRAIN_HEALTH_URL="${DRAIN_HEALTH_URL:-${HEALTH_URL%/health}/healthz}"
+DRAIN_SIGNAL_TIMEOUT="${DRAIN_SIGNAL_TIMEOUT:-1}"
 
 if ! [[ "$HEALTH_ATTEMPTS" =~ ^[1-9][0-9]*$ && "$HEALTH_INTERVAL" =~ ^[0-9]+$ ]]; then
   echo 'HEALTH_ATTEMPTS must be positive and HEALTH_INTERVAL must be non-negative' >&2
   exit 2
 fi
+if ! [[ "$DRAIN_SECONDS" =~ ^[0-9]+$ && "$DRAIN_SIGNAL_TIMEOUT" =~ ^[0-9]+$ ]]; then
+  echo 'DRAIN_SECONDS and DRAIN_SIGNAL_TIMEOUT must be non-negative integers' >&2
+  exit 2
+fi
+=======
 command -v flock >/dev/null 2>&1 || { echo 'flock is required to serialize deployments' >&2; exit 2; }
 mkdir -p "$(dirname "$LOCK_FILE")"
 exec 9>"$LOCK_FILE"
@@ -42,6 +50,34 @@ write_active_color() {
   chmod 600 "$temporary"
   mv -f "$temporary" "$COLOR_FILE"
 }
+
+# Ask the candidate to stop accepting new connections, wait for /healthz to
+# report 503 so the load balancer stops routing to it, then give in-flight
+# requests the full drain window before the environment is terminated.
+drain_and_stop_candidate() {
+  local color="$1"
+  local deadline status
+  echo "Draining $color: sending SIGTERM and waiting for /healthz to report 503" >&2
+  "$ROOT_DIR/environment.sh" signal "$color" TERM || true
+  deadline=$((SECONDS + DRAIN_SIGNAL_TIMEOUT))
+  while :; do
+    status="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 1 "$DRAIN_HEALTH_URL" 2>/dev/null || true)"
+    if [[ "$status" == 503 ]]; then
+      echo "$color /healthz reports 503; draining in-flight requests for ${DRAIN_SECONDS}s" >&2
+      break
+    fi
+    if (( SECONDS >= deadline )); then
+      echo "Warning: $color /healthz did not report 503 within ${DRAIN_SIGNAL_TIMEOUT}s (last status: ${status:-none}); continuing drain" >&2
+      break
+    fi
+    sleep 0.1
+  done
+  if (( DRAIN_SECONDS > 0 )); then
+    sleep "$DRAIN_SECONDS"
+  fi
+  "$ROOT_DIR/environment.sh" stop "$color"
+}
+=======
 
 rollback_failed_deployment() {
   local status="$1"
@@ -74,10 +110,11 @@ rollback_failed_deployment() {
     candidate_safe_to_stop=0
   fi
   if [[ "$traffic_restored" == 1 && "$candidate_safe_to_stop" == 1 ]]; then
-    "$ROOT_DIR/environment.sh" stop "$INACTIVE_COLOR" || true
+    drain_and_stop_candidate "$INACTIVE_COLOR" || true
   else
     echo "Leaving candidate $INACTIVE_COLOR running for safe recovery." >&2
   fi
+=======
   return "$status"
 }
 

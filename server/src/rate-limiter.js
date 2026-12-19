@@ -9,6 +9,27 @@ import { logger } from './logger.js';
  * - enterprise: 1200 reads/min, 500 writes/min (max 1200 req/min)
  */
 
+export const RATE_LIMIT_ERROR_CODE = 'RATE_LIMIT_EXCEEDED';
+
+/**
+ * Build the standardized 429 payload for a denied request (#1581).
+ *
+ * `retryAfter` is expressed in whole seconds and is mirrored in the
+ * `Retry-After` header so clients can rely on either.
+ */
+export function buildRateLimitResponse(retryAfter, message) {
+  const seconds = Math.max(1, Math.ceil(Number(retryAfter) || 0));
+  return {
+    status: 429,
+    headers: { 'Retry-After': String(seconds) },
+    body: {
+      error_code: RATE_LIMIT_ERROR_CODE,
+      message: message ?? `Too many requests, try again in ${seconds}s`,
+      retry_after: seconds,
+    },
+  };
+}
+
 export const RATE_LIMIT_TIERS = {
   free: {
     name: 'free',
@@ -289,13 +310,26 @@ export class TieredRateLimiter {
     const endpoint = this.consumeEndpoint(req, pathname);
     if (!endpoint.allowed) {
       this.recordViolation({ req, ip, pathname, scope: 'endpoint', result: endpoint });
-      return { ...endpoint, allowed: false, scope: 'endpoint', ip };
+      return {
+        ...endpoint,
+        allowed: false,
+        scope: 'endpoint',
+        ip,
+        response: buildRateLimitResponse(endpoint.retryAfter),
+      };
     }
 
     const tier = this.consume(req);
     if (!tier.allowed) {
       this.recordViolation({ req, ip, pathname, scope: 'tier', result: tier });
-      return { ...tier, allowed: false, scope: 'tier', ip, endpoint };
+      return {
+        ...tier,
+        allowed: false,
+        scope: 'tier',
+        ip,
+        endpoint,
+        response: buildRateLimitResponse(tier.retryAfter),
+      };
     }
 
     // Surface whichever budget is closer to exhaustion, so the headers a client
@@ -408,6 +442,43 @@ export class TieredRateLimiter {
       remaining,
       resetAt,
       retryAfter,
+    };
+  }
+
+  /**
+   * Send the standardized 429 response for a denied check result (#1581).
+   *
+   * Works with any Express-compatible `res` (setHeader + status + json) and
+   * returns the payload that was written, which is handy for tests.
+   */
+  sendRateLimitResponse(res, result, message) {
+    const payload =
+      result?.response ?? buildRateLimitResponse(result?.retryAfter, message);
+    if (res && typeof res.setHeader === 'function') {
+      for (const [name, value] of Object.entries(payload.headers)) {
+        res.setHeader(name, value);
+      }
+    }
+    if (res && typeof res.status === 'function') {
+      res.status(payload.status);
+      if (typeof res.json === 'function') res.json(payload.body);
+    }
+    return payload;
+  }
+
+  /**
+   * Express middleware wrapper. Denials from either the endpoint budget or the
+   * tier budget are answered with the same JSON schema.
+   */
+  middleware() {
+    return (req, res, next) => {
+      const pathname = (req.path ?? req.url ?? '/').split('?')[0];
+      const result = this.check(req, pathname);
+      if (!result.allowed) {
+        this.sendRateLimitResponse(res, result);
+        return;
+      }
+      next();
     };
   }
 

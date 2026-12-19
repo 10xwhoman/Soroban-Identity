@@ -584,9 +584,25 @@ export function createApp({
       });
     }
 
+    // #1578: /healthz is the load-balancer health probe. During a graceful
+    // drain (canary rollback) it must report 503 immediately so the LB stops
+    // routing new requests to this instance while in-flight requests finish.
+    if (pathname === "/healthz") {
+      const draining = Boolean(config.draining) || Boolean(config.isDraining?.());
+      if (draining) {
+        res.setHeader("Connection", "close");
+        return sendJson(res, 503, {
+          status: "draining",
+          error_code: "INSTANCE_DRAINING",
+          message: "Instance is draining and no longer accepting new requests.",
+        });
+      }
+      return sendJson(res, 200, { status: "ok" });
+    }
+
     // Origin-side DDoS controls run before authentication, body parsing, or RPC work.
     // Health/observability endpoints remain available for load balancers and alerts.
-    if (!isMetricsEndpoint && !["/health", "/ready", "/live"].includes(pathname)) {
+    if (!isMetricsEndpoint && !["/health", "/ready", "/live", "/healthz"].includes(pathname)) {
       const trafficResult = await ddos.check(req);
       if (!trafficResult.allowed) return ddosResponse(res, trafficResult);
     }
@@ -815,7 +831,7 @@ export function createApp({
 
     // Rate limiting check (exempt /info, /health, /metrics, and the
     // embeddable badge endpoint so third-party iframe loads are never blocked)
-    const isExempt = ["/info", "/health", "/ready", "/live", "/metrics"].includes(url.pathname) ||
+    const isExempt = ["/info", "/health", "/ready", "/live", "/healthz", "/metrics"].includes(url.pathname) ||
       pathname === "/badge" || pathname.startsWith("/badge/");
 
     // #1052: replay prevention. Only state-changing methods are checked, and
@@ -935,6 +951,7 @@ export function createApp({
               scope: rateResult.scope,
               limit: rateResult.limit,
               retryAfter: rateResult.retryAfter,
+              retry_after: rateResult.retryAfter,
             },
           );
         }
@@ -972,6 +989,7 @@ export function createApp({
                 }
               : {}),
             limit: rateResult.limit,
+            retry_after: rateResult.retryAfter,
             retryAfter: rateResult.retryAfter,
           },
         );
@@ -3027,6 +3045,7 @@ export function createApp({
           "/tenants",
           "/billing",
           "/health",
+          "/healthz",
           "/ready",
           "/live",
           "/metrics",

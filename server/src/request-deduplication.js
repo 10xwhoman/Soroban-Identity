@@ -43,6 +43,27 @@ export function generateIdempotencyKey(req, body) {
 }
 
 /**
+ * Resolve the authenticated user scope for idempotency key namespacing.
+ * Falls back to a stable anonymous scope when no user identity is present.
+ * @param {Object} req - Node.js request object
+ * @returns {string} - User scope identifier
+ */
+function resolveUserId(req) {
+  const candidate =
+    req.user?.id ??
+    req.auth?.userId ??
+    req.userId ??
+    req.user?.userId ??
+    req.auth?.id;
+
+  if (candidate !== undefined && candidate !== null && String(candidate).length > 0) {
+    return String(candidate);
+  }
+
+  return 'anonymous';
+}
+
+/**
  * Create request deduplication middleware.
  * @param {Object} redisClient - Redis client
  * @param {Object} options - Configuration options
@@ -101,7 +122,8 @@ export function createDeduplicationMiddleware(redisClient, options = {}) {
       req.on('end', async () => {
         try {
           const idempotencyKey = generateIdempotencyKey(req, Buffer.from(body));
-          const cacheKey = `${prefix}${idempotencyKey}`;
+          const userId = resolveUserId(req);
+          const cacheKey = `${prefix}${userId}:${idempotencyKey}`;
           
           req.idempotencyKey = idempotencyKey;
           
@@ -205,13 +227,17 @@ export function createDeduplicationMiddleware(redisClient, options = {}) {
  * Clear deduplication cache for a specific idempotency key.
  * @param {Object} redisClient - Redis client
  * @param {string} idempotencyKey - The idempotency key to clear
+ * @param {string} [userId] - Optional user scope; defaults to the anonymous scope
  * @returns {Promise<boolean>}
  */
-export async function clearDeduplicationCache(redisClient, idempotencyKey) {
+export async function clearDeduplicationCache(redisClient, idempotencyKey, userId) {
   if (!redisClient) return false;
   
   try {
-    const cacheKey = `dedup:${idempotencyKey}`;
+    const scope = userId !== undefined && userId !== null && String(userId).length > 0
+      ? String(userId)
+      : 'anonymous';
+    const cacheKey = `dedup:${scope}:${idempotencyKey}`;
     const result = await redisClient.del(cacheKey);
     return result > 0;
   } catch (err) {
