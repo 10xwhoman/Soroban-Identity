@@ -28,7 +28,8 @@ import {
 } from "./webhooks.js";
 import { startAccessLog } from "./access-log.js";
 import { createDataLoaders } from "./dataloader.js";
-import { executeGraphQL, renderGraphiQLPlayground } from "./graphql.js";
+import { executeApollo, needsWrite } from "./apollo.js";
+import { renderGraphiQLPlayground } from "./graphql.js";
 import {
   resolveApiVersion,
   setVersionHeaders,
@@ -175,7 +176,10 @@ import { DeprecationRegistry, notifyDeprecatedEndpointOwner } from "./deprecatio
 import { DdosProtection, ddosResponse } from "./ddos-protection.js";
 import { TenantRegistry, handleTenantRoutes, resolveTenantId } from "./tenancy/index.js";
 import { openTelemetryHttpMiddleware } from "./tracing/index.js";
-import { EventStore, EventReplayer, createEvent, EventTypes, handleEventSourcingRoutes } from "./events/index.js";
+import {EventStore} from "./events/event-store.js";
+import {EventReplayer} from "./events/event-replay.js";
+import {createEvent,EventTypes} from "./events/event-schema.js";
+import {handleEventSourcingRoutes} from "./events/event-routes.js";
 import { handleMockApiRequest } from "./mock-api.js";
 import { collectHealth, collectReadiness } from "./health.js";
 import {
@@ -183,7 +187,7 @@ import {
   EncryptionSessionStore,
   PayloadEncryptionError,
 } from "./payload-encryption.js";
-import { CacheManager, CACHE_TTL, cacheKey } from "./cache/index.js";
+import { CacheManager } from "./cache/manager.js";
 import { MeteringService, meteringMiddleware, handleBillingRoutes } from "./billing/index.js";
 import { createRequestDeduplication } from "./middleware/dedupe.js";
 import { createDelegationExpiryMiddleware } from "./middleware/delegation-expiry.js";
@@ -1413,7 +1417,7 @@ export function createApp({
               return sendJson(res, 400, { errors: [{ message: "Invalid variables JSON." }] });
             }
             const loaders = createDataLoaders({ config, soroban });
-            const result = await executeGraphQL({
+            const result = await executeApollo({
               query: queryParam,
               variables,
               context: { config, soroban, metrics, webhookService, loaders, req, res },
@@ -1432,13 +1436,13 @@ export function createApp({
             const { query, variables = {}, operationName } = validated.data.body;
 
             // Mutations require credentials:write or admin authorization
-            const isMutation = /^\s*mutation\b/i.test(query);
+            const isMutation = needsWrite(query, operationName);
             if (isMutation) {
               if (!await requireAuth(req, res, config, ["credentials:write"])) return;
             }
 
             const loaders = createDataLoaders({ config, soroban });
-            const result = await executeGraphQL({
+            const result = await executeApollo({
               query,
               variables,
               operationName,
