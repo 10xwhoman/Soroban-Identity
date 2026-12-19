@@ -1,28 +1,4 @@
-import { useState } from "react";
-import IdentityPanel from "./components/IdentityPanel";
-import CredentialsPanel from "./components/CredentialsPanel";
-import Navbar, { type Tab } from "./components/Navbar";
-import { useWallet } from "./hooks/useWallet";
-import { useTheme } from "./hooks/useTheme";
-
-export default function App() {
-  const [tab, setTab] = useState<Tab>("identity");
-  const wallet = useWallet();
-  const { isDark, toggle } = useTheme();
-
-  return (
-    <>
-      <Navbar tab={tab} onTab={setTab} isDark={isDark} onToggleTheme={toggle} wallet={wallet} />
-      <div className="container">
-        <header>
-          <h1>Soroban Identity</h1>
-          <p>Decentralized Identity for a Trustless World</p>
-        </header>
-
-        {tab === "identity" && <IdentityPanel wallet={wallet} />}
-        {tab === "credentials" && <CredentialsPanel wallet={wallet} />}
-      </div>
-    </>
+import {DiscoveryTour, publicIdentityRoute} from "./Discovery";
 import { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { SorobanRpc } from "@stellar/stellar-sdk";
@@ -113,7 +89,6 @@ const SUPPORTED_LOCALES: { code: string; label: string }[] = [
 ];
 
 export enum Tab {
-  Dashboard = "dashboard",
   Identity = "identity",
   Credentials = "credentials",
   IssuerAnalytics = "issuerAnalytics",
@@ -122,6 +97,7 @@ export enum Tab {
   CredentialAnalytics = "credentialAnalytics",
   Dashboard = "dashboard",
   Privacy = "privacy",
+  Admin = "admin",
   ConnectedAccounts = "connectedAccounts",
 }
 
@@ -135,6 +111,7 @@ const TAB_ORDER: Tab[] = [
   Tab.Dashboard,
   Tab.Privacy,
   Tab.ConnectedAccounts,
+  Tab.Admin,
 ];
 
 // #1264: dismissible mobile install banner. Hidden when the app is already
@@ -641,7 +618,7 @@ function AppContent() {
               </span>
             </span>
           )}
-          <TourRestartButton />
+          <DiscoveryTour />
           <VoiceCommandButton voice={voice} />
           <button
             type="button"
@@ -857,39 +834,6 @@ function AppContent() {
           >
             {t(`tabs.${name}`)}
           </button>
-        </div>
-      )}
-
-      <div className="tabs">
-        <button
-          className={`tab ${tab === Tab.Dashboard ? "active" : ""}`}
-          onClick={() => setTab(Tab.Dashboard)}
-        >
-          Dashboard
-        </button>
-        <button
-          className={`tab ${tab === Tab.Identity ? "active" : ""}`}
-          onClick={() => setTab(Tab.Identity)}
-        >
-          {t("tabs.identity")}
-        </button>
-        <button
-          className={`tab ${tab === Tab.Credentials ? "active" : ""}`}
-          onClick={() => setTab(Tab.Credentials)}
-        >
-          {t("tabs.credentials")}
-        </button>
-      </div>
-
-      <ErrorBoundary>
-        {tab === Tab.Dashboard && (
-          <DashboardOverview address={wallet.publicKey} config={networkConfig} />
-        )}
-        {tab === Tab.Identity && <IdentityPanel />}
-        {tab === Tab.Credentials && (
-          <CredentialsPanel verifyId={verifyId} />
-        )}
-      </ErrorBoundary>
         ))}
       </div>
 
@@ -1077,6 +1021,8 @@ function AppContent() {
 }
 
 export default function App() {
+  const route=publicIdentityRoute(window.location.pathname);
+  if(route) return route;
   // #1356: public `/verify/:did` link for third parties.
   const verifyDid = parseVerifyPath(window.location.pathname);
   if (verifyDid) {
@@ -1086,6 +1032,8 @@ export default function App() {
       </Suspense>
     );
   }
+  return <TourProvider><AppContent/><TourOverlayWrapper/></TourProvider>;
+}
 function TourOverlayWrapper() {
   const { status, path, skip, complete } = useTour();
   return (
@@ -1117,9 +1065,3 @@ function TourRestartButton() {
     </button>
   );
 }
-
-export default function App() {
-  return (
-    <TourProvider>
-      <CollaborationProvider
-        webs
