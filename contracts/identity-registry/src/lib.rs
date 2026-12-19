@@ -84,6 +84,8 @@ pub enum ContractError {
     AlreadyApproved = 37,
     /// Issue #1361: no multi-sig deactivation policy is configured for this DID.
     MultiSigNotConfigured = 38,
+    /// Issue #1579: the supplied CID is empty or does not match CIDv1 format.
+    InvalidCid = 40,
 }
 
 /// Version returned by `ping` for deployment health checks.
@@ -3265,6 +3267,60 @@ mod tests {
 
         let record = client.resolve_identity(&did);
         assert_eq!(record.owner, new_owner);
+    }
+
+    /// #1579 BUG-68: `update_identity_metadata` must reject an empty CID and
+    /// leave the previously stored valid CID untouched.
+    #[test]
+    fn test_update_identity_metadata_rejects_empty_cid() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let did = String::from_str(&env, "did:stellar:GOWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNER");
+        let valid_cid = String::from_str(
+            &env,
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        );
+        client.create_identity(&owner, &did, &sample_hash(&env, 1));
+        client.update_identity_metadata(&owner, &did, &valid_cid);
+
+        let empty = String::from_str(&env, "");
+        let result = client.try_update_identity_metadata(&owner, &did, &empty);
+        assert_eq!(result, Err(Ok(ContractError::InvalidCid)));
+
+        // The previously stored valid CID is unchanged.
+        let record = client.resolve_identity(&did);
+        assert_eq!(record.cid, Some(valid_cid));
+    }
+
+    /// #1579 BUG-68: malformed CID strings are rejected with InvalidCid.
+    #[test]
+    fn test_update_identity_metadata_rejects_malformed_cid() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let did = String::from_str(&env, "did:stellar:GOWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNER");
+        let valid_cid = String::from_str(
+            &env,
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        );
+        client.create_identity(&owner, &did, &sample_hash(&env, 1));
+        client.update_identity_metadata(&owner, &did, &valid_cid);
+
+        let malformed = [
+            "not-a-cid",
+            "b",
+            "bafy",
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzd!",
+            "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+        ];
+        for bad in malformed.iter() {
+            let bad_cid = String::from_str(&env, bad);
+            let result = client.try_update_identity_metadata(&owner, &did, &bad_cid);
+            assert_eq!(result, Err(Ok(ContractError::InvalidCid)));
+        }
+
+        // The previously stored valid CID is unchanged after every rejection.
+        let record = client.resolve_identity(&did);
+        assert_eq!(record.cid, Some(valid_cid));
     }
 
     /// #866: an access only extends the TTL once it has dropped below

@@ -21,6 +21,7 @@ import { HorizonIndexer } from './horizon-indexer.js';
 import { IndexerFailoverMonitor, indexerActiveAtBoot } from './indexer-failover.js';
 import { createRpcEventFetcher, replayIfEmpty } from './indexer-replay.js';
 import { IndexerNotificationService } from './notifications/indexer-notification-service.js';
+import { beginDrain, isDraining } from './health.js';
 
 // Load secrets before validation so existing config consumers see the same
 // values as environment-backed deployments. Vault is opt-in and fails closed
@@ -305,9 +306,15 @@ function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
 
-  logger.info({ signal }, 'Shutting down gracefully');
+  // #1578: signal the load balancer to stop routing new traffic immediately.
+  // /healthz starts returning 503 from this point on, so the LB drains this
+  // instance before we terminate it.
+  beginDrain();
+  logger.info({ signal }, 'Shutting down gracefully; drain window started');
 
-  // Stop accepting new requests
+  // Stop accepting new connections but let in-flight requests finish.
+  // We deliberately do NOT call server.closeAllConnections() here: cutting
+  // active sockets mid-response is what caused 502s during canary rollback.
   server.close(async () => {
     try {
       // Stop job processing (#716)
@@ -371,10 +378,11 @@ function shutdown(signal) {
     }
   });
 
-  // Set shutdown timeout to force exit if graceful shutdown takes too long (#722)
+  // #1578: give in-flight requests up to the drain window (default 30s) to
+  // complete before we force-terminate remaining sockets.
   const timeoutMs = config.shutdownTimeoutMs ?? 30000;
   const timer = setTimeout(() => {
-    logger.warn({ timeoutMs }, 'Graceful shutdown timeout exceeded, forcing exit');
+    logger.warn({ timeoutMs }, 'Graceful shutdown drain window exceeded, forcing exit');
     // Destroy all active connections
     for (const socket of connections) {
       socket.destroy();
@@ -382,11 +390,11 @@ function shutdown(signal) {
     process.exit(1);
   }, timeoutMs);
   timer.unref();
-
-  // Don't wait for lingering connections
-  server.closeAllConnections?.();
 }
 
 // Register signal handlers
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
+// #1578: canary rollback / deployment drain signal. Same graceful path as
+// SIGTERM so in-flight requests are not cut off mid-response.
+process.on('SIGUSR2', () => shutdown('SIGUSR2'));

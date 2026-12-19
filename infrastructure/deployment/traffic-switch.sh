@@ -53,8 +53,64 @@ reload_router() {
   fi
 }
 
+# Drain the color we are switching away from so in-flight requests finish
+# before the router stops routing to it. The instance's /healthz endpoint
+# reports 503 once it has received the drain signal, which tells the load
+# balancer to stop sending new traffic while existing connections complete.
+DRAIN_TIMEOUT_SECONDS="${DRAIN_TIMEOUT_SECONDS:-30}"
+DRAIN_POLL_INTERVAL_SECONDS="${DRAIN_POLL_INTERVAL_SECONDS:-0.5}"
+DRAIN_HEALTHZ_TIMEOUT_SECONDS="${DRAIN_HEALTHZ_TIMEOUT_SECONDS:-1}"
+
+healthz_url_for() {
+  local target="$1"
+  if [[ -n "${DRAIN_HEALTHZ_URL_TEMPLATE:-}" ]]; then
+    printf '%s' "${DRAIN_HEALTHZ_URL_TEMPLATE//\{color\}/$target}"
+  else
+    printf 'http://%s:3001/healthz' "$target"
+  fi
+}
+
+healthz_status() {
+  local url="$1" status
+  status="$(curl -sS -o /dev/null -w '%{http_code}' \
+    --max-time "$DRAIN_HEALTHZ_TIMEOUT_SECONDS" "$url" 2>/dev/null || true)"
+  printf '%s' "${status:-000}"
+}
+
+drain_color() {
+  local target="$1" url status deadline
+  url="$(healthz_url_for "$target")"
+  deadline=$(( $(date +%s) + DRAIN_TIMEOUT_SECONDS ))
+
+  # Wait for /healthz to report 503 (drain acknowledged) before proceeding.
+  while :; do
+    status="$(healthz_status "$url")"
+    if [[ "$status" == 503 ]]; then
+      break
+    fi
+    if (( $(date +%s) >= deadline )); then
+      echo "Drain signal not acknowledged by $target ($url returned $status); continuing" >&2
+      return 0
+    fi
+    sleep "$DRAIN_POLL_INTERVAL_SECONDS"
+  done
+
+  # Allow the drain window for in-flight requests to complete gracefully.
+  while :; do
+    status="$(healthz_status "$url")"
+    if [[ "$status" == 000 ]]; then
+      break
+    fi
+    if (( $(date +%s) >= deadline )); then
+      break
+    fi
+    sleep "$DRAIN_POLL_INTERVAL_SECONDS"
+  done
+}
+
 # The Nginx upstream include is separate from router.conf's regional route
 # metadata. Both files are replaced before a graceful reload is requested.
+drain_color "$previous_color"
 write_active_color "$color"
 write_upstream "$color"
 

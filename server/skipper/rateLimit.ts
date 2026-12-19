@@ -140,22 +140,19 @@ export function createRateLimitMiddleware(config: RateLimitConfig) {
     const resetUnix = Math.ceil(resetMs / 1000); // Unix timestamp in seconds
 
     if (limiter.isLimited(req)) {
+      const retryAfter = Math.max(1, Math.ceil((resetMs - Date.now()) / 1000));
+
       res.set({
-        "Retry-After": Math.ceil((resetMs - Date.now()) / 1000).toString(),
+        "Retry-After": retryAfter.toString(),
         "X-RateLimit-Limit": limiter.getMaxRequests().toString(),
         "X-RateLimit-Remaining": "0",
         "X-RateLimit-Reset": resetUnix.toString(),
       });
 
       res.status(429).json({
-        success: false,
-        error: {
-          message: "Too Many Requests",
-          code: "RATE_LIMIT_EXCEEDED",
-          details: {
-            retryAfter: new Date(resetMs).toISOString(),
-          },
-        },
+        error_code: "RATE_LIMIT_EXCEEDED",
+        message: `Too many requests, try again in ${retryAfter}s`,
+        retry_after: retryAfter,
       });
       return;
     }

@@ -78,6 +78,8 @@ pub enum IdentityRegistryError {
     InvalidUpgradeVersion = 31,
     /// The requested DID has been deactivated.
     DidDeactivated = 32,
+    /// The supplied CID is empty or otherwise malformed.
+    InvalidCid = 33,
 }
 
 /// Errors returned by the credential-manager contract.
