@@ -42,12 +42,14 @@ import {
   readRawBody,
   requireAdmin,
   requireAuth,
+  sendError,
   sendFormatted,
   sendJson,
   sendText,
   setCorsHeaders,
   validateContentType,
 } from "./http-utils.js";
+import { ErrorCodes } from "./error-codes.js";
 import { KEY_ID_HEADER, NonceStore, verifySignedRequest } from "./request-signing.js";
 import {
   ENCRYPTION_ENABLED_HEADER,
@@ -229,7 +231,7 @@ const issuerReputation = new IssuerReputationService();
 
 function sendAccountLinksError(res, error) {
   if (!(error instanceof AccountLinksError)) throw error;
-  return sendJson(res, error.status, { error: error.code, message: error.message });
+  return sendError(res, error.status, error.code, error.message);
 }
 
 function contractMetadata(metadata) {
@@ -533,11 +535,7 @@ export function createApp({
         });
         return res.end(req.method === "HEAD" ? undefined : badgeSvg);
       }
-      return sendJson(res, 405, {
-        error: "method_not_allowed",
-        code: "METHOD_NOT_ALLOWED",
-        message: "Badge endpoint only supports GET and HEAD.",
-      });
+      return sendError(res, 405, ErrorCodes.METHOD_NOT_ALLOWED, "Badge endpoint only supports GET and HEAD.");
     }
 
     // CSP and companion security headers (#754). Set before any branch that
@@ -656,7 +654,7 @@ export function createApp({
       if (validateContentType(req, res)) return;
       const body = await readJson(req, config);
       if (body.__payloadTooLarge) {
-        return sendJson(res, 413, { code: "PAYLOAD_TOO_LARGE", message: "Request body exceeds the size limit." });
+        return sendError(res, 413, ErrorCodes.PAYLOAD_TOO_LARGE, "Request body exceeds the size limit.");
       }
       const validated = validateRequest(res, schemas.encryptionSession, { body });
       if (!validated.ok) return;
@@ -670,11 +668,7 @@ export function createApp({
         return sendJson(res, 201, negotiated);
       } catch (err) {
         logger.warn({ error: err.message }, "Session key negotiation failed");
-        return sendJson(res, 400, {
-          error: "key_exchange_failed",
-          code: "KEY_EXCHANGE_FAILED",
-          message: err.message,
-        });
+        return sendError(res, 400, ErrorCodes.KEY_EXCHANGE_FAILED, err.message);
       }
     }
 
@@ -684,19 +678,21 @@ export function createApp({
     if (req.method === "POST" && pathname === "/encryption/rotate") {
       const keyId = req.headers[ENCRYPTION_KEY_ID_HEADER] ?? null;
       if (!keyId) {
-        return sendJson(res, 400, {
-          error: "missing_key_id",
-          code: "MISSING_KEY_ID",
-          message: `Provide the current session key id in the ${ENCRYPTION_KEY_ID_HEADER} header.`,
-        });
+        return sendError(
+          res,
+          400,
+          ErrorCodes.MISSING_KEY_ID,
+          `Provide the current session key id in the ${ENCRYPTION_KEY_ID_HEADER} header.`,
+        );
       }
       const rotated = encryptionKeys.rotate(keyId);
       if (!rotated) {
-        return sendJson(res, 404, {
-          error: "unknown_key_id",
-          code: "UNKNOWN_KEY_ID",
-          message: "The supplied session key id is unknown or has expired.",
-        });
+        return sendError(
+          res,
+          404,
+          ErrorCodes.UNKNOWN_KEY_ID,
+          "The supplied session key id is unknown or has expired.",
+        );
       }
       res.setHeader(ENCRYPTION_KEY_ID_HEADER, rotated.keyId);
       return sendJson(res, 200, {
@@ -719,10 +715,7 @@ export function createApp({
     if (isEncryptionEnabled(config) && req.headers[ENCRYPTION_ENABLED_HEADER]) {
       const { tooLarge, buffer } = await readRawBody(req, config);
       if (tooLarge) {
-        return sendJson(res, 413, {
-          code: "PAYLOAD_TOO_LARGE",
-          message: "Request body exceeds the size limit.",
-        });
+        return sendError(res, 413, ErrorCodes.PAYLOAD_TOO_LARGE, "Request body exceeds the size limit.");
       }
       const decrypted = decryptSensitiveRequestFields({
         headers: req.headers,
@@ -731,11 +724,7 @@ export function createApp({
       });
       if (!decrypted.ok) {
         logger.warn({ code: decrypted.code, route: routeLabel(pathname) }, "Rejected encrypted request");
-        return sendJson(res, decrypted.status, {
-          error: "decryption_failed",
-          code: decrypted.code,
-          message: decrypted.message,
-        });
+        return sendError(res, decrypted.status, decrypted.code, decrypted.message);
       }
       if (decrypted.body !== null) {
         req.rawBody = decrypted.body;
@@ -753,7 +742,13 @@ export function createApp({
           const usage = await apiKeyService.consumeUsage(keyRecord.id);
           if (!usage.allowed) {
             res.setHeader("Retry-After", String(Math.max(1, Math.ceil((usage.resetAt - Date.now()) / 1000))));
-            return sendJson(res, 429, { error: "rate_limit_exceeded", code: "API_KEY_RATE_LIMIT_EXCEEDED", scope: "api_key", keyId: keyRecord.id, limit: usage.rateLimit.maxRequests, remaining: 0, resetAt: usage.resetAt });
+            return sendError(res, 429, ErrorCodes.API_KEY_RATE_LIMIT_EXCEEDED, "API key rate limit exceeded.", {
+              scope: "api_key",
+              keyId: keyRecord.id,
+              limit: usage.rateLimit.maxRequests,
+              remaining: 0,
+              resetAt: usage.resetAt,
+            });
           }
           req.apiKeyId = keyRecord.id;
           req.userTier = keyRecord.tier || 'free';
@@ -790,11 +785,7 @@ export function createApp({
           { code: jwtVerdict.code, route: routeLabel(pathname) },
           "Rejected JWT bearer token",
         );
-        return sendJson(res, 401, {
-          error: "unauthorized",
-          code: jwtVerdict.code,
-          message: jwtVerdict.message,
-        });
+        return sendError(res, 401, jwtVerdict.code, jwtVerdict.message);
       }
       const authVerdict = verifyJwt(bearerToken, {
         secret: config.jwtSecret,
@@ -840,11 +831,12 @@ export function createApp({
           { code: nonceResult.code, route: routeLabel(pathname), tenantId },
           "Rejected replayed request nonce",
         );
-        return sendJson(res, nonceResult.status ?? 409, {
-          error: "nonce_replayed",
-          code: nonceResult.code ?? "SIGNATURE_REPLAYED",
-          message: nonceResult.message ?? "Request nonce has already been used.",
-        });
+        return sendError(
+          res,
+          nonceResult.status ?? 409,
+          nonceResult.code ?? ErrorCodes.SIGNATURE_REPLAYED,
+          nonceResult.message ?? "Request nonce has already been used.",
+        );
       }
       // A fresh server nonce is attached to every accepted response so a
       // client can chain requests without reusing a nonce.
@@ -871,10 +863,7 @@ export function createApp({
         // readJson call reuses these exact bytes.
         const { tooLarge, buffer } = await readRawBody(req, config);
         if (tooLarge) {
-          return sendJson(res, 413, {
-            code: "PAYLOAD_TOO_LARGE",
-            message: "Request body exceeds the size limit.",
-          });
+          return sendError(res, 413, ErrorCodes.PAYLOAD_TOO_LARGE, "Request body exceeds the size limit.");
         }
 
         // An explicit key id lets a caller sign with a key it is not also
@@ -900,11 +889,7 @@ export function createApp({
             { code: verdict.code, keyId: signingKeyId, route: routeLabel(pathname) },
             "Rejected request signature",
           );
-          return sendJson(res, verdict.status, {
-            error: "invalid_signature",
-            code: verdict.code,
-            message: verdict.message,
-          });
+          return sendError(res, verdict.status, verdict.code, verdict.message);
         }
       }
     }
@@ -941,14 +926,17 @@ export function createApp({
         const isClientDenial = rateResult.scope === "ip" || rateResult.scope === "user";
 
         if (isClientDenial) {
-          return sendJson(res, 429, {
-            error: "rate_limit_exceeded",
-            code: "RATE_LIMIT_EXCEEDED",
-            scope: rateResult.scope,
-            message: `Too many requests from this ${rateResult.scope === "ip" ? "IP address" : "account"}. Retry in ${rateResult.retryAfter}s.`,
-            limit: rateResult.limit,
-            retryAfter: rateResult.retryAfter,
-          });
+          return sendError(
+            res,
+            429,
+            ErrorCodes.RATE_LIMIT_EXCEEDED,
+            `Too many requests from this ${rateResult.scope === "ip" ? "IP address" : "account"}. Retry in ${rateResult.retryAfter}s.`,
+            {
+              scope: rateResult.scope,
+              limit: rateResult.limit,
+              retryAfter: rateResult.retryAfter,
+            },
+          );
         }
 
         if (!isEndpointDenial && rateResult.tier === "free") {
@@ -962,28 +950,31 @@ export function createApp({
           ((rateResult.resetAt * 1000) - Date.now()) / 60000
         );
 
-        return sendJson(res, 429, {
-          error: "rate_limit_exceeded",
-          code: "RATE_LIMIT_EXCEEDED",
-          scope: rateResult.scope,
-          message: isEndpointDenial
+        return sendError(
+          res,
+          429,
+          ErrorCodes.RATE_LIMIT_EXCEEDED,
+          isEndpointDenial
             ? `Rate limit exceeded for '${rateResult.rule}' (${rateResult.limit} requests per window). Retry in ${rateResult.retryAfter}s.`
             : rateResult.tier === "free"
               ? `Free tier rate limit exceeded (${rateResult.limit} req/min). Upgrade to Pro (300 req/min) or Enterprise (1200 req/min) for higher limits.`
               : `Rate limit exceeded for tier '${rateResult.tier}' (${rateResult.limit} req/min).`,
-          ...(isEndpointDenial ? { rule: rateResult.rule, windowMinutes } : { tier: rateResult.tier }),
-          ...(!isEndpointDenial && rateResult.tier === "free"
-            ? {
-                upgrade: {
-                  message: "Upgrade to Pro or Enterprise for increased rate limits.",
-                  upgradeUrl: "https://soroban-identity.org/pricing",
-                  availableTiers: ["pro", "enterprise"],
-                },
-              }
-            : {}),
-          limit: rateResult.limit,
-          retryAfter: rateResult.retryAfter,
-        });
+          {
+            scope: rateResult.scope,
+            ...(isEndpointDenial ? { rule: rateResult.rule, windowMinutes } : { tier: rateResult.tier }),
+            ...(!isEndpointDenial && rateResult.tier === "free"
+              ? {
+                  upgrade: {
+                    message: "Upgrade to Pro or Enterprise for increased rate limits.",
+                    upgradeUrl: "https://soroban-identity.org/pricing",
+                    availableTiers: ["pro", "enterprise"],
+                  },
+                }
+              : {}),
+            limit: rateResult.limit,
+            retryAfter: rateResult.retryAfter,
+          },
+        );
       }
     }
 
@@ -1000,13 +991,13 @@ export function createApp({
       ) {
         const existing = await readCredentials(config, { tenantId });
         if (existing.length >= tenantLimits.maxCredentials) {
-          return sendJson(res, 429, {
-            error: "tenant_limit_exceeded",
-            code: "TENANT_LIMIT_EXCEEDED",
-            scope: "credentials",
-            tenantId,
-            message: `Tenant '${tenantId}' has reached its credential limit (${tenantLimits.maxCredentials}).`,
-          });
+          return sendError(
+            res,
+            429,
+            ErrorCodes.TENANT_LIMIT_EXCEEDED,
+            `Tenant '${tenantId}' has reached its credential limit (${tenantLimits.maxCredentials}).`,
+            { scope: "credentials", tenantId },
+          );
         }
       }
       if (
@@ -1016,13 +1007,13 @@ export function createApp({
       ) {
         const issuers = await soroban.getIssuers();
         if (issuers.length >= tenantLimits.maxDids) {
-          return sendJson(res, 429, {
-            error: "tenant_limit_exceeded",
-            code: "TENANT_LIMIT_EXCEEDED",
-            scope: "dids",
-            tenantId,
-            message: `Tenant '${tenantId}' has reached its DID limit (${tenantLimits.maxDids}).`,
-          });
+          return sendError(
+            res,
+            429,
+            ErrorCodes.TENANT_LIMIT_EXCEEDED,
+            `Tenant '${tenantId}' has reached its DID limit (${tenantLimits.maxDids}).`,
+            { scope: "dids", tenantId },
+          );
         }
       }
     }
@@ -1042,15 +1033,18 @@ export function createApp({
       if (quotaResult.overage) res.setHeader("X-Quota-Overage", "true");
 
       if (!quotaResult.allowed) {
-        return sendJson(res, 429, {
-          error: "quota_exceeded",
-          code: "QUOTA_EXCEEDED",
-          scope: quotaResult.scope,
-          tier: quotaResult.tier,
-          message: `${quotaResult.scope === "daily" ? "Daily" : "Monthly"} API quota exceeded for tier '${quotaResult.tier}'.`,
-          daily: quotaResult.daily,
-          monthly: quotaResult.monthly,
-        });
+        return sendError(
+          res,
+          429,
+          ErrorCodes.QUOTA_EXCEEDED,
+          `${quotaResult.scope === "daily" ? "Daily" : "Monthly"} API quota exceeded for tier '${quotaResult.tier}'.`,
+          {
+            scope: quotaResult.scope,
+            tier: quotaResult.tier,
+            daily: quotaResult.daily,
+            monthly: quotaResult.monthly,
+          },
+        );
       }
     }
 
@@ -2689,7 +2683,7 @@ export function createApp({
           if (validateContentType(req, res)) return;
           const body = await readJson(req, config);
           if (body.__payloadTooLarge) {
-            return sendJson(res, 413, { code: "PAYLOAD_TOO_LARGE", message: "Request body exceeds the size limit." });
+            return sendError(res, 413, ErrorCodes.PAYLOAD_TOO_LARGE, "Request body exceeds the size limit.");
           }
           const validated = validateRequest(res, schemas.expiryThresholds, { body });
           if (!validated.ok) return;
@@ -2713,7 +2707,7 @@ export function createApp({
           if (validateContentType(req, res)) return;
           const body = await readJson(req, config);
           if (body.__payloadTooLarge) {
-            return sendJson(res, 413, { code: "PAYLOAD_TOO_LARGE", message: "Request body exceeds the size limit." });
+            return sendError(res, 413, ErrorCodes.PAYLOAD_TOO_LARGE, "Request body exceeds the size limit.");
           }
 
           const validated = validateRequest(res, schemas.createApiKey, { body });
@@ -2813,7 +2807,9 @@ export function createApp({
           if (!await requireAuth(req, res, config, ["admin:write"])) return;
           if (validateContentType(req, res)) return;
           const body = await readJson(req, config);
-          if (!body.issuer || !body.activity) return sendJson(res, 400, { error: "issuer and activity are required" });
+          if (!body.issuer || !body.activity) {
+            return sendError(res, 400, ErrorCodes.VALIDATION_ERROR, "issuer and activity are required");
+          }
           return sendJson(res, 200, await issuerReputation.recordActivity(body.issuer, body.activity, body.count));
         }
 
@@ -2879,7 +2875,7 @@ export function createApp({
             return sendJson(res, 200, { total, limit, offset, entries: page, pagination });
           } catch (err) {
             logger.error({ error: err.message, stack: err.stack }, 'Failed to read audit logs');
-            return sendJson(res, 500, { error: 'audit_log_read_failed', message: err.message });
+            return sendError(res, 500, ErrorCodes.AUDIT_LOG_READ_FAILED, err.message);
           }
         }
 
@@ -2959,7 +2955,7 @@ export function createApp({
             return res.end(csv);
           } catch (err) {
             logger.error({ error: err.message, stack: err.stack }, 'Failed to export audit logs');
-            return sendJson(res, 500, { error: 'audit_log_export_failed', message: err.message });
+            return sendError(res, 500, ErrorCodes.AUDIT_LOG_EXPORT_FAILED, err.message);
           }
         }
 
@@ -2968,19 +2964,21 @@ export function createApp({
         if (req.method === "GET" && pathname === "/encryption/keys") {
           const keyId = req.headers[ENCRYPTION_KEY_ID_HEADER] ?? null;
           if (!keyId) {
-            return sendJson(res, 400, {
-              error: "missing_key_id",
-              code: "MISSING_KEY_ID",
-              message: `Provide the session key id in the ${ENCRYPTION_KEY_ID_HEADER} header.`,
-            });
+            return sendError(
+              res,
+              400,
+              ErrorCodes.MISSING_KEY_ID,
+              `Provide the session key id in the ${ENCRYPTION_KEY_ID_HEADER} header.`,
+            );
           }
           const key = encryptionKeys.describe(keyId);
           if (!key) {
-            return sendJson(res, 404, {
-              error: "unknown_key_id",
-              code: "UNKNOWN_KEY_ID",
-              message: "The supplied session key id is unknown or has expired.",
-            });
+            return sendError(
+              res,
+              404,
+              ErrorCodes.UNKNOWN_KEY_ID,
+              "The supplied session key id is unknown or has expired.",
+            );
           }
           return sendJson(res, 200, key);
         }
@@ -2988,11 +2986,12 @@ export function createApp({
         if (req.method === "DELETE" && pathname === "/encryption/keys") {
           const keyId = req.headers[ENCRYPTION_KEY_ID_HEADER] ?? null;
           if (!keyId) {
-            return sendJson(res, 400, {
-              error: "missing_key_id",
-              code: "MISSING_KEY_ID",
-              message: `Provide the session key id in the ${ENCRYPTION_KEY_ID_HEADER} header.`,
-            });
+            return sendError(
+              res,
+              400,
+              ErrorCodes.MISSING_KEY_ID,
+              `Provide the session key id in the ${ENCRYPTION_KEY_ID_HEADER} header.`,
+            );
           }
           const revoked = encryptionKeys.revoke(keyId);
           if (!revoked) return notFound(res);
@@ -3054,15 +3053,11 @@ export function createApp({
         }
 
         console.log("DEBUG_NOT_FOUND", req.method, pathname);
-        return notFound(res);
+        return sendError(res, 404, ErrorCodes.NOT_FOUND, "Resource not found.");
     };
     return dedupe(req, res, () => requestContextStore.run({ requestId, correlationId, tenantId }, handler), config).catch((error) => {
         if (error instanceof PayloadEncryptionError) {
-          return sendJson(res, error.status, {
-            error: "payload_encryption_error",
-            code: error.code,
-            message: error.message,
-          });
+          return sendError(res, error.status, error.code, error.message);
         }
         if (error.name === "SorobanError" || error.name === "SorobanUnavailableError") {
           const isUnavailable = error.name === "SorobanUnavailableError" || error.category === "rpc_unavailable";
@@ -3072,17 +3067,16 @@ export function createApp({
             message: error.publicMessage || error.message,
             internalDetail: error.internalDetail || error.message 
           }, 'Soroban error occurred');
-          return sendJson(res, statusCode, {
-            error: error.category || "rpc_unavailable",
-            message: error.publicMessage || error.message,
-            ...(soroban?.circuitBreaker ? { circuitBreakerState: soroban.circuitBreaker.state } : {}),
-          });
+          return sendError(
+            res,
+            statusCode,
+            error.category || ErrorCodes.RPC_UNAVAILABLE,
+            error.publicMessage || error.message,
+            soroban?.circuitBreaker ? { circuitBreakerState: soroban.circuitBreaker.state } : undefined,
+          );
         }
         logger.error({ error: error.message, stack: error.stack }, 'Internal server error');
-        return sendFormatted(req, res, 500, {
-          error: "internal_server_error",
-          message: error.message,
-        });
+        return sendError(res, 500, ErrorCodes.INTERNAL_SERVER_ERROR, error.message);
     });
   };
 }

@@ -60,12 +60,24 @@ export function withRequestLogging(handler, log = logger) {
 import pino from 'pino';
 import { requestContextStore } from './request-context.js';
 
+/**
+ * Resolve the canonical correlation ID for the current request.
+ * This is the same value surfaced as `request_id` in API error responses,
+ * so log lines and error payloads can be correlated.
+ */
+export function getTraceId(store = requestContextStore.getStore()) {
+  if (!store) return undefined;
+  return store.traceId ?? store.requestId ?? store.correlationId;
+}
+
 export function getRequestLogFields(store = requestContextStore.getStore()) {
   if (!store) return {};
+  const traceId = getTraceId(store);
+  const requestId = store.requestId ?? store.correlationId ?? traceId;
   return {
-    ...(store.requestId || store.correlationId ? { requestId: store.requestId ?? store.correlationId } : {}),
+    ...(requestId ? { requestId } : {}),
+    ...(traceId ? { traceId } : {}),
     ...(store.correlationId ? { correlationId: store.correlationId } : {}),
-    ...(store.traceId ? { traceId: store.traceId } : {}),
     ...(store.spanId ? { spanId: store.spanId } : {}),
     ...(store.did ? { did: store.did } : {}),
     ...(typeof store.latencyMs === 'number' ? { latencyMs: store.latencyMs } : {}),
@@ -89,10 +101,19 @@ export function extractDid(req) {
  * Latency is computed from the supplied start time (defaults to now).
  */
 export function createRequestLogger(req, { start = Date.now(), bindings = {} } = {}) {
-  const requestId = req?.id ?? req?.requestId ?? req?.headers?.['x-request-id'];
+  const store = requestContextStore.getStore();
+  const traceId = getTraceId(store);
+  const requestId =
+    store?.requestId ??
+    store?.correlationId ??
+    traceId ??
+    req?.id ??
+    req?.requestId ??
+    req?.headers?.['x-request-id'];
   const did = extractDid(req);
   return logger.child({
     ...(requestId ? { requestId } : {}),
+    ...(traceId ? { traceId } : {}),
     ...(did ? { did } : {}),
     ...bindings,
   }).child({
@@ -123,7 +144,8 @@ function createLogger() {
     timestamp: pino.stdTimeFunctions.isoTime,
     base: undefined, // Remove default pid/hostname
     mixin() {
-      // Inject requestId, correlationId (#946), did and latencyMs from the request context
+      // Inject requestId, traceId, correlationId (#946), did and latencyMs from the request context.
+      // traceId is the canonical ID returned as `request_id` in API error responses.
       return getRequestLogFields();
     },
     redact: {

@@ -1,8 +1,132 @@
 import crypto from 'node:crypto';
-import { logger } from './logger.js';
+import { logger, requestContextStore } from './logger.js';
 import { decryptRequestJson, encryptSensitiveFields } from './payload-encryption.js';
 import { getClientAddress, isAdminIpAllowed } from './ip-whitelist.js';
 import { isJwtToken, verifyJwt } from './jwt-auth.js';
+
+/**
+ * Central registry of machine-readable API error codes (#1569).
+ *
+ * Codes are part of the public API contract: they must remain stable across
+ * releases. Never rename or remove a code without a documented deprecation
+ * period — add a new code alongside the old one instead.
+ */
+export const ErrorCodes = Object.freeze({
+  // 400
+  BAD_REQUEST: 'BAD_REQUEST',
+  INVALID_DID: 'INVALID_DID',
+  INVALID_JSON: 'INVALID_JSON',
+  VALIDATION_ERROR: 'VALIDATION_ERROR',
+  // 401
+  UNAUTHORIZED: 'UNAUTHORIZED',
+  INVALID_API_KEY: 'INVALID_API_KEY',
+  JWT_INVALID: 'JWT_INVALID',
+  JWT_EXPIRED: 'JWT_EXPIRED',
+  JWT_NOT_CONFIGURED: 'JWT_NOT_CONFIGURED',
+  // 403
+  FORBIDDEN: 'FORBIDDEN',
+  INSUFFICIENT_SCOPE: 'INSUFFICIENT_SCOPE',
+  ADMIN_IP_NOT_ALLOWED: 'ADMIN_IP_NOT_ALLOWED',
+  // 404
+  NOT_FOUND: 'NOT_FOUND',
+  DID_NOT_FOUND: 'DID_NOT_FOUND',
+  // 406
+  NOT_ACCEPTABLE: 'NOT_ACCEPTABLE',
+  // 409
+  CONFLICT: 'CONFLICT',
+  ATTESTATION_EXPIRED: 'ATTESTATION_EXPIRED',
+  // 413
+  PAYLOAD_TOO_LARGE: 'PAYLOAD_TOO_LARGE',
+  // 415
+  UNSUPPORTED_MEDIA_TYPE: 'UNSUPPORTED_MEDIA_TYPE',
+  // 429
+  RATE_LIMITED: 'RATE_LIMITED',
+  // 5xx
+  INTERNAL_ERROR: 'INTERNAL_ERROR',
+  SERVICE_UNAVAILABLE: 'SERVICE_UNAVAILABLE',
+  ADMIN_IP_ALLOWLIST_NOT_CONFIGURED: 'ADMIN_IP_ALLOWLIST_NOT_CONFIGURED',
+});
+
+/**
+ * Resolve the correlation/trace ID for a request.
+ *
+ * Prefers the ID stored in the async request context (the same value the
+ * logger stamps onto every log line), then falls back to an explicit
+ * `req.id`, the inbound `x-request-id` header, and finally a fresh UUID.
+ *
+ * @param {object|null} req
+ * @returns {string}
+ */
+export function getRequestId(req) {
+  const fromContext = requestContextStore?.getStore?.()?.requestId;
+  if (fromContext) return String(fromContext);
+  if (req?.id) return String(req.id);
+  const headerId = req?.headers?.['x-request-id'];
+  if (headerId) return String(Array.isArray(headerId) ? headerId[0] : headerId);
+  return crypto.randomUUID();
+}
+
+/**
+ * Build the standard error response envelope:
+ * `{ error_code, message, details?, request_id }`.
+ *
+ * Legacy `error` / `code` aliases are included for backwards compatibility
+ * with existing clients; new consumers should read `error_code`.
+ *
+ * @param {number} status - HTTP status code
+ * @param {string} errorCode - Stable machine-readable code from ErrorCodes
+ * @param {string} message - Human-readable description
+ * @param {object} [details] - Optional structured details
+ * @param {object|null} [req] - HTTP request (for request_id resolution)
+ * @returns {object}
+ */
+export function buildErrorBody(status, errorCode, message, details, req = null) {
+  const code = errorCode || defaultErrorCodeForStatus(status);
+  const body = {
+    error_code: code,
+    message: message || defaultMessageForStatus(status),
+    request_id: getRequestId(req),
+    // Backwards-compatible aliases (deprecated).
+    error: code.toLowerCase(),
+    code,
+  };
+  if (details !== undefined && details !== null) {
+    body.details = details;
+  }
+  return body;
+}
+
+function defaultErrorCodeForStatus(status) {
+  switch (status) {
+    case 400: return ErrorCodes.BAD_REQUEST;
+    case 401: return ErrorCodes.UNAUTHORIZED;
+    case 403: return ErrorCodes.FORBIDDEN;
+    case 404: return ErrorCodes.NOT_FOUND;
+    case 406: return ErrorCodes.NOT_ACCEPTABLE;
+    case 409: return ErrorCodes.CONFLICT;
+    case 413: return ErrorCodes.PAYLOAD_TOO_LARGE;
+    case 415: return ErrorCodes.UNSUPPORTED_MEDIA_TYPE;
+    case 429: return ErrorCodes.RATE_LIMITED;
+    case 503: return ErrorCodes.SERVICE_UNAVAILABLE;
+    default: return status >= 500 ? ErrorCodes.INTERNAL_ERROR : ErrorCodes.BAD_REQUEST;
+  }
+}
+
+function defaultMessageForStatus(status) {
+  switch (status) {
+    case 400: return 'Bad request';
+    case 401: return 'Unauthorized';
+    case 403: return 'Forbidden';
+    case 404: return 'Not found';
+    case 406: return 'Not acceptable';
+    case 409: return 'Conflict';
+    case 413: return 'Payload too large';
+    case 415: return 'Unsupported media type';
+    case 429: return 'Too many requests';
+    case 503: return 'Service unavailable';
+    default: return status >= 500 ? 'Internal server error' : 'Request failed';
+  }
+}
 
 /**
  * Constant-time string comparison using crypto.timingSafeEqual.
@@ -35,7 +159,12 @@ export function validateContentType(req, res) {
   if (req.method === "GET" || req.method === "DELETE" || req.method === "OPTIONS") return false;
   const ct = req.headers["content-type"] ?? "";
   if (ct.toLowerCase().startsWith("application/json")) return false;
-  sendFormatted(req, res, 415, { code: "UNSUPPORTED_MEDIA_TYPE", message: "Content-Type must be application/json" });
+  sendFormatted(
+    req,
+    res,
+    415,
+    buildErrorBody(415, ErrorCodes.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json", undefined, req),
+  );
   return true;
 }
 
@@ -372,19 +501,23 @@ export function sendFormatted(req, res, statusCode, body, headers = {}) {
       ...headers,
     });
     res.end(
-      JSON.stringify({
-        error: "not_acceptable",
-        code: "NOT_ACCEPTABLE",
-        message:
+      JSON.stringify(
+        buildErrorBody(
+          406,
+          ErrorCodes.NOT_ACCEPTABLE,
           "Unsupported format requested in Accept header. Supported formats: application/json, application/xml, text/xml, application/yaml, text/yaml",
-        supportedFormats: [
-          "application/json",
-          "application/xml",
-          "text/xml",
-          "application/yaml",
-          "text/yaml",
-        ],
-      }),
+          {
+            supportedFormats: [
+              "application/json",
+              "application/xml",
+              "text/xml",
+              "application/yaml",
+              "text/yaml",
+            ],
+          },
+          req,
+        ),
+      ),
     );
     return;
   }
@@ -420,10 +553,11 @@ export function sendFormatted(req, res, statusCode, body, headers = {}) {
 }
 
 export function notFound(res, req = null) {
+  const body = buildErrorBody(404, ErrorCodes.NOT_FOUND, "Resource not found", undefined, req);
   if (req) {
-    return sendFormatted(req, res, 404, { error: "not_found" });
+    return sendFormatted(req, res, 404, body);
   }
-  sendJson(res, 404, { error: "not_found" });
+  sendJson(res, 404, body);
 }
 
 /**
@@ -438,13 +572,8 @@ export function notFound(res, req = null) {
  * @param {string} [code="BAD_REQUEST"] - Machine-readable error code
  * @param {object} [extra={}] - Additional fields to include in the body
  */
-export function badRequest(req, res, message, code = "BAD_REQUEST", extra = {}) {
-  const body = {
-    error: "bad_request",
-    code,
-    message,
-    ...extra,
-  };
+export function badRequest(req, res, message, code = ErrorCodes.BAD_REQUEST, extra = {}) {
+  const body = buildErrorBody(400, code, message, extra, req);
   if (req) {
     return sendFormatted(req, res, 400, body);
   }
@@ -463,7 +592,7 @@ export function badDid(req, res, did, detail) {
   const message = detail
     ? `Invalid DID: ${detail}`
     : "Invalid DID: expected a string in the form did:<method>:<identifier>";
-  return badRequest(req, res, message, "INVALID_DID", {
+  return badRequest(req, res, message, ErrorCodes.INVALID_DID, {
     did: typeof did === "string" ? did : undefined,
   });
 }
@@ -490,17 +619,31 @@ export async function requireAuth(req, res, config, requiredScopes = []) {
   if (isAdminRequest && !isAdminIpAllowed(req, config)) {
     const allowlist = config.adminIpAllowlist ?? [];
     if (allowlist.length === 0 && config.adminIpAllowlistRequired === true) {
-      sendFormatted(req, res, 503, {
-        error: "admin_ip_allowlist_not_configured",
-        code: "ADMIN_IP_ALLOWLIST_NOT_CONFIGURED",
-        message: "Admin access is disabled until ADMIN_IP_ALLOWLIST is configured",
-      });
+      sendFormatted(
+        req,
+        res,
+        503,
+        buildErrorBody(
+          503,
+          ErrorCodes.ADMIN_IP_ALLOWLIST_NOT_CONFIGURED,
+          "Admin access is disabled until ADMIN_IP_ALLOWLIST is configured",
+          undefined,
+          req,
+        ),
+      );
     } else {
-      sendFormatted(req, res, 403, {
-        error: "admin_ip_not_allowed",
-        code: "ADMIN_IP_NOT_ALLOWED",
-        message: "This client address is not permitted to access admin endpoints",
-      });
+      sendFormatted(
+        req,
+        res,
+        403,
+        buildErrorBody(
+          403,
+          ErrorCodes.ADMIN_IP_NOT_ALLOWED,
+          "This client address is not permitted to access admin endpoints",
+          undefined,
+          req,
+        ),
+      );
     }
     logger.warn(
       { clientIp: getClientAddress(req, config.trustProxy === true), pathname },
@@ -514,11 +657,12 @@ export async function requireAuth(req, res, config, requiredScopes = []) {
     req.headers.authorization?.replace(/^Bearer\s+/i, "");
     
   if (!token) {
-    sendFormatted(req, res, 401, { 
-      error: "unauthorized",
-      code: "UNAUTHORIZED",
-      message: "Missing API key"
-    });
+    sendFormatted(
+      req,
+      res,
+      401,
+      buildErrorBody(401, ErrorCodes.UNAUTHORIZED, "Missing API key", undefined, req),
+    );
     return false;
   }
 
@@ -534,9 +678,8 @@ export async function requireAuth(req, res, config, requiredScopes = []) {
       clockSkewSeconds: config.jwtClockSkewSeconds ?? 30,
     });
     if (!verdict.ok) {
-      sendJson(res, verdict.code === 'JWT_NOT_CONFIGURED' ? 503 : 401, {
-        error: 'unauthorized', code: verdict.code, message: verdict.message,
-      });
+      const status = verdict.code === 'JWT_NOT_CONFIGURED' ? 503 : 401;
+      sendJson(res, status, buildErrorBody(status, verdict.code, verdict.message, undefined, req));
       return false;
     }
     req.userId = verdict.auth.subject;
@@ -549,7 +692,17 @@ export async function requireAuth(req, res, config, requiredScopes = []) {
       const hasAllScopes = requiredScopes.every((required) => hasWildcard || req.apiKeyScopes.includes(required));
       if (!hasAllScopes) {
         const missingScopes = requiredScopes.filter((scope) => !req.apiKeyScopes.includes(scope));
-        sendJson(res, 403, { error: 'forbidden', code: 'INSUFFICIENT_SCOPE', requiredScopes, missingScopes });
+        sendJson(
+          res,
+          403,
+          buildErrorBody(
+            403,
+            ErrorCodes.INSUFFICIENT_SCOPE,
+            "API key does not have required permissions",
+            { requiredScopes, missingScopes },
+            req,
+          ),
+        );
         return false;
       }
     }
@@ -573,13 +726,17 @@ export async function requireAuth(req, res, config, requiredScopes = []) {
         
         if (!hasAllScopes) {
           const missingScopes = requiredScopes.filter(s => !req.apiKeyScopes.includes(s));
-          sendJson(res, 403, { 
-            error: "forbidden",
-            code: "INSUFFICIENT_SCOPE",
-            message: "API key does not have required permissions",
-            requiredScopes,
-            missingScopes
-          });
+          sendJson(
+            res,
+            403,
+            buildErrorBody(
+              403,
+              ErrorCodes.INSUFFICIENT_SCOPE,
+              "API key does not have required permissions",
+              { requiredScopes, missingScopes },
+              req,
+            ),
+          );
           return false;
         }
       }
@@ -606,13 +763,17 @@ export async function requireAuth(req, res, config, requiredScopes = []) {
 
         if (!hasAllScopes) {
           const missingScopes = requiredScopes.filter((s) => !req.apiKeyScopes.includes(s));
-          sendJson(res, 403, {
-            error: "forbidden",
-            code: "INSUFFICIENT_SCOPE",
-            message: "OAuth token does not have required permissions",
-            requiredScopes,
-            missingScopes
-          });
+          sendJson(
+            res,
+            403,
+            buildErrorBody(
+              403,
+              ErrorCodes.INSUFFICIENT_SCOPE,
+              "OAuth token does not have required permissions",
+              { requiredScopes, missingScopes },
+              req,
+            ),
+          );
           return false;
         }
       }
@@ -621,11 +782,17 @@ export async function requireAuth(req, res, config, requiredScopes = []) {
   }
 
   if (!config.adminApiKey) {
-    sendJson(res, 503, { 
-      error: "admin_api_key_not_configured",
-      code: "SERVICE_UNAVAILABLE",
-      message: "API key authentication is not configured"
-    });
+    sendJson(
+      res,
+      503,
+      buildErrorBody(
+        503,
+        ErrorCodes.SERVICE_UNAVAILABLE,
+        "API key authentication is not configured",
+        undefined,
+        req,
+      ),
+    );
     return false;
   }
   
@@ -651,11 +818,12 @@ export async function requireAuth(req, res, config, requiredScopes = []) {
   
   // Constant-time API key comparison to prevent timing side-channel attacks.
   if (!timingSafeCompare(keyPart, config.adminApiKey)) {
-    sendFormatted(req, res, 401, { 
-      error: "unauthorized",
-      code: "UNAUTHORIZED",
-      message: "Invalid API key"
-    });
+    sendFormatted(
+      req,
+      res,
+      401,
+      buildErrorBody(401, ErrorCodes.UNAUTHORIZED, "Invalid API key", undefined, req),
+    );
     return false;
   }
   
@@ -674,13 +842,18 @@ export async function requireAuth(req, res, config, requiredScopes = []) {
     
     if (!hasAllScopes) {
       const missingScopes = requiredScopes.filter(s => !keyScopes.includes(s));
-      sendFormatted(req, res, 403, { 
-        error: "forbidden",
-        code: "INSUFFICIENT_SCOPE",
-        message: "API key does not have required permissions",
-        requiredScopes,
-        missingScopes
-      });
+      sendFormatted(
+        req,
+        res,
+        403,
+        buildErrorBody(
+          403,
+          ErrorCodes.INSUFFICIENT_SCOPE,
+          "API key does not have required permissions",
+          { requiredScopes, missingScopes },
+          req,
+        ),
+      );
       return false;
     }
   }

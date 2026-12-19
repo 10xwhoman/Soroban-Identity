@@ -1,11 +1,4 @@
-import { Component, type ErrorInfo, type ReactNode } from "react";
-
-interface Props {
-  children: ReactNode;
-}
-
-interface State {
-import React, { Component, ReactNode } from "react";
+import React, { Component, type ErrorInfo, type ReactNode } from "react";
 
 interface Props {
   children: ReactNode;
@@ -35,41 +28,43 @@ interface State {
   error: Error | null;
 }
 
+/**
+ * Known API error codes mapped to user-friendly messages.
+ * Mirrors the backend error-code enum; unknown codes fall back to the
+ * server-provided message (or a generic message).
+ */
+const ERROR_CODE_MESSAGES: Record<string, string> = {
+  DID_NOT_FOUND: "We could not find that DID. Check the identifier and try again.",
+  ATTESTATION_EXPIRED: "This attestation has expired. Please request a new one.",
+  ATTESTATION_NOT_FOUND: "We could not find that attestation.",
+  INVALID_REQUEST: "Some of the submitted information is invalid. Please review and try again.",
+  UNAUTHORIZED: "You are not authorized to perform this action. Please sign in again.",
+  FORBIDDEN: "You do not have permission to access this resource.",
+  NOT_FOUND: "The requested resource could not be found.",
+  RATE_LIMITED: "Too many requests. Please wait a moment and try again.",
+  INTERNAL_ERROR: "Something went wrong on our side. Please try again later.",
+};
+
+interface ApiErrorLike {
+  error_code?: string;
+  message?: string;
+  request_id?: string;
+}
+
+function getApiErrorInfo(error: Error | null): ApiErrorLike | null {
+  if (!error) return null;
+  const candidate = error as Error & Partial<ApiErrorLike>;
+  if (candidate.error_code || candidate.request_id) {
+    return {
+      error_code: candidate.error_code,
+      message: candidate.message,
+      request_id: candidate.request_id,
+    };
+  }
+  return null;
+}
+
 export default class ErrorBoundary extends Component<Props, State> {
-  state: State = { error: null };
-
-  static getDerivedStateFromError(error: Error): State {
-    return { error };
-  }
-
-  componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error("Uncaught render error:", error, info.componentStack);
-  }
-
-  reset = () => this.setState({ error: null });
-
-  render() {
-    const { error } = this.state;
-    if (!error) return this.props.children;
-
-    return (
-      <div className="container">
-        <div className="card" role="alert">
-          <h2>Something went wrong</h2>
-          <p style={{ color: "var(--text-muted)", marginBottom: "1rem" }}>
-            The app hit an unexpected error. You can try again or reload the page.
-          </p>
-          <details style={{ marginBottom: "1rem" }}>
-            <summary>Error details</summary>
-            <pre className="result">{error.message}{error.stack ? `\n\n${error.stack}` : ""}</pre>
-          </details>
-          <div style={{ display: "flex", gap: "0.5rem" }}>
-            <button onClick={this.reset}>Try again</button>
-            <button onClick={() => window.location.reload()}>Reload page</button>
-          </div>
-        </div>
-      </div>
-    );
   constructor(props: Props) {
     super(props);
     this.state = { hasError: false, error: null };
@@ -79,7 +74,7 @@ export default class ErrorBoundary extends Component<Props, State> {
     return { hasError: true, error };
   }
 
-  componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
+  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error("Error caught by boundary:", error, errorInfo);
   }
 
@@ -111,6 +106,12 @@ export default class ErrorBoundary extends Component<Props, State> {
 
   render() {
     if (this.state.hasError) {
+      const apiError = getApiErrorInfo(this.state.error);
+      const friendlyMessage =
+        (apiError?.error_code && ERROR_CODE_MESSAGES[apiError.error_code]) ||
+        apiError?.message ||
+        "We could not render this part of the application. Try again, or refresh the page if the problem continues.";
+
       return (
         <div
           style={{
@@ -138,8 +139,13 @@ export default class ErrorBoundary extends Component<Props, State> {
               Oops! Something went wrong
             </h1>
             <p style={{ marginBottom: "1rem", fontSize: "0.95rem" }}>
-              We could not render this part of the application. Try again, or refresh the page if the problem continues.
+              {friendlyMessage}
             </p>
+            {apiError?.request_id && (
+              <p style={{ marginBottom: "1rem", fontSize: "0.8rem", color: "var(--text-muted, #666)" }}>
+                Reference ID: <code>{apiError.request_id}</code>
+              </p>
+            )}
             {this.state.error?.message && (
               <details style={{ marginBottom: "1rem", textAlign: "left" }}>
                 <summary style={{ cursor: "pointer" }}>Error details</summary>
