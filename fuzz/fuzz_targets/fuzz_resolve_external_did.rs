@@ -7,7 +7,7 @@
 use arbitrary::Arbitrary;
 use did_bridge::{DidBridge, DidBridgeClient};
 use soroban_sdk::{
-    testutils::Address as _,
+    testutils::Address as _, xdr::ToXdr,
     Bytes, BytesN, Env, String, Vec as SorobanVec,
 };
 
@@ -64,18 +64,15 @@ libfuzzer_sys::fuzz_target!(|input: ResolveInput| {
     let _ = client.try_set_chain(&admin, &chain_id, &name, &true);
 
     let method = method_name(&env, input.method_selector);
-    let _ = client.try_register_did_method(&admin, &method, &true);
-
-    if input.register_custom_resolver {
-        let custom = method_name(&env, input.method_selector.wrapping_add(3));
-        let _ = client.try_register_custom_resolver(&admin, &custom, &resolver);
-    }
+    // The bridge no longer exposes method/resolver registration; keep the
+    // selectors consumed so existing corpora stay meaningful.
+    let _ = (&method, &resolver, input.register_custom_resolver);
 
     let did = ascii(&env, &input.did);
     let document = Bytes::from_slice(&env, &input.document[..input.document.len().min(128)]);
     if input.publish_matching_root {
         let mut leaf_data = did.clone().to_xdr(&env);
-        leaf_data.append(&document.to_xdr(&env));
+        leaf_data.append(&document.clone().to_xdr(&env));
         let leaf: BytesN<32> = env.crypto().sha256(&leaf_data).into();
         let _ = client.try_publish_state_root(&oracle, &chain_id, &leaf, &50_000u64);
     } else {

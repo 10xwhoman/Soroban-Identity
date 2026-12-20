@@ -38,7 +38,6 @@ const MAX_PRESENTATION_PROOF_SIZE: u32 = 512;
 const MAX_CHALLENGE_SIZE: u32 = 128;
 const MAX_TEMPLATE_FIELDS: u32 = 50;
 const MAX_TEMPLATE_NAME: u32 = 64;
-=======
 
 /// Supported proof schemes for selective disclosure.
 #[contracttype]

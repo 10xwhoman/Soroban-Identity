@@ -8,7 +8,6 @@ use soroban_sdk::{
 use soroban_sdk::xdr::ToXdr;
 
 pub mod recovery;
-pub mod resolver;
 pub mod did_resolver;
 
 pub use did_resolver::{DidMethod, ResolvedDid};
@@ -91,6 +90,14 @@ pub enum ContractError {
     InvalidServiceUrl = 41,
     /// Issue #1579: the supplied CID is empty or does not match CIDv1 format.
     InvalidCid = 42,
+    InsufficientGuardianApprovals = 43,
+    SignerRotationNotAuthorized = 44,
+    NoPendingSignerRotation = 45,
+    SignerRotationTimelockActive = 46,
+    /// Issue #1558: the DID is frozen by the contract owner pending investigation.
+    Frozen = 47,
+    /// Issue #1558: `unfreeze_identity` was called on a DID that is not frozen.
+    NotFrozen = 48,
 }
 
 /// Version returned by `ping` for deployment health checks.
@@ -109,6 +116,9 @@ const DID_COUNT: Symbol = symbol_short!("DIDCNT");
 const TOTAL_DIDS: Symbol = symbol_short!("TOTDIDS");
 const DID_INDEX: Symbol = symbol_short!("DIDIDX");
 const PAUSED: Symbol = symbol_short!("PAUSED");
+/// Issue #1558: per-DID freeze flag, kept in persistent storage so it
+/// survives contract upgrades.
+const FROZEN: Symbol = symbol_short!("FROZEN");
 /// Stored schema version, bumped by the admin-only `upgrade` entrypoint.
 const SCHEMA_VERSION: Symbol = symbol_short!("SCHEMAV");
 
@@ -521,6 +531,7 @@ impl IdentityRegistry {
     /// an endpoint with the same `id` is already present.
     pub fn add_service(env: Env, controller: Address, service: ServiceEndpoint) -> Result<(), ContractError> {
         controller.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         Self::require_not_paused(&env)?;
         let storage = env.storage().persistent();
         let key = Self::did_key(&env, &controller);
@@ -547,6 +558,7 @@ impl IdentityRegistry {
 
     pub fn update_did(env: Env, controller: Address, metadata: Map<String, String>) -> Result<(), ContractError> {
         controller.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         Self::require_not_paused(&env)?;
         if metadata.is_empty() {
             return Err(ContractError::EmptyMetadata);
@@ -659,7 +671,7 @@ impl IdentityRegistry {
         // Phase 2: Apply updates for entries that passed validation
         for (i, (controller, metadata)) in entries.iter().enumerate() {
             // Check if validation passed for this entry
-            let validation_passed = validation_results.get(i).unwrap_or(Err(ContractError::DidNotFound));
+            let validation_passed = validation_results.get(i as u32).unwrap_or(Err(ContractError::DidNotFound));
             
             if validation_passed.is_err() {
                 // Validation failed, record the error and skip update
@@ -706,6 +718,7 @@ impl IdentityRegistry {
     /// repeated calls are rejected rather than double-decrementing [`DID_COUNT`].
     pub fn deactivate_did(env: Env, controller: Address) -> Result<(), ContractError> {
         controller.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         Self::require_not_paused(&env)?;
         // Issue #1361: DIDs with a multi-sig policy cannot be deactivated by
         // the controller alone.
@@ -922,6 +935,12 @@ impl IdentityRegistry {
         // Read once and extend the TTL only on a hit, instead of has() + get().
         let doc: DidDocument = env.storage().persistent().get(&key).ok_or(ContractError::DidNotFound)?;
         env.storage().persistent().extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        if Self::frozen(&env, &controller) {
+            // Issue #1558: a frozen DID stays resolvable but reports inactive.
+            let mut doc = doc;
+            doc.active = false;
+            return Ok(doc);
+        }
         if !doc.active {
             return Err(ContractError::DidDeactivated);
         }
@@ -938,6 +957,7 @@ impl IdentityRegistry {
             .persistent()
             .get(&key)
             .ok_or(ContractError::DidNotFound)?;
+        Self::require_not_frozen(&env, &controller)?;
         if !doc.active {
             return Err(ContractError::DidDeactivated);
         }
@@ -1155,7 +1175,55 @@ impl IdentityRegistry {
         did_resolver::get_methods(&env)
     }
 
+    // ── Identity freeze (#1558) ──────────────────────────────────────────────
+
+    /// Freezes `controller`'s DID pending investigation. Owner (admin) only.
+    /// A frozen DID cannot be updated, deactivated, delegated or recovered,
+    /// and `has_active_did` / `require_active_did` treat it as inactive, so
+    /// dependent contracts refuse to issue, receive or verify attestations.
+    pub fn freeze_identity(env: Env, controller: Address) -> Result<(), ContractError> {
+        let admin: Address = env.storage().instance().get(&ADMIN).ok_or(ContractError::NotInitialized)?;
+        admin.require_auth();
+        if !env.storage().persistent().has(&Self::did_key(&env, &controller)) {
+            return Err(ContractError::DidNotFound);
+        }
+        if Self::frozen(&env, &controller) {
+            return Err(ContractError::AlreadyFrozen);
+        }
+        let key = (FROZEN, controller.clone());
+        env.storage().persistent().set(&key, &true);
+        env.storage().persistent().extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        env.events().publish(
+            (IDENTITY, symbol_short!("frozen")),
+            (EVENT_VERSION, controller, admin, env.ledger().timestamp()),
+        );
+        Ok(())
+    }
+
+    /// Lifts a freeze placed by [`Self::freeze_identity`]. Owner (admin) only.
+    pub fn unfreeze_identity(env: Env, controller: Address) -> Result<(), ContractError> {
+        let admin: Address = env.storage().instance().get(&ADMIN).ok_or(ContractError::NotInitialized)?;
+        admin.require_auth();
+        if !Self::frozen(&env, &controller) {
+            return Err(ContractError::NotFrozen);
+        }
+        env.storage().persistent().remove(&(FROZEN, controller.clone()));
+        env.events().publish(
+            (IDENTITY, symbol_short!("unfrozen")),
+            (EVENT_VERSION, controller, admin, env.ledger().timestamp()),
+        );
+        Ok(())
+    }
+
+    /// Returns `true` if `controller`'s DID is currently frozen.
+    pub fn is_frozen(env: Env, controller: Address) -> bool {
+        Self::frozen(&env, &controller)
+    }
+
     pub fn has_active_did(env: Env, controller: Address) -> bool {
+        if Self::frozen(&env, &controller) {
+            return false;
+        }
         let key = Self::did_key(&env, &controller);
         match env.storage().persistent().get::<_, DidDocument>(&key) {
             Some(doc) => {
@@ -1260,6 +1328,7 @@ impl IdentityRegistry {
         recovery_addr: Address,
     ) -> Result<(), ContractError> {
         controller.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         Self::require_not_paused(&env)?;
         let key = Self::did_key(&env, &controller);
         if !env.storage().persistent().has(&key) {
@@ -1282,6 +1351,7 @@ impl IdentityRegistry {
         new_controller: Address,
     ) -> Result<(), ContractError> {
         recovery_addr.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         Self::require_not_paused(&env)?;
         recovery::initiate(&env, &recovery_addr, &controller, &new_controller)
     }
@@ -1336,77 +1406,10 @@ impl IdentityRegistry {
         recovery::get_pending(&env, &controller)
     }
 
-    // ── Universal DID resolver (#1120) ────────────────────────────────────────
-
-    /// Resolves any supported DID string (`did:stellar:`, `did:ethr:`, `did:web:`)
-    /// to a validated [`resolver::ResolvedDid`], consulting the resolution cache
-    /// first and falling back through the configured chain on failure.
-    ///
-    /// # Errors
-    /// Returns [`ContractError::InvalidDid`] if the DID string is malformed,
-    /// [`ContractError::UnknownDidMethod`] if no resolver (built-in or plugin)
-    /// handles the method, [`ContractError::InvalidDidDocument`] if the resolved
-    /// document fails validation, or [`ContractError::DidNotFound`] if every
-    /// resolver in the fallback chain fails.
-    pub fn resolve_did_universal(env: Env, did: String) -> Result<resolver::ResolvedDid, ContractError> {
-        if did.len() == 0 {
-            return Err(ContractError::InvalidDid);
-        }
-        // `resolver::resolve_universal` returns `Result` and never panics on an
-        // unknown DID; propagate the error to the caller instead of trapping.
-        resolver::resolve_universal(&env, &did)
-    }
-
-    /// Registers a custom resolver plugin for `method` (e.g. `"did:key"`).
-    /// Admin-only. Re-registering an existing method overwrites its handler.
-    pub fn register_resolver_plugin(
-        env: Env,
-        admin: Address,
-        method: String,
-        handler: Address,
-    ) -> Result<(), ContractError> {
-        admin.require_auth();
-        Self::require_admin(&env, &admin)?;
-        Self::require_not_paused(&env)?;
-        if method.len() == 0 {
-            return Err(ContractError::InvalidDid);
-        }
-        resolver::register_plugin(&env, &method, &handler)
-    }
-
-    /// Sets the ordered fallback chain of method names tried when the primary
-    /// resolution fails. Admin-only. An empty chain disables fallback.
-    pub fn set_fallback_chain(env: Env, admin: Address, chain: Vec<String>) -> Result<(), ContractError> {
-        admin.require_auth();
-        Self::require_admin(&env, &admin)?;
-        Self::require_not_paused(&env)?;
-        if chain.is_empty() {
-            return Err(ContractError::InvalidFallbackChain);
-        }
-        resolver::set_fallback_chain(&env, &chain)
-    }
-
-    /// Returns the cached resolution for `did`, or [`ContractError::CacheMiss`]
-    /// if it is absent or expired.
-    pub fn get_cached_did(env: Env, did: String) -> Result<resolver::ResolvedDid, ContractError> {
-        if did.len() == 0 {
-            return Err(ContractError::InvalidDid);
-        }
-        resolver::get_cached(&env, &did)
-    }
-
-    /// Validates a DID document against the required-field rules. Returns
-    /// [`ContractError::InvalidDidDocument`] when the document is malformed.
-    pub fn validate_did_document(env: Env, doc: resolver::ResolvedDid) -> Result<(), ContractError> {
-        if doc.did.len() == 0 {
-            return Err(ContractError::InvalidDidDocument);
-        }
-        resolver::validate_document(&env, &doc)
-    }
-
     // ── Service endpoints ─────────────────────────────────────────────────────
     pub fn remove_service(env: Env, controller: Address, service_id: String) -> Result<(), ContractError> {
         controller.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         Self::require_not_paused(&env)?;
         if service_id.len() == 0 {
             return Err(ContractError::InvalidDid);
@@ -1455,6 +1458,7 @@ impl IdentityRegistry {
         scope: String,
         expiry_ledger: u32,
     ) -> Result<(), ContractError> {
+        Self::require_not_frozen(&env, &controller)?;
         controller.require_auth();
         Self::require_not_paused(&env)?;
         let did_key = Self::did_key(&env, &controller);
@@ -1525,6 +1529,7 @@ impl IdentityRegistry {
         delegate_key: Address,
     ) -> Result<(), ContractError> {
         controller.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         let scopes_key = (DELEGATION_CHILDREN, controller.clone(), delegate_key.clone());
         let scopes: Vec<String> = env.storage().persistent().get(&scopes_key).unwrap_or_else(|| Vec::new(&env));
         if scopes.is_empty() { return Err(ContractError::DidNotFound); }
@@ -1559,6 +1564,17 @@ impl IdentityRegistry {
     fn require_admin(env: &Env, admin: &Address) -> Result<(), ContractError> {
         let stored: Address = env.storage().instance().get(&ADMIN).ok_or(ContractError::NotInitialized)?;
         if stored != *admin { return Err(ContractError::Unauthorized); }
+        Ok(())
+    }
+
+    fn frozen(env: &Env, controller: &Address) -> bool {
+        env.storage().persistent().get(&(FROZEN, controller.clone())).unwrap_or(false)
+    }
+
+    fn require_not_frozen(env: &Env, controller: &Address) -> Result<(), ContractError> {
+        if Self::frozen(env, controller) {
+            return Err(ContractError::Frozen);
+        }
         Ok(())
     }
 
@@ -3050,6 +3066,29 @@ mod tests {
             client.try_deactivate_did(&user),
             Err(Ok(ContractError::DidNotFound))
         );
+    }
+
+    /// #1558: freeze → operation attempt → unfreeze flow.
+    #[test]
+    fn test_freeze_blocks_operations_until_unfrozen() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+        let mut md = Map::new(&env);
+        md.set(String::from_str(&env, "k"), String::from_str(&env, "v"));
+        client.create_did(&user, &md);
+
+        client.freeze_identity(&user);
+        assert!(client.is_frozen(&user));
+        assert!(!client.has_active_did(&user));
+        assert_eq!(client.try_update_did(&user, &md), Err(Ok(ContractError::Frozen)));
+        assert_eq!(client.try_deactivate_did(&user), Err(Ok(ContractError::Frozen)));
+        assert_eq!(client.try_require_active_did(&user), Err(Ok(ContractError::Frozen)));
+
+        client.unfreeze_identity(&user);
+        assert!(!client.is_frozen(&user));
+        assert!(client.has_active_did(&user));
+        client.update_did(&user, &md);
+        assert_eq!(client.try_unfreeze_identity(&user), Err(Ok(ContractError::NotFrozen)));
     }
 
     /// #1573 BUG-62: a second `freeze_identity` call on an already-frozen DID

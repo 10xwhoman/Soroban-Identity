@@ -157,6 +157,7 @@ import { cursorPage, offsetMeta, offsetPage, pageNumberMeta } from "./routes/pag
 import { handleEventsRequest } from "./sse.js";
 import { handleLongPollRequest } from "./long-poll.js";
 import { logger } from "./logger.js";
+import { handleGdprDeletion } from "./gdpr-deletion.js";
 import { AnalyticsService, detectCountry } from "./analytics.js";
 import { createRateLimiter } from "./middleware/ratelimit.js";
 import { createIdempotencyMiddleware } from "./middleware/idempotency.js";
@@ -685,6 +686,9 @@ export function createApp({
 
     // Identity and attestation REST endpoints (#1273–#1276). Dispatched
     // before the legacy DID routes so /identity/* is owned by the router.
+    // GDPR personal-data deletion (#1560). Off-chain only.
+    if (await handleGdprDeletion(req, res, { pathname, config, db: dbClient, logger })) return;
+
     if (await identityRouter(req, res, { url, pathname, tenantId })) return;
 
     // Session key exchange (#1049). Unauthenticated by design: the key it
