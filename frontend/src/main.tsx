@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { WalletProvider } from "./context/WalletContext";
+import { XdrPreviewProvider } from "./context/XdrPreviewContext";
 import { ToastProvider } from "./context/ToastContext";
 import { ThemeProvider } from "./context/ThemeContext";
 import { KeyboardShortcutsProvider } from "./context/KeyboardShortcutsContext";
@@ -47,6 +48,7 @@ initializeTheme();
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ErrorBoundary>
+      <XdrPreviewProvider>
       <WalletProvider>
         <ToastProvider>
           <App />
@@ -59,6 +61,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
           </KeyboardShortcutsProvider>
         </WalletProvider>
       </ThemeProvider>
+      </XdrPreviewProvider>
     </ErrorBoundary>
   </React.StrictMode>
 );

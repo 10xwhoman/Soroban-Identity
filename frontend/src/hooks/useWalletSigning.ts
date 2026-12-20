@@ -3,6 +3,7 @@ import SignClient from "@walletconnect/sign-client";
 import type { FrontendNetworkConfig } from "../network";
 import type { WalletState } from "./useWalletState";
 import { isKitWallet, kitSignTransaction } from "../utils/kitWallets";
+import { hapticFailure, hapticSuccess } from "../utils/haptics";
 
 interface UseWalletSigningOptions {
   networkConfig: FrontendNetworkConfig;
@@ -89,28 +90,37 @@ export function useWalletSigning({
           if (!wcClientRef.current || !wcTopicRef.current) {
             throw new Error("WalletConnect session not available");
           }
-          const result = await wcClientRef.current.request<{
-            signedXDR: string;
-          }>({
-            topic: wcTopicRef.current,
-            chainId: networkConfig.walletConnectChain,
-            request: {
-              method: "stellar_signXDR",
-              params: { xdr },
-            },
-          });
-          return result.signedXDR;
+          try {
+            const result = await wcClientRef.current.request<{
+              signedXDR: string;
+            }>({
+              topic: wcTopicRef.current,
+              chainId: networkConfig.walletConnectChain,
+              request: {
+                method: "stellar_signXDR",
+                params: { xdr },
+              },
+            });
+            hapticSuccess();
+            return result.signedXDR;
+          } catch (wcErr: unknown) {
+            hapticFailure();
+            throw wcErr;
+          }
         }
 
         if (isKitWallet(state.walletType)) {
           try {
-            return await kitSignTransaction(
+            const signed = await kitSignTransaction(
               state.walletType,
               xdr,
               state.networkPassphrase ?? networkConfig.networkPassphrase,
               state.publicKey,
             );
+            hapticSuccess();
+            return signed;
           } catch (kitErr: unknown) {
+            hapticFailure();
             if (isUserRejection(kitErr)) {
               setSigningError("Transaction signing was cancelled.");
               setSigningRejected(true);
@@ -132,10 +142,15 @@ export function useWalletSigning({
         }
 
         try {
-          return await window.freighter.signTransaction(xdr, {
+          // Haptics fire only once Freighter has actually responded — never
+          // on the button click itself (#1552).
+          const signed = await window.freighter.signTransaction(xdr, {
             networkPassphrase: state.networkPassphrase,
           });
+          hapticSuccess();
+          return signed;
         } catch (freighterErr: unknown) {
+          hapticFailure();
           if (isUserRejection(freighterErr)) {
             // User cancelled — surface a friendly message, keep the panel alive.
             setSigningError("Transaction signing was cancelled.");
