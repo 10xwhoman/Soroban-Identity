@@ -21,6 +21,7 @@ import TemplateSelector from "../templates/TemplateSelector";
 import BrowserExtensionBanner from "./BrowserExtensionBanner";
 import { type CredentialTemplate, validateClaimsAgainstTemplate } from "../templates/credentialTemplates";
 import { exportCredentialsAsCSV, downloadExport } from "../utils/exportCredentials";
+import { applyCardOrder, loadCardOrder, moveCardId, saveCardOrder } from "../utils/cardOrder";
 import {
   exportBatch,
   downloadFile,
@@ -395,35 +396,12 @@ export default function CredentialsPanel({ verifyId, wallet: propWallet }: { ver
 
   const [activeFilter, setActiveFilter] = useState<FilterType>("All");
   const [page, setPage] = useState(1);
-  const [pageData, setPageData] = useState<Page<Attestation>>({ items: [], total: 0 });
-  const [loadingPage, setLoadingPage] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState<string | null>(null);
+  // Manual card order (#1459), saved in localStorage.
+  const [cardOrder, setCardOrder] = useState<string[]>(() => loadCardOrder());
+  const [draggingCardId, setDraggingCardId] = useState<string | null>(null);
 
-  const totalPages = Math.max(1, Math.ceil(pageData.total / PAGE_SIZE));
 
-  const loadPage = useCallback(async () => {
-    setLoadingPage(true);
-    try {
-      setPageData(await fetchAttestations(activeFilter, page, PAGE_SIZE));
-    } finally {
-      setLoadingPage(false);
-    }
-  }, [activeFilter, page]);
-
-  useEffect(() => {
-    loadPage();
-  }, [loadPage]);
-
-  const handleRevoke = async () => {
-    const id = revokeTarget;
-    setRevokeTarget(null);
-    if (!id) return;
-    // TODO: build revoke tx via CredentialClient, sign via wallet.signTransaction(), submit
-    await new Promise((r) => setTimeout(r, 500));
-    const idx = MOCK_CREDENTIALS.findIndex((c) => c.id === id);
-    if (idx !== -1) MOCK_CREDENTIALS.splice(idx, 1);
-    if (pageData.items.length === 1 && page > 1) setPage(page - 1);
-    else loadPage();
   const [activeExpiryFilter, setActiveExpiryFilter] = useState<ExpiryFilterType>("All");
   const [isIssuer, setIsIssuer] = useState(false);
   const [checkingIssuer, setCheckingIssuer] = useState(false);
@@ -1013,7 +991,21 @@ export default function CredentialsPanel({ verifyId, wallet: propWallet }: { ver
   const totalPages = Math.max(1, Math.ceil(totalCredentials / pageSize));
   const clampedPage = Math.min(page, totalPages);
   const pageStart = (clampedPage - 1) * pageSize;
-  const pagedCredentials = sortedCredentials.slice(pageStart, pageStart + pageSize);
+  const orderedCredentials = applyCardOrder(sortedCredentials, cardOrder);
+  const pagedCredentials = orderedCredentials.slice(pageStart, pageStart + pageSize);
+
+  const reorderCards = (fromId: string, toId: string) => {
+    const next = moveCardId(orderedCredentials.map((c) => c.id), fromId, toId);
+    if (next === cardOrder) return;
+    setCardOrder(next);
+    saveCardOrder(next);
+  };
+
+  const moveCardByOffset = (id: string, offset: number) => {
+    const index = orderedCredentials.findIndex((c) => c.id === id);
+    const target = orderedCredentials[index + offset];
+    if (index !== -1 && target) reorderCards(id, target.id);
+  };
 
   // Reset to page 1 whenever the active filters change the result set shape.
   // We do this synchronously in the click handler (not via useEffect) so the
@@ -1366,9 +1358,6 @@ export default function CredentialsPanel({ verifyId, wallet: propWallet }: { ver
           })}
         </div>
 
-        {loadingPage && pageData.items.length === 0 ? (
-          <p style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>Loading…</p>
-        ) : pageData.items.length === 0 ? (
         {lastCheckedAt && !fetching && (
           <p style={{ color: "var(--text-muted)", fontSize: "0.75rem", marginBottom: "0.5rem" }}>
             Last checked: {formatCheckedAt(lastCheckedAt)} (auto-refreshes every 30s)
@@ -1523,12 +1512,21 @@ export default function CredentialsPanel({ verifyId, wallet: propWallet }: { ver
         ) : (
           <>
           <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: "0.5rem" }}>
-            {pageData.items.map((cred) => (
             {(pagedCredentials ?? []).map((cred) => {
               const status = getCredentialStatus(cred);
               return (
               <li
                 key={cred.id}
+                draggable
+                onDragStart={() => setDraggingCardId(cred.id)}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (draggingCardId) reorderCards(draggingCardId, cred.id);
+                  setDraggingCardId(null);
+                }}
+                onDragEnd={() => setDraggingCardId(null)}
+                data-testid="credential-card"
                 style={{
                   background: "var(--cred-item-bg)",
                   borderRadius: "0.5rem",
@@ -1537,6 +1535,26 @@ export default function CredentialsPanel({ verifyId, wallet: propWallet }: { ver
               >
                 <span style={{ fontFamily: "monospace", color: "var(--text-muted)" }}>{cred.id}</span>
                 <span style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    aria-label={`Move credential ${cred.id} up`}
+                    onClick={() => moveCardByOffset(cred.id, -1)}
+                    disabled={orderedCredentials[0]?.id === cred.id}
+                    style={{ padding: "0.1rem 0.4rem", fontSize: "0.75rem" }}
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    aria-label={`Move credential ${cred.id} down`}
+                    onClick={() => moveCardByOffset(cred.id, 1)}
+                    disabled={orderedCredentials[orderedCredentials.length - 1]?.id === cred.id}
+                    style={{ padding: "0.1rem 0.4rem", fontSize: "0.75rem" }}
+                  >
+                    ↓
+                  </button>
                   <span className="badge badge-green">{cred.credentialType}</span>
                   {wallet.connected && (
                     <button
@@ -1798,19 +1816,6 @@ export default function CredentialsPanel({ verifyId, wallet: propWallet }: { ver
           </>
         )}
 
-        {pageData.total > PAGE_SIZE && (
-          <div className="pagination">
-            <button onClick={() => setPage((p) => p - 1)} disabled={page <= 1 || loadingPage}>
-              ← Prev
-            </button>
-            <span>
-              Page {page} of {totalPages} · {pageData.total} total
-            </span>
-            <button onClick={() => setPage((p) => p + 1)} disabled={page >= totalPages || loadingPage}>
-              Next →
-            </button>
-          </div>
-        )}
       </div>
 
       {/* #737: Import credentials from a local JSON file with full error handling */}
