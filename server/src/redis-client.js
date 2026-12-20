@@ -407,6 +407,156 @@ export class RedisClient {
   }
 
   /**
+   * Add one or more members to a sorted set, optionally with a TTL in
+   * milliseconds applied to the whole key.
+   *
+   * Returns the number of newly added members, or `null` when the cache is
+   * unavailable so callers can degrade to in-memory behavior.
+   */
+  async zadd(key, score, member, ttlMs = null) {
+    try {
+      const reply = await this.command(['ZADD', key, String(score), String(member)]);
+      if (ttlMs && ttlMs > 0) {
+        await this.command(['PEXPIRE', key, String(Math.floor(ttlMs))]);
+      }
+      return reply;
+    } catch (error) {
+      logger.warn({ key, error: error.message }, 'Redis ZADD failed; degrading');
+      return null;
+    }
+  }
+
+  /**
+   * Remove every member of a sorted set whose score falls within the given
+   * inclusive bounds. Returns the number removed, or `null` on failure.
+   */
+  async zremrangebyscore(key, min, max) {
+    try {
+      return await this.command(['ZREMRANGEBYSCORE', key, String(min), String(max)]);
+    } catch (error) {
+      logger.warn({ key, error: error.message }, 'Redis ZREMRANGEBYSCORE failed; degrading');
+      return null;
+    }
+  }
+
+  /**
+   * Return the cardinality of a sorted set, or `null` on failure.
+   */
+  async zcard(key) {
+    try {
+      return await this.command(['ZCARD', key]);
+    } catch (error) {
+      logger.warn({ key, error: error.message }, 'Redis ZCARD failed; degrading');
+      return null;
+    }
+  }
+
+  /**
+   * Return members of a sorted set ordered by score, optionally bounded by
+   * score range. `withScores` returns `[{ member, score }]` pairs instead of
+   * bare member strings. Returns `null` on failure.
+   */
+  async zrange(key, start = 0, stop = -1, { withScores = false, byScore = false } = {}) {
+    try {
+      const args = ['ZRANGE', key, String(start), String(stop)];
+      if (byScore) args.push('BYSCORE');
+      if (withScores) args.push('WITHSCORES');
+      const reply = await this.command(args);
+      if (!withScores || !Array.isArray(reply)) return reply;
+      const pairs = [];
+      for (let i = 0; i + 1 < reply.length; i += 2) {
+        pairs.push({ member: reply[i], score: Number.parseFloat(reply[i + 1]) });
+      }
+      return pairs;
+    } catch (error) {
+      logger.warn({ key, error: error.message }, 'Redis ZRANGE failed; degrading');
+      return null;
+    }
+  }
+
+  /**
+   * Set a TTL (in milliseconds) on an existing key. Returns `true` when the
+   * TTL was applied, `false` otherwise (including on failure).
+   */
+  async expire(key, ttlMs) {
+    try {
+      const reply = await this.command(['PEXPIRE', key, String(Math.floor(ttlMs))]);
+      return reply === 1;
+    } catch (error) {
+      logger.warn({ key, error: error.message }, 'Redis PEXPIRE failed; degrading');
+      return false;
+    }
+  }
+
+  /**
+   * Set a key with explicit options, e.g. `{ nx: true, px: 60000 }`.
+   *
+   * Returns the raw reply (`'OK'`, `null` when NX did not claim the key), or
+   * `null` when the cache is unavailable.
+   */
+  async setWithOptions(key, value, { nx = false, px = null, ex = null } = {}) {
+    const args = ['SET', key, value];
+    if (nx) args.push('NX');
+    if (px && px > 0) args.push('PX', String(Math.floor(px)));
+    else if (ex && ex > 0) args.push('EX', String(Math.floor(ex)));
+    try {
+      return await this.command(args);
+    } catch (error) {
+      logger.warn({ key, error: error.message }, 'Redis SET failed; degrading');
+      return null;
+    }
+  }
+
+  /**
+   * Send several commands in a single round trip and resolve with the array of
+   * replies in order.
+   *
+   * This is a pipelined batch rather than a MULTI/EXEC transaction: it keeps
+   * the wire overhead low without holding a transaction open across awaits.
+   * Rejects if the connection is unavailable or any command errors, so callers
+   * can fall back to in-memory behavior.
+   */
+  async pipeline(commands) {
+    if (!Array.isArray(commands) || commands.length === 0) return [];
+    if (!this.connected || !this.socket) {
+      throw new Error('Redis is not connected');
+    }
+
+    return new Promise((resolve, reject) => {
+      const results = new Array(commands.length);
+      let remaining = commands.length;
+      let failed = false;
+
+      const timer = setTimeout(() => {
+        if (failed) return;
+        failed = true;
+        reject(new Error(`Redis pipeline timed out after ${this.commandTimeoutMs}ms`));
+      }, this.commandTimeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      commands.forEach((args, index) => {
+        this.command(args).then(
+          (reply) => {
+            if (failed) return;
+            results[index] = reply;
+            remaining -= 1;
+            if (remaining === 0) {
+              clearTimeout(timer);
+              resolve(results);
+            }
+          },
+          (error) => {
+            if (failed) return;
+            failed = true;
+            clearTimeout(timer);
+            reject(error);
+          },
+        );
+      });
+    });
+  }
+
+  /**
    * Collect every key matching a pattern using SCAN.
    *
    * SCAN is used rather than KEYS because KEYS blocks the Redis event loop for

@@ -448,6 +448,31 @@ export class SorobanClient {
     return parseAttestationList(raw);
   }
 
+  /**
+   * Whether `delegate` currently holds an active (unexpired, unrevoked)
+   * delegation from `subject` (#1495). Delegates to the credential
+   * contract's `is_delegate_authorized`, so the contract's own expiry,
+   * revocation and credential-scoping rules decide the answer.
+   *
+   * An omitted `credentialId` is sent as the 64-zero-hex id, which the
+   * contract treats as the unscoped/wildcard grant (a delegation granted
+   * for all of the subject's credentials).
+   *
+   * Throws when the contract response cannot be parsed as a boolean, so
+   * callers can fail closed instead of guessing.
+   */
+  async isDelegateAuthorized(subject, delegate, credentialId) {
+    const normalizedCredentialId = credentialId
+      ? String(credentialId).trim().replace(/^0x/i, '')
+      : '0'.repeat(64);
+    const raw = await this.invoke(this.config.contracts.credential, 'is_delegate_authorized', [
+      '--subject', String(subject),
+      '--delegate', String(delegate),
+      '--credential_id', normalizedCredentialId,
+    ]);
+    return parseDelegateAuthorized(raw);
+  }
+
   async addIssuer(issuer) {
     this.invalidateIssuerCaches();
     const raw = await this.invoke(this.config.contracts.credential, 'add_issuer', ['--issuer', issuer]);
@@ -805,6 +830,31 @@ export function parseAttestationList(raw) {
   }
   if (!Array.isArray(parsed)) return [];
   return parsed.map(parseAttestationRecord).filter(Boolean);
+}
+
+/**
+ * Parse an `is_delegate_authorized` contract response (#1495).
+ *
+ * The CLI prints a bare boolean (`true`/`false`); a JSON-encoded boolean or
+ * string is accepted too. Anything else throws so the caller fails closed
+ * rather than treating an opaque response as authorized.
+ */
+export function parseDelegateAuthorized(raw) {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'string') {
+    const text = raw.trim().toLowerCase();
+    if (text === 'true') return true;
+    if (text === 'false') return false;
+    try {
+      const parsed = JSON.parse(text);
+      if (typeof parsed === 'boolean') return parsed;
+      if (parsed === 'true') return true;
+      if (parsed === 'false') return false;
+    } catch {
+      // Not JSON — fall through to the throw below.
+    }
+  }
+  throw new Error(`Unparseable is_delegate_authorized response: ${String(raw).slice(0, 128)}`);
 }
 
 export { runCommand };

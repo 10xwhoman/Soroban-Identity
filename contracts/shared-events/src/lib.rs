@@ -88,6 +88,14 @@ use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, Address, BytesN, Env, String, Symbol, Vec,
 };
 
+// ── Schema Versioning ─────────────────────────────────────────────────────────
+
+/// Current schema version emitted by this crate for all events.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// Schema version for the v2 event layout (used by indexer routing tests).
+pub const SCHEMA_VERSION_V2: u32 = 2;
+
 // ── Event Types ───────────────────────────────────────────────────────────────
 
 /// Event types that can be subscribed to across contracts.
@@ -174,6 +182,7 @@ pub enum EventType {
 #[derive(Clone, Debug)]
 pub enum CredentialEvent {
     Issued {
+        schema_version: u32,
         credential_id: BytesN<32>,
         subject: Address,
         issuer: Address,
@@ -181,6 +190,7 @@ pub enum CredentialEvent {
         issued_at: u64,
     },
     Revoked {
+        schema_version: u32,
         credential_id: BytesN<32>,
         subject: Address,
         issuer: Address,
@@ -188,6 +198,7 @@ pub enum CredentialEvent {
         revoked_at: u64,
     },
     Renewed {
+        schema_version: u32,
         credential_id: BytesN<32>,
         subject: Address,
         issuer: Address,
@@ -201,17 +212,20 @@ pub enum CredentialEvent {
 #[derive(Clone, Debug)]
 pub enum DidEvent {
     Registered {
+        schema_version: u32,
         did: String,
         controller: Address,
         created_at: u64,
     },
     Updated {
+        schema_version: u32,
         did: String,
         controller: Address,
         updated_at: u64,
         metadata_hash: BytesN<32>,
     },
     Deactivated {
+        schema_version: u32,
         did: String,
         controller: Address,
         deactivated_at: u64,
@@ -227,6 +241,7 @@ pub enum DidEvent {
 pub enum DidIdentityEvent {
     /// A new DID was created and its initial metadata hash stored.
     Created {
+        schema_version: u32,
         did: String,
         owner: Address,
         metadata_hash: BytesN<32>,
@@ -234,6 +249,7 @@ pub enum DidIdentityEvent {
     },
     /// A DID's metadata hash was updated.
     Updated {
+        schema_version: u32,
         did: String,
         owner: Address,
         metadata_hash: BytesN<32>,
@@ -247,6 +263,7 @@ pub enum DidIdentityEvent {
 pub enum AttestationEvent {
     /// A trusted issuer issued an attestation for a DID.
     Issued {
+        schema_version: u32,
         attestation_id: BytesN<32>,
         did: String,
         issuer: Address,
@@ -260,6 +277,7 @@ pub enum AttestationEvent {
 #[derive(Clone, Debug)]
 pub enum ReputationEvent {
     ScoreSubmitted {
+        schema_version: u32,
         subject: Address,
         reporter: Address,
         score: i32,
@@ -272,6 +290,7 @@ pub enum ReputationEvent {
 pub enum EscrowEvent {
     /// Funds were deposited into escrow.
     Deposited {
+        schema_version: u32,
         escrow_id: BytesN<32>,
         depositor: Address,
         beneficiary: Address,
@@ -284,6 +303,7 @@ pub enum EscrowEvent {
     },
     /// Escrowed funds were released to the beneficiary.
     Released {
+        schema_version: u32,
         escrow_id: BytesN<32>,
         beneficiary: Address,
         amount: i128,
@@ -291,6 +311,7 @@ pub enum EscrowEvent {
     },
     /// An escrow was disputed by a party.
     Disputed {
+        schema_version: u32,
         escrow_id: BytesN<32>,
         disputer: Address,
         reason: String,
@@ -298,6 +319,7 @@ pub enum EscrowEvent {
     },
     /// A dispute was resolved by the arbiter.
     Resolved {
+        schema_version: u32,
         escrow_id: BytesN<32>,
         arbiter: Address,
         /// Whether funds were released to the beneficiary (true) or refunded (false)
@@ -306,6 +328,7 @@ pub enum EscrowEvent {
     },
     /// Escrowed funds were refunded to the depositor after failed conditions.
     Refunded {
+        schema_version: u32,
         escrow_id: BytesN<32>,
         depositor: Address,
         amount: i128,
@@ -320,6 +343,7 @@ pub enum EscrowEvent {
 pub enum OracleEvent {
     /// An off-chain data request was submitted to an oracle.
     Requested {
+        schema_version: u32,
         request_id: BytesN<32>,
         requester: Address,
         /// Identifier of the data feed schema being queried
@@ -330,6 +354,7 @@ pub enum OracleEvent {
     },
     /// An oracle responded with off-chain data.
     Responded {
+        schema_version: u32,
         request_id: BytesN<32>,
         oracle: Address,
         /// Hash of the returned data payload for verification
@@ -340,6 +365,7 @@ pub enum OracleEvent {
     },
     /// A fallback oracle was used because the primary oracle failed.
     FallbackUsed {
+        schema_version: u32,
         request_id: BytesN<32>,
         /// Primary oracle that failed
         primary: Address,
@@ -355,6 +381,7 @@ pub enum OracleEvent {
 pub enum TemplateEvent {
     /// A new credential template was registered.
     Registered {
+        schema_version: u32,
         template_id: BytesN<32>,
         owner: Address,
         /// Parent template this one inherits from (zero hash if none)
@@ -363,6 +390,7 @@ pub enum TemplateEvent {
     },
     /// A new version of a credential template was published.
     VersionPublished {
+        schema_version: u32,
         template_id: BytesN<32>,
         version: u32,
         /// Hash of the template schema for this version
@@ -371,6 +399,7 @@ pub enum TemplateEvent {
     },
     /// A credential template was purchased from the marketplace.
     Purchased {
+        schema_version: u32,
         template_id: BytesN<32>,
         buyer: Address,
         /// Usage fee paid to the template owner
@@ -385,6 +414,7 @@ pub enum TemplateEvent {
 pub enum ThresholdEvent {
     /// The signer set or weights were updated.
     SignerSetUpdated {
+        schema_version: u32,
         /// Hash identifying the signer set configuration
         set_id: BytesN<32>,
         /// New threshold required for approvals
@@ -393,6 +423,7 @@ pub enum ThresholdEvent {
     },
     /// A threshold signature operation was completed.
     Signed {
+        schema_version: u32,
         /// Identifier of the signed operation
         operation_id: BytesN<32>,
         /// Number of signers that contributed
@@ -409,6 +440,7 @@ pub enum ThresholdEvent {
 pub enum DidResolverEvent {
     /// A new DID method was registered with the resolver.
     MethodRegistered {
+        schema_version: u32,
         /// Method name (e.g. "stellar", "key")
         method: String,
         /// Resolver contract implementing the method
@@ -417,6 +449,7 @@ pub enum DidResolverEvent {
     },
     /// A DID was resolved through the resolver.
     Resolved {
+        schema_version: u32,
         did: String,
         /// Hash of the resolved DID document
         document_hash: BytesN<32>,
@@ -430,6 +463,7 @@ pub enum DidResolverEvent {
 pub enum DidResolutionEvent {
     /// A DID was resolved to a document hash.
     Resolved {
+        schema_version: u32,
         did: String,
         /// Numeric identifier of the DID method (e.g. stellar, ethr, web).
         method: u32,
@@ -438,6 +472,7 @@ pub enum DidResolutionEvent {
     },
     /// A resolution result was written to the cache.
     ResolutionCached {
+        schema_version: u32,
         did: String,
         document_hash: BytesN<32>,
         expires_at: u64,
@@ -445,6 +480,7 @@ pub enum DidResolutionEvent {
     },
     /// A custom resolver plugin was registered.
     PluginRegistered {
+        schema_version: u32,
         /// Numeric identifier of the DID method handled by the plugin.
         method: u32,
         plugin: Address,
@@ -458,6 +494,7 @@ pub enum DidResolutionEvent {
 pub enum RevocationEvent {
     /// A batch of credentials was revoked.
     RevokedBatch {
+        schema_version: u32,
         issuer: Address,
         /// Number of credentials revoked in this batch.
         count: u32,
@@ -466,12 +503,14 @@ pub enum RevocationEvent {
     },
     /// A credential revocation was reversed.
     Reversed {
+        schema_version: u32,
         credential_id: BytesN<32>,
         issuer: Address,
         reversed_at: u64,
     },
     /// A revocation proof was generated.
     ProofGenerated {
+        schema_version: u32,
         credential_id: BytesN<32>,
         proof_hash: BytesN<32>,
         generated_at: u64,
@@ -484,18 +523,21 @@ pub enum RevocationEvent {
 pub enum StakingEvent {
     /// A holder deposited stake.
     Deposited {
+        schema_version: u32,
         staker: Address,
         amount: i128,
         deposited_at: u64,
     },
     /// A holder withdrew stake after the cooldown period.
     Withdrawn {
+        schema_version: u32,
         staker: Address,
         amount: i128,
         withdrawn_at: u64,
     },
     /// A stake was slashed for fraud.
     Slashed {
+        schema_version: u32,
         staker: Address,
         amount: i128,
         reason: u32,
@@ -503,12 +545,14 @@ pub enum StakingEvent {
     },
     /// Staking rewards were distributed.
     RewardsDistributed {
+        schema_version: u32,
         staker: Address,
         amount: i128,
         distributed_at: u64,
     },
     /// A stake delegation was created.
     DelegationCreated {
+        schema_version: u32,
         delegator: Address,
         delegatee: Address,
         amount: i128,
@@ -522,6 +566,7 @@ pub enum StakingEvent {
 pub enum PresentationEvent {
     /// A verifiable presentation was created.
     Created {
+        schema_version: u32,
         presentation_id: BytesN<32>,
         holder: Address,
         /// Number of credentials bundled in the presentation.
@@ -530,12 +575,14 @@ pub enum PresentationEvent {
     },
     /// A verifiable presentation was verified.
     Verified {
+        schema_version: u32,
         presentation_id: BytesN<32>,
         verifier: Address,
         verified_at: u64,
     },
     /// A presentation template was registered.
     TemplateRegistered {
+        schema_version: u32,
         template_id: BytesN<32>,
         issuer: Address,
         registered_at: u64,

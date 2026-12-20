@@ -7,6 +7,7 @@ import {
   GetReputationResponseSchema,
   ErrorResponseSchema,
 } from './index';
+import { ErrorCode } from '../errors/errorCodes';
 
 /**
  * OpenAPI 3.0 specification generated from the Zod schemas.
@@ -46,6 +47,23 @@ const jsonResponse = (schema: z.ZodTypeAny, name: string, description: string) =
   },
 });
 
+const ERROR_RESPONSES: Record<string, string> = {
+  '400': 'Validation error',
+  '401': 'Unauthorized',
+  '403': 'Forbidden',
+  '404': 'Resource not found',
+  '429': 'Rate limit exceeded',
+  '500': 'Internal server error',
+};
+
+const errorResponses = (): Record<string, unknown> =>
+  Object.fromEntries(
+    Object.entries(ERROR_RESPONSES).map(([status, description]) => [
+      status,
+      jsonResponse(ErrorResponseSchema, 'ErrorResponse', description),
+    ]),
+  );
+
 /**
  * Build the OpenAPI document from the Zod schemas.
  *
@@ -67,7 +85,7 @@ export function generateOpenApiSpec(version = '1.0.0'): OpenApiDocument {
           requestBody: jsonBody(SubmitScoreRequestSchema, 'SubmitScoreRequest'),
           responses: {
             '200': jsonResponse(SubmitScoreResponseSchema, 'SubmitScoreResponse', 'Score submitted'),
-            '400': jsonResponse(ErrorResponseSchema, 'ErrorResponse', 'Validation error'),
+            ...errorResponses(),
           },
         },
       },
@@ -84,7 +102,7 @@ export function generateOpenApiSpec(version = '1.0.0'): OpenApiDocument {
           ],
           responses: {
             '200': jsonResponse(GetReputationResponseSchema, 'GetReputationResponse', 'Reputation record'),
-            '400': jsonResponse(ErrorResponseSchema, 'ErrorResponse', 'Validation error'),
+            ...errorResponses(),
           },
         },
       },
@@ -95,7 +113,35 @@ export function generateOpenApiSpec(version = '1.0.0'): OpenApiDocument {
         SubmitScoreResponse: toSchema(SubmitScoreResponseSchema, 'SubmitScoreResponse'),
         GetReputationRequest: toSchema(GetReputationRequestSchema, 'GetReputationRequest'),
         GetReputationResponse: toSchema(GetReputationResponseSchema, 'GetReputationResponse'),
-        ErrorResponse: toSchema(ErrorResponseSchema, 'ErrorResponse'),
+        ErrorResponse: {
+          ...toSchema(ErrorResponseSchema, 'ErrorResponse'),
+          properties: {
+            ...((toSchema(ErrorResponseSchema, 'ErrorResponse').properties as Record<string, unknown>) ?? {}),
+            error_code: {
+              type: 'string',
+              enum: Object.values(ErrorCode),
+              description: 'Machine-readable, stable error code.',
+            },
+            message: {
+              type: 'string',
+              description: 'Human-readable error message.',
+            },
+            details: {
+              type: 'object',
+              additionalProperties: true,
+              description: 'Optional structured error details.',
+            },
+            request_id: {
+              type: 'string',
+              description: 'Correlation ID matching the trace ID in server logs.',
+            },
+          },
+        },
+        ErrorCode: {
+          type: 'string',
+          enum: Object.values(ErrorCode),
+          description: 'Central enum of all API error codes.',
+        },
       },
       securitySchemes: {
         BearerAuth: {

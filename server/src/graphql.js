@@ -87,6 +87,30 @@ type VerificationResult {
 }
 
 """
+Attestation issued to or by an identity. Only current (non-revoked)
+attestations are exposed on Identity.
+"""
+type Attestation {
+  id: ID
+  issuer: String
+  subject: String
+  status: String
+  claim: String
+  expiry: Float
+  revoked: Boolean
+  revokedAt: Float
+}
+
+"""
+An identity and its current attestations. Attestations are resolved through
+a DataLoader, so a list of identities costs one attestation store read.
+"""
+type Identity {
+  id: ID!
+  attestations: [Attestation!]!
+}
+
+"""
 Reputation Score and Breakdown for a DID
 """
 type ReputationScore {
@@ -186,6 +210,17 @@ type Query {
   Fetch reputation score for a DID
   """
   reputation(did: ID!): ReputationScore
+
+  """
+  Fetch an identity by DID, with its current attestations
+  """
+  identity(id: ID!): Identity
+
+  """
+  Fetch identities by DID, with their current attestations. Attestations
+  for the whole list are batch-loaded in a single store read.
+  """
+  identities(ids: [ID!]!): [Identity!]!
 
   """
   List all trusted issuers from smart contract
@@ -322,6 +357,25 @@ export async function executeGraphQL({
       async reputation({ did }) {
         return loaders.reputationLoader.load(did);
       },
+      async identity({ id }, _context, info) {
+        // Call load() before any await so identity fields resolving in the
+        // same tick queue into one attestation batch (#1494).
+        const attestations = wantsAttestations(info)
+          ? await loaders.attestationLoader.load(id)
+          : [];
+        return { id, attestations };
+      },
+      async identities({ ids }, _context, info) {
+        if (!Array.isArray(ids)) {
+          throw new Error('identities requires an ids list.');
+        }
+        // loadMany queues every DID in one tick, so the whole list resolves
+        // with a single attestation store read instead of one per identity.
+        const attestations = wantsAttestations(info)
+          ? await loaders.attestationLoader.loadMany(ids)
+          : ids.map(() => []);
+        return ids.map((id, i) => ({ id, attestations: attestations[i] }));
+      },
       async issuers() {
         if (!soroban) return [];
         return soroban.getIssuers();
@@ -412,6 +466,17 @@ const CREDENTIAL_BACKED_FIELDS = new Set(['credential', 'credentials', 'verifyCr
  * in the same request see it. Falls back to per-key clears for loader sets
  * that predate the shared snapshot.
  */
+/**
+ * Whether an identity selection asks for the attestations field. When the
+ * selection is unknown (no sub-fields written) attestations are loaded, so
+ * the whole Identity object is returned; when sub-fields are written without
+ * `attestations`, the attestation store is not touched at all.
+ */
+function wantsAttestations(info) {
+  if (!info || !info.subFieldsRaw) return true;
+  return /\battestations\b/.test(info.subFieldsRaw);
+}
+
 function invalidateCredentialLoaders(loaders, credential) {
   if (typeof loaders.invalidateCredentials === 'function') {
     loaders.invalidateCredentials();
@@ -474,6 +539,16 @@ async function executeParsedQuery(queryString, variables, rootResolvers, context
   if (isMutation) {
     // Mutation fields run serially, in document order, per the GraphQL spec.
     for (const { fieldName, resolver, args, subFieldsRaw } of selections) {
+      result[fieldName] = shape(await resolver(args, context, { subFieldsRaw }), subFieldsRaw);
+
+  const shape = (resolvedValue, subFieldsRaw) =>
+    subFieldsRaw && resolvedValue && typeof resolvedValue === 'object'
+      ? selectSubFields(resolvedValue, subFieldsRaw)
+      : resolvedValue;
+
+  if (isMutation) {
+    // Mutation fields run serially, in document order, per the GraphQL spec.
+    for (const { fieldName, resolver, args, subFieldsRaw } of selections) {
       result[fieldName] = shape(await resolver(args, context), subFieldsRaw);
     }
     return result;
@@ -493,6 +568,8 @@ async function executeParsedQuery(queryString, variables, rootResolvers, context
   }
 
   const values = await Promise.all(
+    selections.map(({ resolver, args, subFieldsRaw }) =>
+      resolver(args, context, { subFieldsRaw }))
     selections.map(({ resolver, args }) => resolver(args, context))
   );
   selections.forEach(({ fieldName, subFieldsRaw }, i) => {
@@ -505,40 +582,71 @@ async function executeParsedQuery(queryString, variables, rootResolvers, context
 function parseFieldArgs(rawArgs, variables) {
   if (!rawArgs || !rawArgs.trim()) return {};
   const args = {};
-  const pairs = rawArgs.split(/,(?![^()]*\))/); // split top-level commas
 
-  for (const pair of pairs) {
+  for (const pair of splitTopLevel(rawArgs)) {
     const colonIdx = pair.indexOf(':');
     if (colonIdx === -1) continue;
     const key = pair.slice(0, colonIdx).trim();
-    let valStr = pair.slice(colonIdx + 1).trim();
-
-    if (valStr.startsWith('$')) {
-      const varName = valStr.slice(1);
-      args[key] = variables[varName];
-    } else if (valStr.startsWith('"') && valStr.endsWith('"')) {
-      args[key] = valStr.slice(1, -1);
-    } else if (valStr === 'true') {
-      args[key] = true;
-    } else if (valStr === 'false') {
-      args[key] = false;
-    } else if (valStr === 'null') {
-      args[key] = null;
-    } else if (!isNaN(Number(valStr))) {
-      args[key] = Number(valStr);
-    } else if (valStr.startsWith('{') && valStr.endsWith('}')) {
-      try {
-        // Simple JSON-like parse
-        const normalized = valStr.replace(/([a-zA-Z0-9_]+)\s*:/g, '"$1":');
-        args[key] = JSON.parse(normalized);
-      } catch {
-        args[key] = valStr;
-      }
-    } else {
-      args[key] = valStr;
-    }
+    args[key] = parseArgValue(pair.slice(colonIdx + 1).trim(), variables);
   }
   return args;
+}
+
+/**
+ * Split on commas that are not nested inside (), [], {} or a string, so
+ * list arguments such as `ids: ["a", "b"]` stay in one piece.
+ */
+function splitTopLevel(raw) {
+  const parts = [];
+  let depth = 0;
+  let inString = false;
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (ch === '\\') i++;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      depth--;
+    } else if (ch === ',' && depth === 0) {
+      parts.push(raw.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(raw.slice(start));
+  return parts;
+}
+
+function parseArgValue(valStr, variables) {
+  if (valStr.startsWith('$')) {
+    return variables[valStr.slice(1)];
+  }
+  if (valStr.startsWith('"') && valStr.endsWith('"') && valStr.length >= 2) {
+    return valStr.slice(1, -1);
+  }
+  if (valStr === 'true') return true;
+  if (valStr === 'false') return false;
+  if (valStr === 'null') return null;
+  if (valStr.startsWith('[') && valStr.endsWith(']')) {
+    const inner = valStr.slice(1, -1).trim();
+    if (!inner) return [];
+    return splitTopLevel(inner).map((item) => parseArgValue(item.trim(), variables));
+  }
+  if (valStr.startsWith('{') && valStr.endsWith('}')) {
+    try {
+      // Simple JSON-like parse
+      const normalized = valStr.replace(/([a-zA-Z0-9_]+)\s*:/g, '"$1":');
+      return JSON.parse(normalized);
+    } catch {
+      return valStr;
+    }
+  }
+  if (valStr !== '' && !isNaN(Number(valStr))) return Number(valStr);
+  return valStr;
 }
 
 function selectSubFields(target, subFieldsRaw) {

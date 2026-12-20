@@ -26,6 +26,8 @@ import {
   parseExpiry,
   parsePairs,
 } from "./context";
+import { exportSnapshot, importSnapshot, type SnapshotEntry } from "./snapshot";
+import { fetchLedgerEntriesChunked, type FetchProgress } from "./shared";
 
 export interface GlobalOptions {
   json?: boolean;
@@ -267,6 +269,63 @@ export function registerCommands(program: Command): void {
       );
     });
 
+  program
+    .command("export-snapshot")
+    .description("export a state snapshot of a contract's ledger entries")
+    .option("--contract-id <id>", "contract id to snapshot")
+    .option("--keys <key>", "ledger key to include (repeatable)", collect, [])
+    .option("--out <file>", "write the snapshot JSON to this file")
+    .action(async (opts: Record<string, unknown>) => {
+      const global = program.opts<GlobalOptions>();
+      const contractId = await askValue({
+        provided: opts.contractId as string,
+        question: "Contract id?",
+        code: "CONTRACT_ID_REQUIRED",
+        yes: global.yes,
+      });
+      const keys = (opts.keys as string[]) ?? [];
+      const config = loadConfig(global);
+
+      if (global.dryRun) {
+        return printResult(
+          dryRunPayload(config, { contractId, keys, batchSize: SNAPSHOT_BATCH_SIZE }),
+          { json: global.json, command: "export-snapshot" }
+        );
+      }
+
+      // The RPC server rejects getLedgerEntries calls with more than 200 keys,
+      // so entries are fetched in batches of 100 and progress is reported.
+      const startedAt = Date.now();
+      const progress = createSnapshotProgress(global.json === true);
+      const entries = await fetchLedgerEntriesChunked(config.rpcUrl, keys, {
+        batchSize: SNAPSHOT_BATCH_SIZE,
+        onProgress: progress,
+      });
+      progress.done();
+
+      const snapshot = {
+        contractId,
+        exportedAt: new Date().toISOString(),
+        entryCount: entries.length,
+        entries,
+      };
+
+      if (opts.out) {
+        fs.mkdirSync(path.dirname(path.resolve(opts.out as string)), { recursive: true });
+        fs.writeFileSync(opts.out as string, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
+      }
+
+      return printResult(
+        {
+          contractId,
+          entryCount: entries.length,
+          out: (opts.out as string) ?? null,
+          elapsedMs: Date.now() - startedAt,
+        },
+        { json: global.json, command: "export-snapshot" }
+      );
+    });
+
   const configCommand = program.command("config").description("work with the CLI config file");
 
   configCommand
@@ -321,9 +380,159 @@ export function registerCommands(program: Command): void {
         { json: global.json, command: "config show" }
       );
     });
+
+  const snapshotCommand = program
+    .command("snapshot")
+    .description("export and re-import contract state snapshots");
+
+  snapshotCommand
+    .command("export")
+    .description("export contract persistent storage at a ledger sequence as JSON")
+    .requiredOption("--ledger <sequence>", "ledger sequence to snapshot")
+    .requiredOption("--output <file>", "path of the JSON snapshot to write")
+    .option("--page-size <n>", "entries requested per getLedgerEntries page", "200")
+    .action(async (opts: Record<string, unknown>) => {
+      const global = program.opts<GlobalOptions>();
+      const ledger = Number(opts.ledger);
+      if (!Number.isInteger(ledger) || ledger <= 0) {
+        throw new CliFailure(
+          "INVALID_LEDGER",
+          `--ledger must be a positive integer, got "${String(opts.ledger)}"`,
+          EXIT_CODES.usage
+        );
+      }
+      const pageSize = Number(opts.pageSize ?? 200);
+      if (!Number.isInteger(pageSize) || pageSize <= 0) {
+        throw new CliFailure(
+          "INVALID_PAGE_SIZE",
+          `--page-size must be a positive integer, got "${String(opts.pageSize)}"`,
+          EXIT_CODES.usage
+        );
+      }
+      const output = path.resolve(String(opts.output));
+      const config = loadConfig(global);
+
+      if (global.dryRun) {
+        return printResult(
+          dryRunPayload(config, { ledger, output, pageSize }),
+          { json: global.json, command: "snapshot export" }
+        );
+      }
+
+      const snapshot = await exportSnapshot({
+        rpcUrl: config.rpcUrl,
+        networkPassphrase: config.networkPassphrase,
+        ledger,
+        pageSize,
+        contractIds: {
+          identityRegistryId: config.identityRegistryId,
+          credentialManagerId: config.credentialManagerId,
+          reputationId: config.reputationId,
+        },
+      });
+
+      fs.mkdirSync(path.dirname(output), { recursive: true });
+      fs.writeFileSync(output, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
+
+      return printResult(
+        {
+          ledger: snapshot.ledger,
+          output,
+          dids: snapshot.dids.length,
+          attestations: snapshot.attestations.length,
+          issuers: snapshot.issuers.length,
+          entries: snapshot.entries.length,
+        },
+        { json: global.json, command: "snapshot export" }
+      );
+    });
+
+  snapshotCommand
+    .command("import")
+    .description("replay a snapshot into a local test contract environment")
+    .requiredOption("--input <file>", "path of the JSON snapshot to read")
+    .option("--verify", "verify the replayed state matches the snapshot", true)
+    .action(async (opts: Record<string, unknown>) => {
+      const global = program.opts<GlobalOptions>();
+      const input = path.resolve(String(opts.input));
+      if (!fs.existsSync(input)) {
+        throw new CliFailure(
+          "SNAPSHOT_NOT_FOUND",
+          `snapshot file not found: ${input}`,
+          EXIT_CODES.usage
+        );
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(fs.readFileSync(input, "utf8"));
+      } catch (error) {
+        throw new CliFailure(
+          "INVALID_SNAPSHOT",
+          `snapshot is not valid JSON: ${(error as Error).message}`,
+          EXIT_CODES.usage
+        );
+      }
+      const entries = (parsed as { entries?: SnapshotEntry[] }).entries;
+      if (!Array.isArray(entries)) {
+        throw new CliFailure(
+          "INVALID_SNAPSHOT",
+          "snapshot is missing an `entries` array",
+          EXIT_CODES.usage
+        );
+      }
+      const config = loadConfig(global);
+
+      if (global.dryRun) {
+        return printResult(
+          dryRunPayload(config, { input, entries: entries.length }),
+          { json: global.json, command: "snapshot import" }
+        );
+      }
+
+      const result = await importSnapshot({
+        snapshot: parsed as Parameters<typeof importSnapshot>[0]["snapshot"],
+        verify: opts.verify !== false,
+      });
+
+      return printResult(
+        {
+          input,
+          ledger: result.ledger,
+          replayed: result.replayed,
+          verified: result.verified,
+        },
+        { json: global.json, command: "snapshot import" }
+      );
+    });
 }
 
 /** Commander collector for repeatable `key=value` flags. */
 function collect(value: string, previous: string[]): string[] {
   return [...previous, value];
+}
+
+/** Keys per getLedgerEntries call — well under the RPC server's 200-entry cap. */
+const SNAPSHOT_BATCH_SIZE = 100;
+
+/**
+ * Renders "Fetching entries 100/450" style progress on stderr so it never
+ * pollutes `--json` output on stdout.
+ */
+function createSnapshotProgress(silent: boolean): FetchProgress & { done(): void } {
+  let lastLineLength = 0;
+  const write = (line: string) => {
+    if (silent) return;
+    process.stderr.write("\r" + line.padEnd(lastLineLength));
+    lastLineLength = line.length;
+  };
+  return {
+    onBatch(fetched: number, total: number) {
+      write(`Fetching entries ${fetched}/${total}`);
+    },
+    done() {
+      if (silent) return;
+      if (lastLineLength > 0) process.stderr.write("\n");
+      lastLineLength = 0;
+    },
+  };
 }

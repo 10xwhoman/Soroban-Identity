@@ -354,18 +354,75 @@ export async function appendAuditLog(config, entry) {
     ...(requestId ? { requestId } : {}),
     ...(correlationId ? { correlationId } : {}),
   };
-  const line = `${JSON.stringify(record)}\n`;
-
   // Acquire a per-file mutex so concurrent callers queue up and each write
   // lands as a complete NDJSON line rather than being interleaved.
   const release = await _acquireFileLock(currentLogPath);
   try {
+    if (config.auditLogPrivateKey) {
+      const previousHash = await readLastAuditHash(config.auditLogPath, currentLogPath);
+      const unsigned = { ...record, previousHash };
+      const canonical = JSON.stringify(unsigned);
+      const privateKey = auditPrivateKey(config.auditLogPrivateKey);
+      record.previousHash = previousHash;
+      record.auditHash = crypto.createHash('sha256').update(canonical).digest('hex');
+      record.auditSignature = crypto.sign(null, Buffer.from(canonical), privateKey).toString('base64');
+      record.auditSignatureAlgorithm = 'Ed25519';
+    }
+    const line = `${JSON.stringify(record)}\n`;
     await fs.appendFile(currentLogPath, line, 'utf8');
   } finally {
     release();
   }
 
   return record;
+}
+
+const AUDIT_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+
+function auditPrivateKey(value) {
+  const raw = String(value).trim();
+  const seed = /^[0-9a-f]{64}$/i.test(raw) ? Buffer.from(raw, 'hex') : Buffer.from(raw, 'base64');
+  if (seed.length !== 32) throw new Error('AUDIT_LOG_PRIVATE_KEY must be a 32-byte Ed25519 seed');
+  return crypto.createPrivateKey({ key: Buffer.concat([AUDIT_PKCS8_PREFIX, seed]), format: 'der', type: 'pkcs8' });
+}
+
+async function readLastAuditHash(auditLogPath, currentLogPath) {
+  const candidates = [currentLogPath];
+  try {
+    const directory = path.dirname(auditLogPath);
+    const prefix = `${path.basename(auditLogPath)}-`;
+    const files = await fs.readdir(directory);
+    candidates.push(
+      ...files
+        .filter((file) => file.startsWith(prefix) && file.endsWith('.ndjson'))
+        .map((file) => path.join(directory, file))
+        .filter((file) => file !== currentLogPath)
+        .sort()
+        .reverse(),
+    );
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  for (const filePath of candidates) {
+    try {
+      const raw = await fs.readFile(filePath, 'utf8');
+      const lines = raw.trim().split('\n').filter(Boolean);
+      if (lines.length) return JSON.parse(lines[lines.length - 1]).auditHash ?? null;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  return null;
+}
+
+export function verifyAuditRecord(record, publicKey) {
+  if (!record?.auditSignature || !record?.auditHash) return false;
+  const { auditSignature, auditHash, auditSignatureAlgorithm, ...unsigned } = record;
+  if (auditSignatureAlgorithm !== 'Ed25519') return false;
+  const canonical = JSON.stringify(unsigned);
+  return crypto.createHash('sha256').update(canonical).digest('hex') === auditHash
+    && crypto.verify(null, Buffer.from(canonical), publicKey, Buffer.from(auditSignature, 'base64'));
 }
 
 // ---------------------------------------------------------------------------
@@ -946,12 +1003,494 @@ export async function readDidHistory(config, did, { limit = 50, cursor } = {}) {
     ? versions.filter((v) => Number(v.version) > cursorVersion)
     : versions;
 
+
+// ── Indexed query helpers for identity / attestation REST routes (#1273, #1276) ──
+/**
+ * Resolve a DID document from the indexed DID cache.
+ *
+ * @param {string} did
+ * @returns {Promise<object|null>} The resolved DID document, or null if unknown
+ */
+export async function getResolvedDidDocument(did) {
+  if (!did || typeof did !== 'string') return null;
+  try {
+    const doc = await getCachedDidDocument(did);
+    return doc ?? null;
+  } catch (error) {
+    logger.warn({ error: error.message, did }, 'Failed to resolve DID document from cache');
+    return null;
+  }
+}
+
+// ── DID document version history (#1288) ─────────────────────────────────────
+// Each DID's revision history is stored as an append-only NDJSON file under
+// <dataDir>/did-history/<sha256(did)>.ndjson. One JSON object per line:
+//   { version, timestamp, document }
+// Writes go through the same per-file mutex used by the credential store so
+// concurrent updates to the same DID cannot interleave partial lines.
+
+/** In-memory cache of parsed DID histories, keyed by resolved history path. */
+const _didHistoryCache = new Map();
+
+/**
+ * Resolve the on-disk history file path for a DID.
+ *
+ * @param {object} config
+ * @param {string} did
+ * @returns {string}
+ */
+export function getDidHistoryPath(config, did) {
+  const dir = path.join(config?.dataDir || './data', 'did-history');
+  const hash = crypto.createHash('sha256').update(String(did)).digest('hex');
+  return path.join(dir, `${hash}.ndjson`);
+}
+
+/**
+ * Drop cached DID history. When `config`/`did` are omitted the entire cache is
+ * cleared (used by tests that want a full reset).
+ *
+ * @param {object} [config]
+ * @param {string} [did]
+ */
+export function clearDidHistoryCache(config, did) {
+  if (config && did) {
+    _didHistoryCache.delete(getDidHistoryPath(config, did));
+  } else {
+    _didHistoryCache.clear();
+  }
+}
+
+/**
+ * List the current (non-revoked) attestations issued to or by a DID.
+ *
+ * @param {string} did
+ * @returns {Promise<object[]>} Attestation records; empty array when none
+ */
+export async function listAttestationsForDid(did) {
+  if (!did || typeof did !== 'string') return [];
+  const cacheKey = `attestations:did:${did}`;
+  const cached = getCachedQuery(cacheKey);
+  if (cached !== undefined && cached !== null) return cached;
+
+  const attestations = await _readAttestations();
+  const result = attestations.filter(
+    (a) => (a.subject === did || a.issuer === did) && a.status !== 'revoked',
+  );
+  setCachedQuery(cacheKey, result);
+  return result;
+}
+
+/**
+ * Batched variant of {@link listAttestationsForDid} (#1494).
+ *
+ * Reads the attestation index exactly once, however many DIDs are requested,
+ * and groups the current (non-revoked) attestations by DID. Semantics match
+ * `listAttestationsForDid` per DID: an attestation belongs to a DID when the
+ * DID is its subject or its issuer, revoked records are excluded, record
+ * order follows the index, and a DID with no attestations maps to `[]`.
+ * A record whose subject and issuer are the same DID is included once.
+ *
+ * Each DID's result is also written to the same per-DID query cache
+ * `listAttestationsForDid` reads, so a later single-DID lookup can reuse it.
+ *
+ * @param {string[]} dids
+ * @returns {Promise<Map<string, object[]>>} Attestations keyed by DID;
+ *   empty Map when `dids` is not a non-empty array
+ */
+export async function listAttestationsForDids(dids) {
+  const grouped = new Map();
+  if (!Array.isArray(dids) || dids.length === 0) return grouped;
+
+  for (const did of dids) {
+    if (typeof did === 'string' && did && !grouped.has(did)) grouped.set(did, []);
+  }
+  if (grouped.size === 0) return grouped;
+
+  // The single store read for the whole batch — this is what removes the
+  // N+1: resolving attestations for N identities costs one index read,
+  // not one read per identity.
+  const attestations = await _readAttestations();
+  for (const attestation of attestations) {
+    if (!attestation || attestation.status === 'revoked') continue;
+    const { subject, issuer } = attestation;
+    if (grouped.has(subject)) grouped.get(subject).push(attestation);
+    if (issuer !== subject && grouped.has(issuer)) grouped.get(issuer).push(attestation);
+  }
+
+  for (const [did, result] of grouped) {
+    setCachedQuery(`attestations:did:${did}`, result);
+  }
+  return grouped;
+}
+
+/**
+ * Look up a single attestation record by id.
+ *
+ * @param {string} id
+ * @returns {Promise<object|null>} The attestation record (including issuer and
+ *   status), or null if unknown
+ */
+export async function getAttestationById(id) {
+  if (!id || typeof id !== 'string') return null;
+  const cacheKey = `attestation:id:${id}`;
+  const cached = getCachedQuery(cacheKey);
+  if (cached !== undefined && cached !== null) return cached;
+
+  const attestations = await _readAttestations();
+  const record = attestations.find((a) => a.id === id) ?? null;
+  if (record) setCachedQuery(cacheKey, record);
+  return record;
+}
+
+/**
+ * Read the raw attestation index. Returns an empty array when the store has
+ * not been created yet.
+ *
+ * @returns {Promise<object[]>}
+ */
+async function _readAttestations() {
+  const storePath = path.resolve(
+    process.env.ATTESTATION_STORE_PATH ?? path.join(process.env.DATA_DIR ?? './data', 'attestations.json'),
+  );
+  try {
+    const raw = await fs.readFile(storePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed.attestations) ? parsed.attestations : [];
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    logger.warn({ error: error.message, storePath }, 'Failed to read attestation index');
+    return [];
+  }
+}
+
+/**
+ * Parse an NDJSON history file into an ordered array of versions.
+ * Malformed lines are skipped rather than failing the whole read.
+ *
+ * @param {string} raw
+ * @returns {Array<{version: number, timestamp: string, document: object}>}
+ */
+function _parseDidHistory(raw) {
+  const versions = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') versions.push(parsed);
+    } catch {
+      // Skip corrupt lines — history remains best-effort readable.
+    }
+  }
+  versions.sort((a, b) => (a.version ?? 0) - (b.version ?? 0));
+  return versions;
+}
+
+/**
+ * Read all stored versions for a DID (uncached helper).
+ *
+ * @param {object} config
+ * @param {string} did
+ * @returns {Promise<Array<object>>}
+ */
+async function _readDidHistoryFile(config, did) {
+  const filePath = getDidHistoryPath(config, did);
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    return _parseDidHistory(raw);
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+/**
+ * Append a new revision of a DID document to its history.
+ * The version number is derived from the existing history (last + 1) unless an
+ * explicit `version` is supplied in `options`.
+ *
+ * @param {object} config
+ * @param {string} did
+ * @param {object} document - The DID document payload for this revision
+ * @param {object} [options]
+ * @param {number} [options.version] - Explicit version number
+ * @param {string} [options.timestamp] - Explicit ISO timestamp
+ * @returns {Promise<{version: number, timestamp: string, document: object}>}
+ */
+export async function appendDidVersion(config, did, document, options = {}) {
+  if (!did) throw new Error('appendDidVersion requires a DID');
+  const filePath = getDidHistoryPath(config, did);
+  const release = await _acquireFileLock(filePath);
+  try {
+    const existing = await _readDidHistoryFile(config, did);
+    const lastVersion = existing.length > 0 ? Number(existing[existing.length - 1].version) || 0 : 0;
+    const version = Number.isFinite(Number(options.version)) ? Number(options.version) : lastVersion + 1;
+    const timestamp = options.timestamp || new Date().toISOString();
+    const entry = { version, timestamp, document: document ?? null };
+
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.appendFile(filePath, `${JSON.stringify(entry)}\n`, 'utf8');
+    _didHistoryCache.delete(filePath);
+    return entry;
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Read the ordered version history for a DID with cursor-based pagination.
+ * Versions are returned oldest-first. The cursor is the version number to
+ * resume after (exclusive).
+ *
+ * @param {object} config
+ * @param {string} did
+ * @param {object} [opts]
+ * @param {number} [opts.limit=50] - Maximum number of versions to return
+ * @param {number|string} [opts.cursor] - Version number to resume after
+ * @returns {Promise<{items: Array<object>, nextCursor: number|null, total: number}>}
+ */
+export async function readDidHistory(config, did, { limit = 50, cursor } = {}) {
+  const filePath = getDidHistoryPath(config, did);
+  let versions = _didHistoryCache.get(filePath);
+  if (!versions) {
+    versions = await _readDidHistoryFile(config, did);
+    _didHistoryCache.set(filePath, versions);
+  }
+
+  const total = versions.length;
+  const cursorVersion = cursor === undefined || cursor === null || cursor === '' ? null : Number(cursor);
+  const filtered = cursorVersion !== null && Number.isFinite(cursorVersion)
+    ? versions.filter((v) => Number(v.version) > cursorVersion)
+    : versions;
+
   const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : 50;
   const items = filtered.slice(0, max);
   const nextCursor = filtered.length > max ? Number(items[items.length - 1].version) : null;
 
   return { items, nextCursor, total };
 }
+
+// ── IPFS pin reference counting (#1575 / BUG-64) ─────────────────────────────
+// Pins are stored in <dataDir>/ipfs-pins.json as:
+//   { pins: { [cid]: { cid, reference_count, profiles: string[], pinnedAt, updatedAt } } }
+// A CID may be shared by several profiles (e.g. default avatars), so a pin is
+// only released once its reference_count drops to zero. All mutations go
+// through the per-file mutex so concurrent uploads/deletions cannot lose
+// reference-count updates.
+
+/**
+ * Resolve the on-disk path of the IPFS pin index.
+ *
+ * @param {object} config
+ * @returns {string}
+ */
+export function getIpfsPinsPath(config) {
+  return path.join(config?.dataDir || './data', 'ipfs-pins.json');
+}
+
+/**
+ * Read the raw pin index (uncached). Returns an empty map when the file does
+ * not exist yet.
+ *
+ * @param {object} config
+ * @returns {Promise<Record<string, object>>}
+ */
+async function _readIpfsPins(config) {
+  const filePath = getIpfsPinsPath(config);
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed.pins === 'object' && parsed.pins !== null ? parsed.pins : {};
+  } catch (error) {
+    if (error.code === 'ENOENT') return {};
+    throw error;
+  }
+}
+
+/**
+ * Persist the pin index atomically.
+ *
+ * @param {object} config
+ * @param {Record<string, object>} pins
+ * @returns {Promise<void>}
+ */
+async function _writeIpfsPins(config, pins) {
+  const filePath = getIpfsPinsPath(config);
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await writeAtomic(filePath, JSON.stringify({ pins }, null, 2));
+}
+
+/**
+ * Normalise a pin record, deriving a reference count from the profile list
+ * when the stored count is missing or stale.
+ *
+ * @param {object} record
+ * @returns {{cid: string, reference_count: number, profiles: string[], pinnedAt: string|null, updatedAt: string|null}}
+ */
+function _normalizePinRecord(record) {
+  const profiles = Array.isArray(record?.profiles) ? [...new Set(record.profiles.filter(Boolean))] : [];
+  const stored = Number(record?.reference_count);
+  const reference_count = Number.isFinite(stored) && stored >= 0 ? stored : profiles.length;
+  return {
+    cid: record?.cid,
+    reference_count,
+    profiles,
+    pinnedAt: record?.pinnedAt ?? null,
+    updatedAt: record?.updatedAt ?? null,
+  };
+}
+
+/**
+ * Record a pin reference for a CID on behalf of a profile. Increments the
+ * reference count (idempotent per profile: re-uploading the same CID for the
+ * same profile does not double count).
+ *
+ * @param {object} config
+ * @param {string} cid
+ * @param {string} [profileId] - Profile that references the CID
+ * @returns {Promise<{cid: string, reference_count: number, profiles: string[], pinnedAt: string|null, updatedAt: string|null}>}
+ */
+export async function registerIpfsPin(config, cid, profileId) {
+  if (!cid || typeof cid !== 'string') throw new Error('registerIpfsPin requires a CID');
+  const filePath = getIpfsPinsPath(config);
+  const release = await _acquireFileLock(filePath);
+  try {
+    const pins = await _readIpfsPins(config);
+    const now = new Date().toISOString();
+    const existing = pins[cid] ? _normalizePinRecord(pins[cid]) : null;
+    const profiles = existing ? [...existing.profiles] : [];
+
+    if (profileId && !profiles.includes(profileId)) profiles.push(profileId);
+
+    const reference_count = profileId
+      ? profiles.length
+      : (existing ? existing.reference_count + 1 : 1);
+
+    const record = {
+      cid,
+      reference_count,
+      profiles,
+      pinnedAt: existing?.pinnedAt ?? now,
+      updatedAt: now,
+    };
+    pins[cid] = record;
+    await _writeIpfsPins(config, pins);
+    return record;
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Release a pin reference for a CID on behalf of a profile. Decrements the
+ * reference count and removes the pin record only when the count reaches zero.
+ *
+ * @param {object} config
+ * @param {string} cid
+ * @param {string} [profileId] - Profile whose reference is being released
+ * @returns {Promise<{cid: string, reference_count: number, shouldUnpin: boolean, remainingProfiles: string[]}>}
+ */
+export async function releaseIpfsPin(config, cid, profileId) {
+  if (!cid || typeof cid !== 'string') throw new Error('releaseIpfsPin requires a CID');
+  const filePath = getIpfsPinsPath(config);
+  const release = await _acquireFileLock(filePath);
+  try {
+    const pins = await _readIpfsPins(config);
+    const existing = pins[cid] ? _normalizePinRecord(pins[cid]) : null;
+    if (!existing) {
+      return { cid, reference_count: 0, shouldUnpin: false, remainingProfiles: [] };
+    }
+
+    const profiles = profileId
+      ? existing.profiles.filter((p) => p !== profileId)
+      : [...existing.profiles];
+
+    const reference_count = profileId
+      ? profiles.length
+      : Math.max(0, existing.reference_count - 1);
+
+    if (reference_count <= 0) {
+      delete pins[cid];
+      await _writeIpfsPins(config, pins);
+      return { cid, reference_count: 0, shouldUnpin: true, remainingProfiles: [] };
+    }
+
+    pins[cid] = {
+      ...existing,
+      reference_count,
+      profiles,
+      updatedAt: new Date().toISOString(),
+    };
+    await _writeIpfsPins(config, pins);
+    return { cid, reference_count, shouldUnpin: false, remainingProfiles: profiles };
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Check whether a CID is still referenced by any profile other than the one
+ * being deleted.
+ *
+ * @param {object} config
+ * @param {string} cid
+ * @param {string} [excludeProfileId] - Profile being deleted
+ * @returns {Promise<{referenced: boolean, reference_count: number, profiles: string[]}>}
+ */
+export async function isIpfsCidReferenced(config, cid, excludeProfileId) {
+  if (!cid || typeof cid !== 'string') return { referenced: false, reference_count: 0, profiles: [] };
+  const pins = await _readIpfsPins(config);
+  const existing = pins[cid] ? _normalizePinRecord(pins[cid]) : null;
+  if (!existing) return { referenced: false, reference_count: 0, profiles: [] };
+
+  const remaining = excludeProfileId
+    ? existing.profiles.filter((p) => p !== excludeProfileId)
+    : existing.profiles;
+  const reference_count = excludeProfileId
+    ? remaining.length
+    : existing.reference_count;
+
+  return { referenced: reference_count > 0, reference_count, profiles: remaining };
+}
+
+/**
+ * GDPR deletion path: release the deleted profile's reference to a CID and
+ * schedule an IPFS unpin only when no other profile still references it.
+ *
+ * @param {object} config
+ * @param {string} cid
+ * @param {string} profileId - Profile being deleted
+ * @param {Function} [unpinFn] - Optional unpin callback; defaults to a no-op
+ * @returns {Promise<{cid: string, unpinned: boolean, reference_count: number}>}
+ */
+export async function handleGdprIpfsDeletion(config, cid, profileId, unpinFn) {
+  if (!cid || typeof cid !== 'string') {
+    return { cid: cid ?? null, unpinned: false, reference_count: 0 };
+  }
+
+  const { referenced, reference_count } = await isIpfsCidReferenced(config, cid, profileId);
+  if (referenced) {
+    // Another profile still uses this CID — keep the pin, just drop our ref.
+    const result = await releaseIpfsPin(config, cid, profileId);
+    logger.info(
+      { cid, profileId, reference_count: result.reference_count },
+      'Skipping IPFS unpin: CID still referenced by other profiles',
+    );
+    return { cid, unpinned: false, reference_count: result.reference_count };
+  }
+
+  const result = await releaseIpfsPin(config, cid, profileId);
+  if (!result.shouldUnpin) {
+    return { cid, unpinned: false, reference_count: result.reference_count };
+  }
+
+  if (typeof unpinFn === 'function') {
+    await unpinFn(cid);
+  }
+  logger.info({ cid, profileId }, 'Scheduled IPFS unpin: reference count reached zero');
+  return { cid, unpinned: true, reference_count: 0 };
+}
+
 // ── Expiry scanner watermark persistence ──────────────────────────────────────
 /**
  * Get the path where the expiry watermark is stored.

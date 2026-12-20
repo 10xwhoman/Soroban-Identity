@@ -41,6 +41,202 @@ async function inIndexerSpan(name, attributes, operation) {
   });
 }
 
+/** Schema version emitted by the current contract build. */
+const CURRENT_SCHEMA_VERSION = 1;
+const SUPPORTED_SCHEMA_VERSIONS = [1, 2];
+
+// Ledger timing defaults (#1570). Stellar's protocol targets a 5s close time,
+// but the real average drifts, so expiry math must use live Horizon data.
+const DEFAULT_LEDGER_AVG_CLOSE_TIME_SECONDS = 5;
+const LEDGER_TIMING_SAMPLE_SIZE = 100;
+const LEDGER_TIMING_CACHE_TTL_MS = 60000;
+const LEDGER_TIMING_FETCH_TIMEOUT_MS = 5000;
+
+/**
+ * Parse a Horizon timestamp (ISO string or epoch ms/seconds) into epoch ms.
+ *
+ * @param {string|number|Date|null|undefined} value
+ * @returns {number|null}
+ */
+function parseCloseTimeMs(value) {
+  if (value == null) return null;
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    // Heuristic: values below 1e12 are seconds, not milliseconds.
+    return value < 1e12 ? value * 1000 : value;
+  }
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Compute the average ledger close time (in seconds) from a list of ledger
+ * records ordered oldest -> newest. Returns null when fewer than two usable
+ * close times are present.
+ *
+ * @param {object[]} ledgers
+ * @returns {number|null}
+ */
+function averageCloseTimeSeconds(ledgers) {
+  if (!Array.isArray(ledgers) || ledgers.length < 2) return null;
+  const times = ledgers
+    .map((l) => parseCloseTimeMs(l && (l.closed_at || l.closedAt || l.close_time)))
+    .filter((t) => t != null);
+  if (times.length < 2) return null;
+  // Records may arrive newest-first; sort ascending so deltas are positive.
+  times.sort((a, b) => a - b);
+  const spanMs = times[times.length - 1] - times[0];
+  const intervals = times.length - 1;
+  if (spanMs <= 0 || intervals <= 0) return null;
+  return spanMs / intervals / 1000;
+}
+
+/**
+ * Fetch current ledger timing from Horizon: the latest ledger sequence and
+ * close time plus the average close time over the last 100 ledgers.
+ *
+ * Results are cached for LEDGER_TIMING_CACHE_TTL_MS. On any failure the
+ * previous cached value (if any) is returned, or a graceful fallback using
+ * the protocol's 5s target close time and the local clock.
+ *
+ * @param {object} [options]
+ * @param {string} [options.horizonUrl] - Horizon base URL.
+ * @param {object} [options.server] - Horizon.Server-like instance (for tests).
+ * @param {Function} [options.fetchImpl] - fetch implementation (for tests).
+ * @param {number} [options.sampleSize] - Number of ledgers to average.
+ * @param {number} [options.cacheTtlMs] - Cache lifetime in milliseconds.
+ * @param {number} [options.timeoutMs] - Per-request timeout in milliseconds.
+ * @param {object} [options.logger] - Logger with warn/error methods.
+ * @returns {Promise<{currentLedger: number, currentCloseTimeMs: number, avgCloseTimeSeconds: number, source: string}>}
+ */
+async function fetchLedgerTiming(options = {}) {
+  const horizonUrl =
+    options.horizonUrl || process.env.HORIZON_URL || 'https://horizon.stellar.org';
+  const sampleSize = options.sampleSize || LEDGER_TIMING_SAMPLE_SIZE;
+  const cacheTtlMs =
+    options.cacheTtlMs != null ? options.cacheTtlMs : LEDGER_TIMING_CACHE_TTL_MS;
+  const timeoutMs =
+    options.timeoutMs != null ? options.timeoutMs : LEDGER_TIMING_FETCH_TIMEOUT_MS;
+  const logger = options.logger || console;
+
+  const cacheKey = `${horizonUrl}|${sampleSize}`;
+  const cached = ledgerTimingCache.get(cacheKey);
+  const now = Date.now();
+  if (cached && now - cached.fetchedAt < cacheTtlMs) {
+    return { ...cached.value };
+  }
+
+  const fallback = (reason) => {
+    if (cached) {
+      if (logger && typeof logger.warn === 'function') {
+        logger.warn(
+          `[horizon-indexer] Ledger timing refresh failed (${reason}); using cached value.`
+        );
+      }
+      return { ...cached.value };
+    }
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(
+        `[horizon-indexer] Ledger timing unavailable (${reason}); falling back to ` +
+          `${DEFAULT_LEDGER_AVG_CLOSE_TIME_SECONDS}s average close time.`
+      );
+    }
+    return {
+      currentLedger: null,
+      currentCloseTimeMs: Date.now(),
+      avgCloseTimeSeconds: DEFAULT_LEDGER_AVG_CLOSE_TIME_SECONDS,
+      source: 'fallback',
+    };
+  };
+
+  try {
+    const server = options.server || new Horizon.Server(horizonUrl);
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
+
+    const withTimeout = (promise) => {
+      if (!timeoutMs || typeof setTimeout !== 'function') return promise;
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Horizon request timed out')), timeoutMs);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+      });
+      return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+    };
+
+    const latest = await withTimeout(server.ledgers().order('desc').limit(1).call());
+    const latestRecord =
+      latest && latest.records && latest.records.length > 0 ? latest.records[0] : null;
+    if (!latestRecord) {
+      return fallback('no ledgers returned');
+    }
+
+    const currentLedger = Number(latestRecord.sequence);
+    const currentCloseTimeMs = parseCloseTimeMs(latestRecord.closed_at);
+    if (!Number.isFinite(currentLedger) || currentCloseTimeMs == null) {
+      return fallback('malformed latest ledger record');
+    }
+
+    let avgCloseTimeSeconds = null;
+    if (typeof fetchImpl === 'function') {
+      try {
+        const url = new URL('/ledgers', horizonUrl);
+        url.searchParams.set('order', 'desc');
+        url.searchParams.set('limit', String(sampleSize));
+        const res = await withTimeout(fetchImpl(url.toString()));
+        if (res && res.ok) {
+          const body = await res.json();
+          avgCloseTimeSeconds = averageCloseTimeSeconds(body && body._embedded && body._embedded.records);
+        }
+      } catch (err) {
+        // Fall through to the per-ledger close time below.
+      }
+    }
+
+    if (avgCloseTimeSeconds == null) {
+      // Fallback: derive the average from the latest ledger's close time and
+      // the protocol's 5s target when the sample request is unavailable.
+      avgCloseTimeSeconds = DEFAULT_LEDGER_AVG_CLOSE_TIME_SECONDS;
+    }
+
+    const value = {
+      currentLedger,
+      currentCloseTimeMs,
+      avgCloseTimeSeconds,
+      source: 'horizon',
+    };
+    ledgerTimingCache.set(cacheKey, { value, fetchedAt: Date.now() });
+    return { ...value };
+  } catch (err) {
+    return fallback(err && err.message ? err.message : String(err));
+  }
+}
+
+/**
+ * Compute the Unix timestamp (ms) at which `expiryLedger` closes, using live
+ * ledger timing: currentCloseTime + (expiryLedger - currentLedger) * avgCloseTime.
+ *
+ * @param {number} expiryLedger
+ * @param {object} [timing] - Result of fetchLedgerTiming(); fetched if omitted.
+ * @returns {Promise<number>} expiry time in epoch milliseconds
+ */
+async function computeExpiryTimeMs(expiryLedger, timing) {
+  const t = timing || (await fetchLedgerTiming());
+  const ledger = Number(expiryLedger);
+  if (!Number.isFinite(ledger)) return NaN;
+  const currentLedger = Number.isFinite(t.currentLedger) ? t.currentLedger : ledger;
+  const avg = Number.isFinite(t.avgCloseTimeSeconds)
+    ? t.avgCloseTimeSeconds
+    : DEFAULT_LEDGER_AVG_CLOSE_TIME_SECONDS;
+  return t.currentCloseTimeMs + (ledger - currentLedger) * avg * 1000;
+}
+
+// Cache of ledger timing keyed by horizonUrl|sampleSize.
+const ledgerTimingCache = new Map();
+
 /**
  * Decode a base64-encoded XDR ScVal into a plain JS value where possible.
  * Falls back to the raw base64 string if decoding fails.
@@ -70,14 +266,39 @@ function decodeTopics(topics) {
 }
 
 /**
- * Normalize a raw Horizon contract event into a row suitable for the
- * `contract_events` table.
+ * Extract the schema_version from a raw Horizon event. The version is
+ * expected as the first topic (u32 ScVal) or as an explicit
+ * `schemaVersion` / `schema_version` field. Events without a version are
+ * treated as v1 for backwards compatibility with pre-versioning contracts.
  *
  * @param {object} event
- * @returns {object}
+ * @returns {number}
  */
-function normalizeEvent(event) {
-  return {
+function extractSchemaVersion(event) {
+  const explicit =
+    event.schemaVersion != null ? event.schemaVersion : event.schema_version;
+  if (explicit != null) {
+    const parsed = Number(explicit);
+    if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+  }
+
+  const rawTopics = event.topic || event.topics;
+  if (Array.isArray(rawTopics) && rawTopics.length > 0) {
+    const first = decodeScVal(rawTopics[0]);
+    if (typeof first === 'number' && Number.isInteger(first) && first >= 0) {
+      return first;
+    }
+  }
+
+  return CURRENT_SCHEMA_VERSION;
+}
+
+/**
+ * Versioned decoder registry. Each decoder receives the raw event and
+ * returns the normalized row fields (without `raw`).
+ */
+const EVENT_DECODERS = {
+  1: (event) => ({
     id: event.id,
     contract_id: event.contractId || event.contract_id || null,
     ledger: event.ledger != null ? Number(event.ledger) : null,
@@ -92,6 +313,34 @@ function normalizeEvent(event) {
         : event.in_successful_contract_call != null
           ? event.in_successful_contract_call
           : null,
+  }),
+  2: (event) => {
+    const base = EVENT_DECODERS[1](event);
+    // v2 carries a leading schema_version topic; strip it from topics.
+    const rawTopics = event.topic || event.topics;
+    if (Array.isArray(rawTopics) && rawTopics.length > 0) {
+      base.topics = decodeTopics(rawTopics.slice(1));
+    }
+    return base;
+  },
+};
+
+/**
+ * Normalize a raw Horizon contract event into a row suitable for the
+ * `contract_events` table, dispatching to the decoder for its
+ * schema_version. Returns null when the version is unknown so the caller
+ * can route the event to the holding table.
+ *
+ * @param {object} event
+ * @returns {object|null}
+ */
+function normalizeEvent(event) {
+  const schemaVersion = extractSchemaVersion(event);
+  const decoder = EVENT_DECODERS[schemaVersion];
+  if (!decoder) return null;
+  return {
+    schema_version: schemaVersion,
+    ...decoder(event),
     raw: event,
   };
 }
@@ -152,6 +401,7 @@ class HorizonIndexer {
         ? options.deadLetterPublisher
         : deadLetterPublisherFromEnv();
     this.onDeadLetter = options.onDeadLetter || null;
+    this.onEvent = options.onEvent || null;
     // eventId -> consecutive processing failures
     this.eventAttempts = new Map();
     // eventIds already moved to the DLQ; never dead-letter twice
@@ -210,9 +460,10 @@ class HorizonIndexer {
   async upsertEvent(ev) {
     await this.db.query(
       `INSERT INTO contract_events
-         (id, contract_id, ledger, ledger_closed_at, paging_token, type, topics, value, in_successful_contract_call, raw, indexed_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+         (id, schema_version, contract_id, ledger, ledger_closed_at, paging_token, type, topics, value, in_successful_contract_call, raw, indexed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
        ON CONFLICT (id) DO UPDATE SET
+         schema_version = EXCLUDED.schema_version,
          contract_id = EXCLUDED.contract_id,
          ledger = EXCLUDED.ledger,
          ledger_closed_at = EXCLUDED.ledger_closed_at,
@@ -225,6 +476,7 @@ class HorizonIndexer {
          indexed_at = NOW()`,
       [
         ev.id,
+        ev.schema_version != null ? ev.schema_version : CURRENT_SCHEMA_VERSION,
         ev.contract_id,
         ev.ledger,
         ev.ledger_closed_at,
@@ -234,6 +486,33 @@ class HorizonIndexer {
         JSON.stringify(ev.value),
         ev.in_successful_contract_call,
         JSON.stringify(ev.raw),
+      ]
+    );
+  }
+
+  /**
+   * Write an event with an unknown schema_version to the holding table
+   * for manual review. Idempotent on the event id.
+   *
+   * @param {object} rawEvent
+   * @param {number} schemaVersion
+   * @returns {Promise<void>}
+   */
+  async holdUnknownEvent(rawEvent, schemaVersion) {
+    await this.db.query(
+      `INSERT INTO contract_events_holding
+         (id, schema_version, contract_id, raw, reason, created_at)
+       VALUES ($1, $2, $3, $4, $5, NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         schema_version = EXCLUDED.schema_version,
+         raw = EXCLUDED.raw,
+         reason = EXCLUDED.reason`,
+      [
+        rawEvent.id,
+        schemaVersion,
+        rawEvent.contractId || rawEvent.contract_id || null,
+        JSON.stringify(rawEvent),
+        `unsupported schema_version ${schemaVersion}`,
       ]
     );
   }
@@ -287,6 +566,14 @@ class HorizonIndexer {
   async replayDeadLetter(message) {
     const raw = message && message.event ? message.event : message;
     const ev = normalizeEvent(raw);
+    if (!ev) {
+      const schemaVersion = extractSchemaVersion(raw);
+      await this.holdUnknownEvent(raw, schemaVersion);
+      this.logger.warn(
+        `[horizon-indexer] Replayed event ${raw && raw.id} has unsupported schema_version ${schemaVersion}; moved to holding table.`
+      );
+      return;
+    }
     await this.upsertEvent(ev);
     this.eventAttempts.delete(ev.id);
     this.deadLetteredEventIds.delete(ev.id);
@@ -318,6 +605,15 @@ class HorizonIndexer {
         await this.upsertEvent(ev);
         this.eventAttempts.delete(ev.id);
         count += 1;
+        if (this.onEvent) {
+          try {
+            await this.onEvent(ev);
+          } catch (notificationError) {
+            this.logger.error(
+              `[horizon-indexer] Notification callback failed for ${ev.id}: ${notificationError.message}`,
+            );
+          }
+        }
       } catch (err) {
         const attempts = (this.eventAttempts.get(ev.id) || 0) + 1;
         this.eventAttempts.set(ev.id, attempts);
@@ -378,37 +674,50 @@ class HorizonIndexer {
    * @returns {Promise<void>}
    */
   async pollContract(contractId) {
-    return inIndexerSpan(
-      'indexer.contract.poll',
-      { 'indexer.contract_id': contractId },
-      async (span) => {
-        let cursor = await this.getCursor(contractId);
-        let hasMore = true;
-        let pageCount = 0;
-        let eventCount = 0;
+    let cursor = await this.getCursor(contractId);
+    let hasMore = true;
 
-        while (hasMore && !this.stopping) {
-          const { events, nextCursor } = await this.fetchPage(contractId, cursor);
-          pageCount += 1;
-          if (events.length === 0) {
-            hasMore = false;
-            break;
-          }
+    while (hasMore && !this.stopping) {
+      const { events, nextCursor } = await this.fetchPage(contractId, cursor);
 
-          await this.upsertEvents(events.map(normalizeEvent));
-          eventCount += events.length;
-          if (nextCursor && nextCursor !== cursor) {
-            cursor = nextCursor;
-            await this.setCursor(contractId, cursor);
-          } else {
-            hasMore = false;
-          }
-          if (events.length < this.pageLimit) hasMore = false;
+      if (events.length === 0) {
+        hasMore = false;
+        break;
+      }
+
+      const normalized = [];
+      for (const rawEvent of events) {
+        const ev = normalizeEvent(rawEvent);
+        if (ev) {
+          normalized.push(ev);
+          continue;
         }
-        span.setAttribute('indexer.pages', pageCount);
-        span.setAttribute('indexer.events', eventCount);
-      },
-    );
+        const schemaVersion = extractSchemaVersion(rawEvent);
+        this.logger.warn(
+          `[horizon-indexer] Event ${rawEvent && rawEvent.id} has unsupported schema_version ${schemaVersion}; writing to holding table.`
+        );
+        try {
+          await this.holdUnknownEvent(rawEvent, schemaVersion);
+        } catch (holdErr) {
+          this.logger.error(
+            `[horizon-indexer] Failed to write event ${rawEvent && rawEvent.id} to holding table:`,
+            holdErr && holdErr.message ? holdErr.message : holdErr
+          );
+        }
+      }
+      await this.upsertEvents(normalized);
+
+      if (nextCursor && nextCursor !== cursor) {
+        cursor = nextCursor;
+        await this.setCursor(contractId, cursor);
+      } else {
+        hasMore = false;
+      }
+
+      if (events.length < this.pageLimit) {
+        hasMore = false;
+      }
+    }
   }
 
   /**
@@ -515,4 +824,19 @@ class HorizonIndexer {
   }
 }
 
-export { HorizonIndexer, decodeScVal, decodeTopics, normalizeEvent };
+export {
+  HorizonIndexer,
+  decodeScVal,
+  decodeTopics,
+  normalizeEvent,
+  extractSchemaVersion,
+  CURRENT_SCHEMA_VERSION,
+  SUPPORTED_SCHEMA_VERSIONS,
+  fetchLedgerTiming,
+  computeExpiryTimeMs,
+  averageCloseTimeSeconds,
+  parseCloseTimeMs,
+  DEFAULT_LEDGER_AVG_CLOSE_TIME_SECONDS,
+  LEDGER_TIMING_SAMPLE_SIZE,
+  LEDGER_TIMING_CACHE_TTL_MS,
+};

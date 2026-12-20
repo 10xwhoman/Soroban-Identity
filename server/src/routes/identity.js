@@ -8,6 +8,7 @@ import { validateDid, validateAttestationId, validateSignedXdr } from '../valida
 import { buildFeeBumpXdr, FeeBumpError, inspectSorobanInvocation } from '../fee-bump.js';
 import { scValToNative } from '@stellar/stellar-sdk';
 import { createDispute, listDisputes, resolveDispute, DisputeError } from '../disputes.js';
+import { withIdempotency } from '../idempotency.js';
 
 const MAX_BATCH_ATTESTATIONS = 50;
 
@@ -167,101 +168,103 @@ export function createIdentityRouter({ config, soroban, logger = console, realti
 
     if (req.method === 'POST' && path === '/identity') {
       if (!(await requireAuth(req, res, config, ['credentials:write']))) return true;
-      const body = await readBody(req, res, config);
-      if (!body) return true;
-      const checked = validateSignedTransaction(body.signedXdr, config, {});
-      if (checked.error) return handledJson(res, 400, checked.error);
-      try {
-        const transaction = await soroban.submitSignedXdr(checked.signedXdr);
-        return handledJson(res, 200, transaction);
-      } catch (error) {
-        logger.error?.({ error: error.message }, 'Failed to submit signed identity transaction');
-        return errorResponse(res, 502, 'TRANSACTION_SUBMISSION_FAILED', 'The signed identity transaction could not be submitted.');
-      }
+      return withIdempotency(req, res, { logger }, async () => {
+        const body = await readBody(req, res, config);
+        if (!body) return true;
+        const checked = validateSignedTransaction(body.signedXdr, config, {});
+        if (checked.error) return handledJson(res, 400, checked.error);
+        try {
+          const transaction = await soroban.submitSignedXdr(checked.signedXdr);
+          return handledJson(res, 200, transaction);
+        } catch (error) {
+          logger.error?.({ error: error.message }, 'Failed to submit signed identity transaction');
+          return errorResponse(res, 502, 'TRANSACTION_SUBMISSION_FAILED', 'The signed identity transaction could not be submitted.');
+        }
+      });
     }
 
     if (req.method === 'POST' && (path === '/attestation' || path === '/attestation/batch')) {
       if (!(await requireAuth(req, res, config, ['credentials:write']))) return true;
-      const body = await readBody(req, res, config);
-      if (!body) return true;
-      const isBatch = path.endsWith('/batch');
-      const contractId = config.contracts?.credential;
-      if (!contractId) return errorResponse(res, 503, 'CONTRACT_NOT_CONFIGURED', 'Credential manager contract is not configured.');
-      const checked = validateSignedTransaction(body.signedXdr, config, {
-        contract: contractId,
-        methods: isBatch ? ['issue_attestations_batch'] : ['issue_attestation'],
+      return withIdempotency(req, res, { logger }, async () => {
+        const body = await readBody(req, res, config);
+        if (!body) return true;
+        const isBatch = path.endsWith('/batch');
+        const contractId = config.contracts?.credential;
+        if (!contractId) return errorResponse(res, 503, 'CONTRACT_NOT_CONFIGURED', 'Credential manager contract is not configured.');
+        const checked = validateSignedTransaction(body.signedXdr, config, {
+          contract: contractId,
+          methods: isBatch ? ['issue_attestations_batch'] : ['issue_attestation'],
+        });
+        if (checked.error) return handledJson(res, 400, checked.error);
+        const args = checked.invocation.args ?? [];
+        if (args[0]?.type !== 'scvAddress') {
+          return errorResponse(res, 400, 'INVALID_ATTESTATION_ISSUER', 'The signed attestation transaction must contain an issuer address.');
+        }
+        const signedIssuer = invocationArgument(args[0]);
+        if (req.issuer && !sameAccount(req.issuer, signedIssuer)) {
+          return errorResponse(res, 403, 'ATTESTATION_ISSUER_MISMATCH', 'The signed issuer must match the authenticated issuer.');
+        }
+        let count = 1;
+        if (isBatch) {
+          // Contract arguments are (issuer, entries); the vector is inspected
+          // from the signed transaction itself, not a caller-supplied count.
+          const entryVector = args[1];
+          count = batchLength(entryVector);
+          if (count === null || count === 0) return errorResponse(res, 400, 'INVALID_BATCH', 'Batch transaction must contain between 1 and 50 attestations.');
+          if (count > MAX_BATCH_ATTESTATIONS) return errorResponse(res, 400, 'BATCH_TOO_LARGE', `At most ${MAX_BATCH_ATTESTATIONS} attestations may be issued in one transaction.`);
+        }
+        try {
+          const transaction = await soroban.submitSignedXdr(checked.signedXdr);
+          return handledJson(res, 202, { count, transaction });
+        } catch (error) {
+          logger.error?.({ error: error.message, batch: isBatch }, 'Failed to submit signed attestation transaction');
+          return errorResponse(res, 502, 'TRANSACTION_SUBMISSION_FAILED', 'The signed attestation transaction could not be submitted.');
+        }
       });
-      if (checked.error) return handledJson(res, 400, checked.error);
-      const args = checked.invocation.args ?? [];
-      if (args[0]?.type !== 'scvAddress') {
-        return errorResponse(res, 400, 'INVALID_ATTESTATION_ISSUER', 'The signed attestation transaction must contain an issuer address.');
-      }
-      const signedIssuer = invocationArgument(args[0]);
-      if (req.issuer && !sameAccount(req.issuer, signedIssuer)) {
-        return errorResponse(res, 403, 'ATTESTATION_ISSUER_MISMATCH', 'The signed issuer must match the authenticated issuer.');
-      }
-      const schemaArgument = args[isBatch ? 2 : 5];
-      if (!isBytes32ScVal(schemaArgument)) {
-        return errorResponse(res, 400, 'INVALID_SCHEMA_ID', 'The signed attestation transaction must include a 32-byte registered schema ID.');
-      }
-      let count = 1;
-      if (isBatch) {
-        // Contract arguments are (issuer, entries, schema_id); the vector is inspected
-        // from the signed transaction itself, not a caller-supplied count.
-        const entryVector = args[1];
-        count = batchLength(entryVector);
-        if (count === null || count === 0) return errorResponse(res, 400, 'INVALID_BATCH', 'Batch transaction must contain between 1 and 50 attestations.');
-        if (count > MAX_BATCH_ATTESTATIONS) return errorResponse(res, 400, 'BATCH_TOO_LARGE', `At most ${MAX_BATCH_ATTESTATIONS} attestations may be issued in one transaction.`);
-      }
-      try {
-        const transaction = await soroban.submitSignedXdr(checked.signedXdr);
-        return handledJson(res, 202, { count, transaction });
-      } catch (error) {
-        logger.error?.({ error: error.message, batch: isBatch }, 'Failed to submit signed attestation transaction');
-        return errorResponse(res, 502, 'TRANSACTION_SUBMISSION_FAILED', 'The signed attestation transaction could not be submitted.');
-      }
     }
 
     const revokeMatch = path.match(/^\/attestation\/([^/]+)$/);
     if (req.method === 'DELETE' && revokeMatch) {
       if (!(await requireAuth(req, res, config, ['credentials:write']))) return true;
-      let rawId;
-      try { rawId = decodeURIComponent(revokeMatch[1]); } catch { return errorResponse(res, 400, 'INVALID_ATTESTATION_ID', 'Attestation id is malformed.'); }
-      const validId = validateAttestationId(rawId);
-      if (!validId.ok) return handledJson(res, 400, validId.error);
-      const record = await getAttestation(soroban, validId.id);
-      if (!record) return errorResponse(res, 404, 'ATTESTATION_NOT_FOUND', 'Attestation was not found.');
-      const caller = req.issuer ?? req.userId;
-      if (caller && !sameAccount(caller, record.issuer) && !req.apiKeyScopes?.includes('*')) {
-        return errorResponse(res, 403, 'FORBIDDEN', 'Only the attestation issuer may revoke it.');
-      }
-      const body = await readBody(req, res, config);
-      if (!body) return true;
-      const checked = validateSignedTransaction(body.signedXdr, config, {
-        contract: config.contracts?.credential,
-        methods: ['revoke_attestation'],
+      return withIdempotency(req, res, { logger }, async () => {
+        let rawId;
+        try { rawId = decodeURIComponent(revokeMatch[1]); } catch { return errorResponse(res, 400, 'INVALID_ATTESTATION_ID', 'Attestation id is malformed.'); }
+        const validId = validateAttestationId(rawId);
+        if (!validId.ok) return handledJson(res, 400, validId.error);
+        const record = await getAttestation(soroban, validId.id);
+        if (!record) return errorResponse(res, 404, 'ATTESTATION_NOT_FOUND', 'Attestation was not found.');
+        const caller = req.issuer ?? req.userId;
+        if (caller && !sameAccount(caller, record.issuer) && !req.apiKeyScopes?.includes('*')) {
+          return errorResponse(res, 403, 'FORBIDDEN', 'Only the attestation issuer may revoke it.');
+        }
+        const body = await readBody(req, res, config);
+        if (!body) return true;
+        const checked = validateSignedTransaction(body.signedXdr, config, {
+          contract: config.contracts?.credential,
+          methods: ['revoke_attestation'],
+        });
+        if (checked.error) return handledJson(res, 400, checked.error);
+        const args = checked.invocation.args ?? [];
+        if (args.length !== 2 || args[0]?.type !== 'scvAddress' || args[1]?.type !== 'scvBytes') {
+          return errorResponse(res, 400, 'INVALID_REVOKE_ARGUMENTS', 'The signed revocation must contain an issuer address and attestation byte ID.');
+        }
+        const signedIssuer = invocationArgument(args[0]);
+        const signedId = invocationArgument(args[1]);
+        if (!sameAccount(signedIssuer, record.issuer)) {
+          return errorResponse(res, 400, 'ATTESTATION_ISSUER_MISMATCH', 'The signed revocation issuer does not match the attestation issuer.');
+        }
+        if (normalizeId(signedId) !== normalizeId(validId.id)) {
+          return errorResponse(res, 400, 'ATTESTATION_ID_MISMATCH', 'The signed revocation id does not match the requested attestation id.');
+        }
+        try {
+          const transaction = await soroban.submitSignedXdr(checked.signedXdr);
+          realtime?.emitAttestationEvent?.('revoked', { id: validId.id, subject: record.subject, issuer: record.issuer });
+          return handledJson(res, 200, { attestationId: validId.id, transaction });
+        } catch (error) {
+          logger.error?.({ error: error.message, attestationId: validId.id }, 'Failed to submit attestation revocation');
+          return errorResponse(res, 502, 'TRANSACTION_SUBMISSION_FAILED', 'The revocation transaction could not be submitted.');
+        }
       });
-      if (checked.error) return handledJson(res, 400, checked.error);
-      const args = checked.invocation.args ?? [];
-      if (args.length !== 2 || args[0]?.type !== 'scvAddress' || args[1]?.type !== 'scvBytes') {
-        return errorResponse(res, 400, 'INVALID_REVOKE_ARGUMENTS', 'The signed revocation must contain an issuer address and attestation byte ID.');
-      }
-      const signedIssuer = invocationArgument(args[0]);
-      const signedId = invocationArgument(args[1]);
-      if (!sameAccount(signedIssuer, record.issuer)) {
-        return errorResponse(res, 400, 'ATTESTATION_ISSUER_MISMATCH', 'The signed revocation issuer does not match the attestation issuer.');
-      }
-      if (normalizeId(signedId) !== normalizeId(validId.id)) {
-        return errorResponse(res, 400, 'ATTESTATION_ID_MISMATCH', 'The signed revocation id does not match the requested attestation id.');
-      }
-      try {
-        const transaction = await soroban.submitSignedXdr(checked.signedXdr);
-        realtime?.emitAttestationEvent?.('revoked', { id: validId.id, subject: record.subject, issuer: record.issuer });
-        return handledJson(res, 200, { attestationId: validId.id, transaction });
-      } catch (error) {
-        logger.error?.({ error: error.message, attestationId: validId.id }, 'Failed to submit attestation revocation');
-        return errorResponse(res, 502, 'TRANSACTION_SUBMISSION_FAILED', 'The revocation transaction could not be submitted.');
-      }
     }
 
     // Claim dispute workflow (#1489): raise a dispute against an

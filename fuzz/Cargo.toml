@@ -66,3 +66,9 @@ doc = false
 # Fuzzing requires debug info for useful stack traces
 opt-level = 3
 debug = true
+
+[[bin]]
+name = "fuzz_delegate_did"
+path = "fuzz_targets/fuzz_delegate_did.rs"
+test = false
+doc = false

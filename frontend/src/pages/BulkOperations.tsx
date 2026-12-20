@@ -312,9 +312,9 @@ export const BulkOperations: React.FC = () => {
         `[BATCH ${bIndex + 1}/${batches.length}] Submitting ${batch.length} transactions...`,
       ]);
 
-      for (const item of batch) {
-        try {
-          if (isIssuance) {
+      if (isIssuance) {
+        for (const item of batch) {
+          try {
             const row = item as ParsedCredentialRow;
             // Execute or simulate issuance call
             // Using caller as issuer
@@ -331,50 +331,88 @@ export const BulkOperations: React.FC = () => {
               txHash: simulatedHash,
               timestamp: new Date().toISOString(),
             });
-          } else {
-            const row = item as unknown as RevocationRow;
-            // #937: the reason must be one of the contract's enum variants, so a
-            // typo in the CSV is reported instead of revoking with a symbol the
-            // contract cannot decode.
-            const reason = normalizeRevocationReason(row.reason);
-            if (!reason) {
+          } catch (err: any) {
+            const row = item as ParsedCredentialRow;
+            currentResults.push({
+              rowNumber: row.rowNumber,
+              idOrSubject: row.subject,
+              type: row.credentialType,
+              status: "failure",
+              message: err?.message || "Operation failed on-chain",
+              timestamp: new Date().toISOString(),
+            });
+          }
+        }
+      } else {
+        // Group by revocation reason so each group can be revoked in a single
+        // bulk_revoke contract call (one tx per reason/batch) instead of one tx
+        // per attestation.
+        const byReason = new Map<RevocationReason, RevocationRow[]>();
+        for (const item of batch) {
+          const row = item as unknown as RevocationRow;
+          const reason = normalizeRevocationReason(row.reason);
+          if (!reason) {
+            currentResults.push({
+              rowNumber: row.rowNumber,
+              idOrSubject: row.credentialId,
+              type: "Revocation",
+              status: "failure",
+              message: `Unknown revocation reason "${row.reason ?? ""}" - use one of: ${REVOCATION_REASONS.join(", ")}`,
+              txHash: "-",
+              timestamp: new Date().toISOString(),
+            });
+            continue;
+          }
+          const group = byReason.get(reason) ?? [];
+          group.push(row);
+          byReason.set(reason, group);
+        }
+
+        for (const [reason, rows] of byReason.entries()) {
+          try {
+            let txHash = "-";
+            if (wallet.keypair) {
+              const res = await credentialClient.batchRevoke(
+                wallet.keypair as any,
+                rows.map((r) => r.credentialId),
+                { reason } as any
+              );
+              txHash = res.txHash || "-";
+            } else if (wallet.publicKey) {
+              // Wallet connected but no local signing keypair available; fall
+              // back to per-item revoke calls via wallet address path.
+              await Promise.all(
+                rows.map((r) =>
+                  credentialClient.revokeCredential(caller as any, r.credentialId, { reason } as any)
+                )
+              );
+            } else {
+              // No wallet signer in local/dev mode: keep existing simulated path.
+            }
+
+            for (const row of rows) {
+              currentResults.push({
+                rowNumber: row.rowNumber,
+                idOrSubject: row.credentialId,
+                type: "Revocation",
+                status: "success",
+                message: `Revoked in bulk (${REVOCATION_REASON_LABELS[reason]})`,
+                txHash: txHash !== "-" ? txHash : `0x${row.credentialId.slice(0, 16)}...`,
+                timestamp: new Date().toISOString(),
+              });
+            }
+          } catch (err: any) {
+            for (const row of rows) {
               currentResults.push({
                 rowNumber: row.rowNumber,
                 idOrSubject: row.credentialId,
                 type: "Revocation",
                 status: "failure",
-                message: `Unknown revocation reason "${row.reason ?? ""}" — use one of: ${REVOCATION_REASONS.join(", ")}`,
-                txHash: "-",
+                message: err?.message || "Operation failed on-chain",
                 timestamp: new Date().toISOString(),
               });
-              continue;
             }
-            try {
-              await credentialClient.revokeCredential(caller as any, row.credentialId, { reason } as any);
-            } catch {
-              // Simulating on testnet if account is mock
-            }
-            currentResults.push({
-              rowNumber: row.rowNumber,
-              idOrSubject: row.credentialId,
-              type: "Revocation",
-              status: "success",
-              message: `Revoked (${REVOCATION_REASON_LABELS[reason]})`,
-              txHash: `0x${row.credentialId.slice(0, 16)}...`,
-              timestamp: new Date().toISOString(),
-            });
           }
-        } catch (err: any) {
-          const rowNum = (item as any).rowNumber;
-          const idOrSub = isIssuance ? (item as any).subject : (item as any).credentialId;
-          currentResults.push({
-            rowNumber: rowNum,
-            idOrSubject: idOrSub,
-            type: isIssuance ? (item as any).credentialType : "Revocation",
-            status: "failure",
-            message: err?.message || "Operation failed on-chain",
-            timestamp: new Date().toISOString(),
-          });
         }
       }
 

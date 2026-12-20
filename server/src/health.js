@@ -12,6 +12,55 @@ const STARTED_AT = Date.now();
 const DEFAULT_PROBE_TIMEOUT_MS = 2000;
 
 /**
+ * Drain state for graceful shutdown (canary rollback, #1578).
+ *
+ * When the process is asked to shut down, the load balancer must stop routing
+ * new requests to this instance while in-flight requests finish. `/healthz`
+ * reports 503 as soon as this flag is set so the LB removes the instance from
+ * rotation within the drain window.
+ */
+let draining = false;
+let drainingSince = null;
+
+/**
+ * Mark the process as draining. Idempotent: the first call records the time
+ * the drain began so callers can report how long the instance has been
+ * draining.
+ */
+export function setDraining(now = Date.now()) {
+  if (!draining) {
+    draining = true;
+    drainingSince = now;
+    logger.info({ drainingSince: new Date(now).toISOString() }, 'Instance entered drain mode');
+  }
+  return draining;
+}
+
+/**
+ * Whether the process is currently draining.
+ */
+export function isDraining() {
+  return draining;
+}
+
+/**
+ * Milliseconds since the drain signal was received, or `null` when not
+ * draining.
+ */
+export function drainingForMs(now = Date.now()) {
+  return draining && drainingSince !== null ? Math.max(0, now - drainingSince) : null;
+}
+
+/**
+ * Clear the drain state. Intended for tests and for a rollback that is
+ * aborted before the instance is terminated.
+ */
+export function resetDrainState() {
+  draining = false;
+  drainingSince = null;
+}
+
+/**
  * Dependency health states, ordered from healthiest to least healthy.
  *
  * - `up`       — the dependency answered successfully
@@ -310,6 +359,43 @@ export async function collectReadiness(
     checks,
     ...(allFailed.length > 0 ? { failing: allFailed.map((dependency) => dependency.name) } : {}),
   };
+}
+
+/**
+ * Liveness/readiness payload for `/healthz`.
+ *
+ * While draining this returns `{ status: 'draining', healthy: false }` so the
+ * handler can answer 503 immediately and the load balancer stops routing new
+ * traffic. Otherwise it reports `healthy` without probing dependencies, which
+ * keeps the probe cheap and fast.
+ */
+export function collectHealthz({ version } = {}) {
+  if (draining) {
+    return {
+      status: 'draining',
+      healthy: false,
+      draining: true,
+      drainingForMs: drainingForMs(),
+      version,
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  return {
+    status: 'healthy',
+    healthy: true,
+    draining: false,
+    version,
+    uptimeSeconds: uptimeSeconds(),
+    timestamp: new Date().toISOString(),
+  };
+}
+
+/**
+ * HTTP status code for `/healthz`: 503 while draining, 200 otherwise.
+ */
+export function healthzStatusCode() {
+  return draining ? 503 : 200;
 }
 
 export { STARTED_AT, DEFAULT_PROBE_TIMEOUT_MS };

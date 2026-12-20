@@ -9,6 +9,27 @@ import { logger } from './logger.js';
  * - enterprise: 1200 reads/min, 500 writes/min (max 1200 req/min)
  */
 
+export const RATE_LIMIT_ERROR_CODE = 'RATE_LIMIT_EXCEEDED';
+
+/**
+ * Build the standardized 429 payload for a denied request (#1581).
+ *
+ * `retryAfter` is expressed in whole seconds and is mirrored in the
+ * `Retry-After` header so clients can rely on either.
+ */
+export function buildRateLimitResponse(retryAfter, message) {
+  const seconds = Math.max(1, Math.ceil(Number(retryAfter) || 0));
+  return {
+    status: 429,
+    headers: { 'Retry-After': String(seconds) },
+    body: {
+      error_code: RATE_LIMIT_ERROR_CODE,
+      message: message ?? `Too many requests, try again in ${seconds}s`,
+      retry_after: seconds,
+    },
+  };
+}
+
 export const RATE_LIMIT_TIERS = {
   free: {
     name: 'free',
@@ -139,7 +160,174 @@ export class TieredRateLimiter {
     // Tenant registry (#1053). May be a Map, a plain object keyed by tenant id,
     // or an object exposing getTenant(id). When absent, behaviour is unchanged.
     this.tenantRegistry = options.tenantRegistry ?? null;
+    // Trusted issuer tier (#1564). API keys are validated before any per-IP
+    // counting happens; a valid trusted-issuer key bypasses the IP limit and is
+    // governed by its own per-key sliding-window quota instead.
+    this.apiKeyValidator = options.apiKeyValidator ?? null;
+    this.trustedIssuerKeys = options.trustedIssuerKeys ?? null;
+    this.quotaStore = options.quotaStore ?? null;
+    this.quotaRegistry = options.quotaRegistry ?? null;
     this.violations = 0;
+  }
+
+  /**
+   * Validate the API key attached to a request.
+   *
+   * Returns the key record (with at least `id` and `trustedIssuer`) when the
+   * key is valid, otherwise null. Supports an injected validator function, a
+   * Map/object of known keys, or a key record already resolved by auth
+   * middleware onto `req.auth.apiKey`.
+   */
+  validateApiKey(req) {
+    const rawKey =
+      req?.apiKey ??
+      req?.headers?.['x-api-key'] ??
+      (typeof req?.headers?.authorization === 'string' &&
+      /^bearer\s+/i.test(req.headers.authorization)
+        ? req.headers.authorization.replace(/^bearer\s+/i, '').trim()
+        : null);
+
+    if (typeof this.apiKeyValidator === 'function') {
+      const result = this.apiKeyValidator(rawKey, req);
+      if (result && typeof result === 'object') return result;
+      if (result === true && req?.auth?.apiKey) return req.auth.apiKey;
+      return null;
+    }
+
+    if (this.trustedIssuerKeys) {
+      const lookup = (key) => {
+        if (!key) return null;
+        if (this.trustedIssuerKeys instanceof Map) return this.trustedIssuerKeys.get(key) ?? null;
+        if (typeof this.trustedIssuerKeys === 'object') return this.trustedIssuerKeys[key] ?? null;
+        return null;
+      };
+      const record = lookup(rawKey);
+      if (record) return record;
+    }
+
+    const attached = req?.auth?.apiKey;
+    if (attached && (attached.id || attached.keyId)) return attached;
+    return null;
+  }
+
+  /**
+   * Whether a validated key belongs to the trusted issuer tier.
+   */
+  isTrustedIssuerKey(keyRecord) {
+    if (!keyRecord) return false;
+    if (keyRecord.trustedIssuer === true || keyRecord.trusted === true) return true;
+    if (keyRecord.tier && String(keyRecord.tier).toLowerCase() === 'issuer') return true;
+    return false;
+  }
+
+  /**
+   * Resolve the per-key quota for a trusted issuer key.
+   *
+   * Quotas are read from the key record first, then from the admin-managed
+   * quota registry, so an admin update takes effect on the next request without
+   * restarting the server.
+   */
+  resolveQuota(keyRecord) {
+    const keyId = keyRecord.id ?? keyRecord.keyId ?? null;
+    const registry = this.quotaRegistry;
+    let registered = null;
+    if (registry && keyId) {
+      if (typeof registry.getQuota === 'function') registered = registry.getQuota(keyId) ?? null;
+      else if (registry instanceof Map) registered = registry.get(keyId) ?? null;
+      else if (typeof registry === 'object') registered = registry[keyId] ?? null;
+    }
+
+    const source = { ...(registered ?? {}), ...(keyRecord.quota ?? {}) };
+    const perMinute = Number.isFinite(source.requestsPerMinute)
+      ? source.requestsPerMinute
+      : Number.isFinite(source.requestsPerMin)
+        ? source.requestsPerMin
+        : Number.isFinite(source.perMinute)
+          ? source.perMinute
+          : null;
+    const perDay = Number.isFinite(source.requestsPerDay)
+      ? source.requestsPerDay
+      : Number.isFinite(source.perDay)
+        ? source.perDay
+        : null;
+
+    return {
+      keyId,
+      requestsPerMinute: perMinute,
+      requestsPerDay: perDay,
+    };
+  }
+
+  /**
+   * Sliding-window counter backed by Redis when a store is configured, with an
+   * in-memory fallback so the limiter still works in tests and single-process
+   * deployments.
+   */
+  async consumeSlidingWindow(key, limit, windowMs, now) {
+    const windowStart = now - windowMs;
+    if (this.quotaStore && typeof this.quotaStore.consumeSlidingWindow === 'function') {
+      return this.quotaStore.consumeSlidingWindow({ key, limit, windowMs, now });
+    }
+
+    if (!this.slidingWindows) this.slidingWindows = new Map();
+    let entries = this.slidingWindows.get(key);
+    if (!entries) {
+      entries = [];
+      this.slidingWindows.set(key, entries);
+    }
+    while (entries.length > 0 && entries[0] <= windowStart) entries.shift();
+
+    const count = entries.length + 1;
+    const allowed = count <= limit;
+    if (allowed) entries.push(now);
+
+    const oldest = entries[0] ?? now;
+    const retryAfter = allowed ? 0 : Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    return { allowed, count, limit, remaining: Math.max(0, limit - count), retryAfter };
+  }
+
+  /**
+   * Enforce the per-key quota for a trusted issuer key.
+   *
+   * Both the per-minute and per-day sliding windows must have room; the
+   * stricter of the two denials determines the Retry-After value.
+   */
+  async checkTrustedIssuerQuota(req, keyRecord) {
+    const quota = this.resolveQuota(keyRecord);
+    const now = this.now();
+    const keyId = quota.keyId ?? 'unknown';
+    const minuteWindowMs = 60 * 1000;
+    const dayWindowMs = 24 * 60 * 60 * 1000;
+
+    const minute = Number.isFinite(quota.requestsPerMinute)
+      ? await this.consumeSlidingWindow(
+          `quota:${keyId}:minute`,
+          quota.requestsPerMinute,
+          minuteWindowMs,
+          now,
+        )
+      : { allowed: true, limit: null, remaining: Infinity, retryAfter: 0 };
+
+    const day = Number.isFinite(quota.requestsPerDay)
+      ? await this.consumeSlidingWindow(`quota:${keyId}:day`, quota.requestsPerDay, dayWindowMs, now)
+      : { allowed: true, limit: null, remaining: Infinity, retryAfter: 0 };
+
+    const allowed = minute.allowed && day.allowed;
+    const binding = !minute.allowed ? minute : !day.allowed ? day : minute.remaining <= day.remaining ? minute : day;
+    const retryAfter = allowed ? 0 : Math.max(1, minute.retryAfter || 0, day.retryAfter || 0);
+
+    return {
+      allowed,
+      scope: 'quota',
+      tier: 'issuer',
+      apiKeyId: keyId,
+      limit: binding.limit,
+      remaining: allowed ? Math.max(0, binding.remaining) : 0,
+      retryAfter,
+      resetAt: Math.ceil((now + retryAfter * 1000) / 1000),
+      minute,
+      day,
+    };
   }
 
   /**
@@ -273,14 +461,28 @@ export class TieredRateLimiter {
   }
 
   /**
-   * Full check for one request: whitelist, then endpoint budget, then tier
-   * budget. Denials are logged so violations are visible in the access log.
+   * Full check for one request: API key validation, then whitelist, then
+   * endpoint budget, then tier budget. Denials are logged so violations are
+   * visible in the access log.
+   *
+   * A valid trusted-issuer API key bypasses the per-IP limits entirely and is
+   * governed by its per-key sliding-window quota instead.
    */
-  check(req, pathname) {
+  async check(req, pathname) {
     if (String((req ?? request)?.method ?? "").toUpperCase() === "OPTIONS") {
       return { allowed: true, whitelisted: true, bypass: "cors_preflight", scope: "preflight" };
     }
     const ip = this.resolveIp(req);
+
+    const apiKey = this.validateApiKey(req);
+    if (apiKey && this.isTrustedIssuerKey(apiKey)) {
+      const quota = await this.checkTrustedIssuerQuota(req, apiKey);
+      if (!quota.allowed) {
+        this.recordViolation({ req, ip, pathname, scope: 'quota', result: quota });
+        return { ...quota, allowed: false, ip, statusCode: 429 };
+      }
+      return { ...quota, allowed: true, whitelisted: true, ip, bypass: 'trusted_issuer' };
+    }
 
     if (isWhitelisted(ip, this.whitelist)) {
       return { allowed: true, whitelisted: true, ip };
@@ -289,13 +491,26 @@ export class TieredRateLimiter {
     const endpoint = this.consumeEndpoint(req, pathname);
     if (!endpoint.allowed) {
       this.recordViolation({ req, ip, pathname, scope: 'endpoint', result: endpoint });
-      return { ...endpoint, allowed: false, scope: 'endpoint', ip };
+      return {
+        ...endpoint,
+        allowed: false,
+        scope: 'endpoint',
+        ip,
+        response: buildRateLimitResponse(endpoint.retryAfter),
+      };
     }
 
     const tier = this.consume(req);
     if (!tier.allowed) {
       this.recordViolation({ req, ip, pathname, scope: 'tier', result: tier });
-      return { ...tier, allowed: false, scope: 'tier', ip, endpoint };
+      return {
+        ...tier,
+        allowed: false,
+        scope: 'tier',
+        ip,
+        endpoint,
+        response: buildRateLimitResponse(tier.retryAfter),
+      };
     }
 
     // Surface whichever budget is closer to exhaustion, so the headers a client
@@ -411,8 +626,46 @@ export class TieredRateLimiter {
     };
   }
 
+  /**
+   * Send the standardized 429 response for a denied check result (#1581).
+   *
+   * Works with any Express-compatible `res` (setHeader + status + json) and
+   * returns the payload that was written, which is handy for tests.
+   */
+  sendRateLimitResponse(res, result, message) {
+    const payload =
+      result?.response ?? buildRateLimitResponse(result?.retryAfter, message);
+    if (res && typeof res.setHeader === 'function') {
+      for (const [name, value] of Object.entries(payload.headers)) {
+        res.setHeader(name, value);
+      }
+    }
+    if (res && typeof res.status === 'function') {
+      res.status(payload.status);
+      if (typeof res.json === 'function') res.json(payload.body);
+    }
+    return payload;
+  }
+
+  /**
+   * Express middleware wrapper. Denials from either the endpoint budget or the
+   * tier budget are answered with the same JSON schema.
+   */
+  middleware() {
+    return (req, res, next) => {
+      const pathname = (req.path ?? req.url ?? '/').split('?')[0];
+      const result = this.check(req, pathname);
+      if (!result.allowed) {
+        this.sendRateLimitResponse(res, result);
+        return;
+      }
+      next();
+    };
+  }
+
   reset() {
     this.clients.clear();
+    if (this.slidingWindows) this.slidingWindows.clear();
     this.violations = 0;
   }
 

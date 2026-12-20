@@ -14,6 +14,24 @@ export function setRequestDid(store, did) {
 }
 
 /**
+ * Resolve the request/correlation ID for the current request context.
+ * Used both for logging and for the `request_id` field in error responses so
+ * that the two always match.
+ * @param {object} store - The request context store (from AsyncLocalStorage).
+ * @returns {string|undefined} The request ID, or undefined if none is available.
+ */
+export function getRequestId(store) {
+  if (!store || typeof store !== 'object') {
+    return undefined;
+  }
+  const id = store.requestId ?? store.correlationId ?? store.traceId;
+  if (id === undefined || id === null || id === '') {
+    return undefined;
+  }
+  return String(id);
+}
+
+/**
  * Compute the latency (in milliseconds) since the request started.
  * @param {object} store - The request context store (from AsyncLocalStorage).
  * @returns {number|undefined} Latency in ms, or undefined if no start time is available.

@@ -13,6 +13,30 @@ export function hashApiKey(rawKey) {
   return crypto.createHash('sha256').update(rawKey, 'utf8').digest('hex');
 }
 
+const DEFAULT_TRUSTED_QUOTA = { requestsPerMinute: 600, requestsPerDay: 100_000 };
+const DEFAULT_STANDARD_QUOTA = { requestsPerMinute: 60, requestsPerDay: 10_000 };
+
+/**
+ * Normalize a per-key quota object into positive integer limits.
+ * @param {object|null} quota
+ * @param {boolean} trustedIssuer
+ * @returns {{requestsPerMinute: number, requestsPerDay: number}}
+ */
+export function normalizeQuota(quota, trustedIssuer = false) {
+  const defaults = trustedIssuer ? DEFAULT_TRUSTED_QUOTA : DEFAULT_STANDARD_QUOTA;
+  const src = quota && typeof quota === 'object' ? quota : {};
+  const perMinute = Number(src.requestsPerMinute);
+  const perDay = Number(src.requestsPerDay);
+  return {
+    requestsPerMinute: Number.isFinite(perMinute) && perMinute > 0
+      ? Math.floor(perMinute)
+      : defaults.requestsPerMinute,
+    requestsPerDay: Number.isFinite(perDay) && perDay > 0
+      ? Math.floor(perDay)
+      : defaults.requestsPerDay,
+  };
+}
+
 export class ApiKeyService {
   constructor(config = {}) {
     this.config = config;
@@ -23,6 +47,10 @@ export class ApiKeyService {
     this.byHash = new Map();
     this.graceKeys = new Map();
     this.loaded = false;
+    // Bumped whenever quota/tier configuration changes so that consumers
+    // (e.g. the rate-limit middleware) can invalidate cached quota state
+    // without restarting the server.
+    this.configVersion = 0;
   }
 
   async load() {
@@ -80,7 +108,7 @@ export class ApiKeyService {
   /**
    * Issue a new API key with configurable permissions, tier, and expiration.
    */
-  async issueKey({ name = 'default', owner = 'system', scopes = ['credentials:read'], tier = 'free', expiresInDays = null } = {}) {
+  async issueKey({ name = 'default', owner = 'system', scopes = ['credentials:read'], tier = 'free', expiresInDays = null, rateLimit = null, trustedIssuer = false, quota = null } = {}) {
     if (!this.loaded) await this.load();
 
     const id = `key_${crypto.randomBytes(8).toString('hex')}`;
@@ -95,6 +123,17 @@ export class ApiKeyService {
     const now = Date.now();
     const expiresAt = expiresInDays ? now + expiresInDays * 24 * 60 * 60 * 1000 : null;
 
+    const tierLimits = { free: { maxRequests: 60, windowMs: 60_000 }, pro: { maxRequests: 300, windowMs: 60_000 }, enterprise: { maxRequests: 1200, windowMs: 60_000 } };
+    const defaults = tierLimits[String(tier).toLowerCase()] ?? tierLimits.free;
+    const configuredRateLimit = rateLimit && typeof rateLimit === 'object' ? {
+      maxRequests: Math.max(1, Math.floor(Number(rateLimit.maxRequests) || defaults.maxRequests)),
+      windowMs: Math.max(1_000, Math.floor(Number(rateLimit.windowMs) || defaults.windowMs)),
+    } : defaults;
+
+    const normalizedTier = String(tier || 'free').toLowerCase();
+    const isTrustedIssuer = Boolean(trustedIssuer) || normalizedTier === 'trusted_issuer';
+    const normalizedQuota = normalizeQuota(quota, isTrustedIssuer);
+
     const record = {
       id,
       name,
@@ -103,7 +142,11 @@ export class ApiKeyService {
       hashedKey,
       signingSecret,
       scopes: Array.isArray(scopes) ? scopes : [scopes],
-      tier: tier || 'free',
+      tier: normalizedTier,
+      trustedIssuer: isTrustedIssuer,
+      rateLimit: configuredRateLimit,
+      quota: normalizedQuota,
+      usage: { total: 0, since: now },
       status: 'active',
       createdAt: now,
       expiresAt,
@@ -112,6 +155,7 @@ export class ApiKeyService {
 
     this.keys.set(id, record);
     this.byHash.set(hashedKey, id);
+    this.configVersion += 1;
     await this.persist();
 
     return {
@@ -123,10 +167,60 @@ export class ApiKeyService {
       keyPrefix: record.keyPrefix,
       scopes: record.scopes,
       tier: record.tier,
+      trustedIssuer: record.trustedIssuer,
+      rateLimit: record.rateLimit,
+      quota: record.quota,
       status: record.status,
       createdAt: new Date(now).toISOString(),
       expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
     };
+  }
+
+  /**
+   * Validate a raw API key and return the full key record (including tier and
+   * quota) for the rate-limit middleware. Revoked, expired and unknown keys
+   * yield null.
+   *
+   * @param {string} rawKey
+   * @returns {Promise<object|null>}
+   */
+  async lookupKey(rawKey) {
+    const record = await this.validateKey(rawKey);
+    if (!record) return null;
+    if (record.status !== 'active') return null;
+    return record;
+  }
+
+  /**
+   * Admin: update the per-key quota (requests/min and requests/day) and/or the
+   * trusted-issuer flag. Changes are persisted immediately and take effect for
+   * subsequent requests without restarting the server.
+   *
+   * @param {string} id
+   * @param {{ requestsPerMinute?: number, requestsPerDay?: number, trustedIssuer?: boolean }} quota
+   * @returns {Promise<object|null>} updated key metadata, or null if unknown
+   */
+  async updateQuota(id, quota = {}) {
+    if (!this.loaded) await this.load();
+    const record = this.keys.get(id);
+    if (!record) return null;
+
+    const nextTrusted = quota.trustedIssuer === undefined
+      ? Boolean(record.trustedIssuer)
+      : Boolean(quota.trustedIssuer);
+    const base = record.quota ?? normalizeQuota(null, nextTrusted);
+    const merged = {
+      requestsPerMinute: quota.requestsPerMinute === undefined ? base.requestsPerMinute : quota.requestsPerMinute,
+      requestsPerDay: quota.requestsPerDay === undefined ? base.requestsPerDay : quota.requestsPerDay,
+    };
+
+    record.trustedIssuer = nextTrusted;
+    record.quota = normalizeQuota(merged, nextTrusted);
+    record.quotaUpdatedAt = Date.now();
+    this.configVersion += 1;
+    await this.persist();
+
+    return this.getKey(id);
   }
 
   /**
@@ -228,6 +322,33 @@ export class ApiKeyService {
     return record.signingSecret ?? null;
   }
 
+  /** Return the configured per-key rate limit and rolling usage counters. */
+  async getUsage(id, now = Date.now()) {
+    if (!this.loaded) await this.load();
+    const record = this.keys.get(id);
+    if (!record) return null;
+    const rateLimit = record.rateLimit ?? { maxRequests: 60, windowMs: 60_000 };
+    const windowMs = rateLimit.windowMs;
+    const usage = record.usage ?? { total: 0, since: now };
+    if (now - usage.since >= windowMs) {
+      usage.total = 0;
+      usage.since = now;
+    }
+    record.usage = usage;
+    return { id, tier: record.tier, rateLimit, used: usage.total, remaining: Math.max(0, rateLimit.maxRequests - usage.total), resetAt: usage.since + windowMs };
+  }
+
+  /** Consume one request from the key's enterprise/tier budget. */
+  async consumeUsage(id, now = Date.now()) {
+    const usage = await this.getUsage(id, now);
+    if (!usage) return { allowed: false, reason: 'unknown_key' };
+    if (usage.used >= usage.rateLimit.maxRequests) return { ...usage, allowed: false };
+    const record = this.keys.get(id);
+    record.usage.total += 1;
+    this.persist().catch(() => {});
+    return { ...(await this.getUsage(id, now)), allowed: true };
+  }
+
   /**
    * Revoke an API key.
    */
@@ -238,6 +359,7 @@ export class ApiKeyService {
 
     record.status = 'revoked';
     record.revokedAt = Date.now();
+    this.configVersion += 1;
     this.byHash.delete(record.hashedKey);
     for (const [graceHash, entry] of this.graceKeys.entries()) {
       if (entry.id === id) {
@@ -263,6 +385,7 @@ export class ApiKeyService {
       }
     }
     this.keys.delete(id);
+    this.configVersion += 1;
     await this.persist();
     return true;
   }

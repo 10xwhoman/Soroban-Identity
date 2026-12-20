@@ -7,8 +7,157 @@ import { appendNotificationLog } from './notification-log.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+// Fallback average ledger close time (in seconds) used only when Horizon data
+// is unavailable. Stellar's nominal close time is ~5s, but this is never used
+// when live ledger data can be fetched.
+const DEFAULT_AVG_CLOSE_TIME_SECONDS = 5;
+const LEDGER_SAMPLE_SIZE = 100;
+
 let _indexedCredentials = null;
 let _expiryIndex = null;
+
+/**
+ * Fetch the current ledger sequence and close time from Horizon, plus the
+ * average close time derived from the last `LEDGER_SAMPLE_SIZE` ledgers.
+ *
+ * @param {string} horizonUrl - Base URL of the Horizon instance.
+ * @param {Function} [fetchImpl] - Injectable fetch implementation (for tests).
+ * @returns {Promise<{currentLedger: number, currentCloseTime: number, avgCloseTime: number}>}
+ */
+export async function fetchLedgerTiming(horizonUrl, fetchImpl = fetch) {
+  const base = String(horizonUrl ?? '').replace(/\/+$/, '');
+  if (!base) throw new Error('Horizon URL is required to fetch ledger timing');
+
+  const latestRes = await fetchImpl(`${base}/ledgers?order=desc&limit=1`);
+  if (!latestRes.ok) {
+    throw new Error(`Horizon ledger request failed with HTTP ${latestRes.status}`);
+  }
+  const latestJson = await latestRes.json();
+  const latest = latestJson?._embedded?.records?.[0];
+  if (!latest) throw new Error('Horizon returned no ledger records');
+
+  const currentLedger = Number(latest.sequence);
+  const currentCloseTime = Number(latest.closed_at);
+  if (!Number.isFinite(currentLedger) || !Number.isFinite(currentCloseTime)) {
+    throw new Error('Horizon ledger record is missing sequence or closed_at');
+  }
+
+  // Fetch the last N ledgers to compute the average close time. If this fails
+  // we still have the latest ledger, so fall back to the nominal close time.
+  let avgCloseTime = DEFAULT_AVG_CLOSE_TIME_SECONDS;
+  try {
+    const sampleRes = await fetchImpl(`${base}/ledgers?order=desc&limit=${LEDGER_SAMPLE_SIZE}`);
+    if (sampleRes.ok) {
+      const sampleJson = await sampleRes.json();
+      const records = sampleJson?._embedded?.records ?? [];
+      const closeTimes = records
+        .map((r) => Number(r.closed_at))
+        .filter(Number.isFinite)
+        .sort((a, b) => a - b);
+      if (closeTimes.length >= 2) {
+        const span = closeTimes[closeTimes.length - 1] - closeTimes[0];
+        const intervals = closeTimes.length - 1;
+        const computed = span / intervals;
+        if (Number.isFinite(computed) && computed > 0) {
+          avgCloseTime = computed;
+        }
+      }
+    }
+  } catch {
+    // Keep the fallback average close time.
+  }
+
+  return { currentLedger, currentCloseTime, avgCloseTime };
+}
+
+/**
+ * Convert a ledger sequence to a Unix timestamp (seconds) using live ledger
+ * timing: `current_time + (expiry_ledger - current_ledger) * avg_close_time`.
+ *
+ * Past ledgers resolve to a past timestamp and future ledgers resolve to a
+ * future timestamp, so a future expiry ledger is never reported as expired.
+ *
+ * @param {number} expiryLedger - Target ledger sequence.
+ * @param {{currentLedger: number, currentCloseTime: number, avgCloseTime: number}} timing
+ * @returns {number} Unix timestamp in seconds.
+ */
+export function ledgerToUnixSeconds(expiryLedger, timing) {
+  const ledger = Number(expiryLedger);
+  if (!Number.isFinite(ledger)) return 0;
+  const { currentLedger, currentCloseTime, avgCloseTime } = timing ?? {};
+  if (
+    !Number.isFinite(Number(currentLedger)) ||
+    !Number.isFinite(Number(currentCloseTime)) ||
+    !Number.isFinite(Number(avgCloseTime)) ||
+    Number(avgCloseTime) <= 0
+  ) {
+    return 0;
+  }
+  const delta = ledger - Number(currentLedger);
+  return Math.round(Number(currentCloseTime) + delta * Number(avgCloseTime));
+}
+
+/**
+ * Resolve an attestation's expiry ledger to a Unix timestamp using live
+ * Horizon ledger timing. Falls back to the credential's existing `expires_at`
+ * when Horizon data cannot be fetched.
+ *
+ * @param {Object} attestation - Attestation/credential with `expiry_ledger`.
+ * @param {string} horizonUrl - Horizon base URL.
+ * @param {Function} [fetchImpl] - Injectable fetch implementation (for tests).
+ * @returns {Promise<number>} Unix timestamp in seconds.
+ */
+export async function resolveAttestationExpiry(attestation, horizonUrl, fetchImpl = fetch) {
+  const expiryLedger = attestation?.expiry_ledger ?? attestation?.expiryLedger;
+  if (expiryLedger === undefined || expiryLedger === null) {
+    return normalizeExpirySeconds(attestation?.expires_at ?? attestation?.expiresAt);
+  }
+  try {
+    const timing = await fetchLedgerTiming(horizonUrl, fetchImpl);
+    return ledgerToUnixSeconds(expiryLedger, timing);
+  } catch (error) {
+    logger.warn(
+      { error: error.message, expiryLedger },
+      'Failed to fetch Horizon ledger timing; falling back to stored expiry',
+    );
+    return normalizeExpirySeconds(attestation?.expires_at ?? attestation?.expiresAt);
+  }
+}
+
+/**
+ * Determine whether an attestation is expired, resolving its expiry ledger
+ * against live Horizon timing when available. A future expiry ledger is never
+ * reported as expired.
+ *
+ * @param {Object} attestation
+ * @param {string} horizonUrl
+ * @param {Function} [fetchImpl]
+ * @param {number} [nowSeconds]
+ * @returns {Promise<boolean>}
+ */
+export async function isAttestationExpired(
+  attestation,
+  horizonUrl,
+  fetchImpl = fetch,
+  nowSeconds = Math.floor(Date.now() / 1000),
+) {
+  const expiryLedger = attestation?.expiry_ledger ?? attestation?.expiryLedger;
+  if (expiryLedger !== undefined && expiryLedger !== null) {
+    try {
+      const timing = await fetchLedgerTiming(horizonUrl, fetchImpl);
+      if (Number(expiryLedger) > Number(timing.currentLedger)) return false;
+      const expirySeconds = ledgerToUnixSeconds(expiryLedger, timing);
+      return expirySeconds <= nowSeconds;
+    } catch (error) {
+      logger.warn(
+        { error: error.message, expiryLedger },
+        'Failed to fetch Horizon ledger timing; falling back to stored expiry',
+      );
+    }
+  }
+  const expiresAt = normalizeExpirySeconds(attestation?.expires_at ?? attestation?.expiresAt);
+  return expiresAt > 0 && expiresAt <= nowSeconds;
+}
 
 /**
  * Create a bounded concurrency limiter that processes tasks with a maximum
@@ -427,7 +576,14 @@ export class ExpiryNotificationJob {
    * channel was skipped. Throws when all configured channels failed.
    */
   async dispatch(credential) {
-    const expiresAt = normalizeExpirySeconds(credential.expires_at ?? credential.expiresAt);
+    let expiresAt = normalizeExpirySeconds(credential.expires_at ?? credential.expiresAt);
+    if (credential.expiry_ledger !== undefined && credential.expiry_ledger !== null) {
+      const resolved = await resolveAttestationExpiry(
+        credential,
+        this.config.horizonUrl ?? process.env.HORIZON_URL,
+      );
+      if (resolved > 0) expiresAt = resolved;
+    }
     const now = Math.floor(Date.now() / 1000);
     const daysRemaining =
       credential.daysRemaining ?? Math.max(0, Math.ceil((expiresAt - now) / (24 * 3600)));
@@ -651,9 +807,24 @@ export function credentialFromEvent(event) {
   const rawExpiry = value.expires_at ?? value.expiresAt;
   const numExpiry = typeof rawExpiry === 'bigint' ? Number(rawExpiry) : Number(rawExpiry);
   const expires_at = numExpiry < 0 ? numExpiry >>> 0 : numExpiry;
+  const rawExpiryLedger = value.expiry_ledger ?? value.expiryLedger;
+  const expiryLedgerNum =
+    rawExpiryLedger === undefined || rawExpiryLedger === null
+      ? null
+      : typeof rawExpiryLedger === 'bigint'
+        ? Number(rawExpiryLedger)
+        : Number(rawExpiryLedger);
+  const expiry_ledger = Number.isFinite(expiryLedgerNum) ? expiryLedgerNum : null;
   
-  if (id && subject && issuer && Number.isFinite(expires_at)) {
-    return { id, subject, issuer, expires_at, source: 'event' };
+  if (id && subject && issuer && (Number.isFinite(expires_at) || expiry_ledger !== null)) {
+    return {
+      id,
+      subject,
+      issuer,
+      expires_at: Number.isFinite(expires_at) ? expires_at : 0,
+      ...(expiry_ledger !== null ? { expiry_ledger } : {}),
+      source: 'event',
+    };
   }
   
   return null;

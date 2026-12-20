@@ -20,6 +20,7 @@
  */
 
 import { scValToNative, xdr } from '@stellar/stellar-sdk';
+import { CURRENT_SCHEMA_VERSION, decodeEventByVersion } from './event-schema.js';
 
 export const DEFAULT_REPLAY_PAGE_SIZE = 200;
 
@@ -68,10 +69,10 @@ export async function storePage(db, contractId, events, cursor) {
     if (events.length > 0) {
       const result = await client.query(
         `INSERT INTO contract_events
-           (event_id, contract_id, ledger, tx_hash, topic, value, observed_at)
-         SELECT e.event_id, e.contract_id, e.ledger, e.tx_hash, e.topic::jsonb, e.value::jsonb, e.observed_at
-         FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[], $7::timestamptz[])
-           AS e(event_id, contract_id, ledger, tx_hash, topic, value, observed_at)
+           (event_id, contract_id, ledger, tx_hash, topic, value, observed_at, schema_version)
+         SELECT e.event_id, e.contract_id, e.ledger, e.tx_hash, e.topic::jsonb, e.value::jsonb, e.observed_at, e.schema_version
+         FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[], $7::timestamptz[], $8::integer[])
+           AS e(event_id, contract_id, ledger, tx_hash, topic, value, observed_at, schema_version)
          ON CONFLICT (event_id) DO NOTHING`,
         [
           events.map((e) => e.eventId),
@@ -81,6 +82,7 @@ export async function storePage(db, contractId, events, cursor) {
           events.map((e) => JSON.stringify(e.topic ?? [])),
           events.map((e) => JSON.stringify(e.value ?? {})),
           events.map((e) => e.observedAt),
+          events.map((e) => e.schemaVersion ?? CURRENT_SCHEMA_VERSION),
         ],
       );
       // `rowCount` reflects rows actually inserted; ON CONFLICT DO NOTHING
@@ -97,6 +99,61 @@ export async function storePage(db, contractId, events, cursor) {
     }
     return inserted;
   });
+}
+
+/**
+ * Route each event through the versioned decoder registry.
+ *
+ * Events whose `schema_version` has no registered decoder are not dropped and
+ * do not fail the replay: they are written to `contract_events_holding` for
+ * manual review and excluded from the main store.
+ *
+ * @returns {Promise<object[]>} events that should be persisted normally
+ */
+export async function routeEventVersions(db, events, logger = console) {
+  const accepted = [];
+  const quarantined = [];
+  for (const event of events) {
+    const version = event.schemaVersion ?? CURRENT_SCHEMA_VERSION;
+    const decoded = decodeEventByVersion(version, event);
+    if (decoded.unknownVersion) {
+      quarantined.push({ ...event, schemaVersion: version });
+      continue;
+    }
+    accepted.push({ ...event, schemaVersion: version, decoded });
+  }
+  if (quarantined.length > 0) {
+    await storeHoldingEvents(db, quarantined);
+    logger.warn?.(
+      `[indexer-replay] quarantined ${quarantined.length} event(s) with unknown schema_version to contract_events_holding.`,
+    );
+  }
+  return accepted;
+}
+
+/** Persist events with an unknown schema_version for manual review. */
+export async function storeHoldingEvents(db, events) {
+  if (!events || events.length === 0) return 0;
+  const result = await db.query(
+    `INSERT INTO contract_events_holding
+       (event_id, contract_id, ledger, tx_hash, topic, value, observed_at, schema_version, reason)
+     SELECT h.event_id, h.contract_id, h.ledger, h.tx_hash, h.topic::jsonb, h.value::jsonb, h.observed_at, h.schema_version, h.reason
+     FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[], $7::timestamptz[], $8::integer[], $9::text[])
+       AS h(event_id, contract_id, ledger, tx_hash, topic, value, observed_at, schema_version, reason)
+     ON CONFLICT (event_id) DO NOTHING`,
+    [
+      events.map((e) => e.eventId),
+      events.map((e) => e.contractId),
+      events.map((e) => e.ledger),
+      events.map((e) => e.txHash),
+      events.map((e) => JSON.stringify(e.topic ?? [])),
+      events.map((e) => JSON.stringify(e.value ?? {})),
+      events.map((e) => e.observedAt),
+      events.map((e) => e.schemaVersion),
+      events.map((e) => `unknown schema_version ${e.schemaVersion}`),
+    ],
+  );
+  return result?.rowCount ?? 0;
 }
 
 /**
@@ -159,7 +216,8 @@ export async function replayContractEvents({
       // unchanged cursor (no forward progress) ends the contract's replay.
       const events = page?.events ?? [];
       const nextCursor = page?.cursor ?? null;
-      const inserted = await storePage(db, contractId, events, nextCursor);
+      const routed = await routeEventVersions(db, events, logger);
+      const inserted = await storePage(db, contractId, routed, nextCursor);
       stats.pages += 1;
       stats.events += events.length;
       stats.inserted += inserted;
@@ -190,6 +248,20 @@ export async function replayIfEmpty(options) {
     `[indexer-replay] done: ${stats.events} event(s) in ${stats.pages} page(s), ${stats.inserted} inserted.`,
   );
   return { replayed: true, ...stats };
+}
+
+/**
+ * Read the schema_version emitted by the contract.
+ *
+ * Contracts emit `schema_version` as the first topic (u32). Events from
+ * contracts that predate versioning have no such topic and are treated as v1.
+ */
+function extractSchemaVersion(rawEvent) {
+  const topics = rawEvent?.topic ?? [];
+  if (topics.length === 0) return CURRENT_SCHEMA_VERSION;
+  const first = decodeScVal(topics[0]);
+  if (typeof first === 'number' && Number.isInteger(first) && first > 0) return first;
+  return CURRENT_SCHEMA_VERSION;
 }
 
 function decodeScVal(base64) {
@@ -249,6 +321,7 @@ export function createRpcEventFetcher({ rpcUrl, fetchImpl = globalThis.fetch }) 
       topic: jsonSafe((e.topic ?? []).map(decodeScVal)),
       value: jsonSafe(decodeScVal(e.value)),
       observedAt: e.ledgerClosedAt,
+      schemaVersion: extractSchemaVersion(e),
     }));
     const last = raw[raw.length - 1];
     return { events, cursor: payload.result?.cursor ?? last?.pagingToken ?? last?.id ?? null };

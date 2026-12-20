@@ -67,6 +67,16 @@ export function buildResolveDidArgs(params: {
   return [nativeToScVal(params.controller, { type: 'address' })];
 }
 
+/** Build args for `bulk_resolve_identities(controllers)`. */
+export function buildBulkResolveIdentitiesArgs(params: {
+  controllers: string[];
+}): xdr.ScVal[] {
+  if (params.controllers.length > 20) {
+    throw new Error('bulk_resolve_identities accepts at most 20 controllers');
+  }
+  return [xdr.ScVal.scvVec(params.controllers.map((controller) => nativeToScVal(controller, { type: 'address' })))];
+}
+
 /**
  * Build args for `has_active_did(controller)`.
  *
@@ -1033,4 +1043,3 @@ export function buildVerifyMerkleProofArgs(params: {
     nativeToScVal(params.proof),
   ];
 }
-

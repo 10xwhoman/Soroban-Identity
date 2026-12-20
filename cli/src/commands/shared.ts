@@ -52,3 +52,137 @@ export function parseExpiry(value: string | undefined): number {
   if (Number.isNaN(ms)) throw new Error(`Invalid expiry "${value}". Use 30d, an ISO date, or a Unix timestamp.`);
   return Math.floor(ms / 1000);
 }
+
+/** Default number of ledger keys requested per `getLedgerEntries` call. */
+export const LEDGER_ENTRY_BATCH_SIZE = 100;
+
+/** Default per-batch timeout for `getLedgerEntries` (ms). */
+export const LEDGER_ENTRY_BATCH_TIMEOUT_MS = 30_000;
+
+/** Default number of retry attempts per batch after the first failure. */
+export const LEDGER_ENTRY_BATCH_RETRIES = 2;
+
+/** Progress output is only emitted once a snapshot has been running this long (ms). */
+export const PROGRESS_DELAY_MS = 5_000;
+
+export interface LedgerEntryResult {
+  key: string;
+  xdr?: string;
+  lastModifiedLedgerSeq?: number;
+  liveUntilLedgerSeq?: number;
+  [k: string]: unknown;
+}
+
+export interface ChunkedFetchOptions {
+  /** Keys to fetch (e.g. base64-encoded ledger keys). */
+  keys: string[];
+  /** Performs a single `getLedgerEntries` call for the given batch of keys. */
+  fetchBatch: (batch: string[]) => Promise<LedgerEntryResult[]>;
+  /** Number of keys per batch. Defaults to 100. */
+  batchSize?: number;
+  /** Per-batch timeout in milliseconds. Defaults to 30s. */
+  timeoutMs?: number;
+  /** Retry attempts per batch after the first failure. Defaults to 2. */
+  retries?: number;
+  /** Delay between retries in milliseconds. Defaults to 250ms. */
+  retryDelayMs?: number;
+  /** Suppress progress output. */
+  quiet?: boolean;
+  /** Stream progress output is written to. Defaults to stderr. */
+  progressStream?: { write(chunk: string): unknown };
+  /** Override the progress delay (ms). Defaults to 5s. */
+  progressDelayMs?: number;
+  /** Override the clock (ms since epoch) for testing. */
+  now?: () => number;
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Fetch ledger entries in chunks, avoiding the RPC server's 200-entry limit.
+ * Each batch is issued as its own `getLedgerEntries` call with timeout and
+ * retry handling; results are aggregated in key order.
+ *
+ * Progress lines (e.g. `Fetching entries 100/450`) are emitted to stderr only
+ * once the overall fetch has been running longer than `progressDelayMs`.
+ */
+export async function fetchLedgerEntriesChunked(options: ChunkedFetchOptions): Promise<LedgerEntryResult[]> {
+  const {
+    keys,
+    fetchBatch,
+    batchSize = LEDGER_ENTRY_BATCH_SIZE,
+    timeoutMs = LEDGER_ENTRY_BATCH_TIMEOUT_MS,
+    retries = LEDGER_ENTRY_BATCH_RETRIES,
+    retryDelayMs = 250,
+    quiet = false,
+    progressStream = process.stderr,
+    progressDelayMs = PROGRESS_DELAY_MS,
+    now = () => Date.now(),
+  } = options;
+
+  if (!Number.isInteger(batchSize) || batchSize <= 0) {
+    throw new Error(`batchSize must be a positive integer, got ${batchSize}`);
+  }
+  if (!Number.isInteger(retries) || retries < 0) {
+    throw new Error(`retries must be a non-negative integer, got ${retries}`);
+  }
+
+  const total = keys.length;
+  if (total === 0) return [];
+
+  const startedAt = now();
+  let progressShown = false;
+  const emitProgress = (fetched: number) => {
+    if (quiet) return;
+    if (!progressShown && now() - startedAt < progressDelayMs) return;
+    progressShown = true;
+    progressStream.write(`Fetching entries ${fetched}/${total}\n`);
+  };
+
+  const results: LedgerEntryResult[] = [];
+  let fetched = 0;
+
+  for (let offset = 0; offset < total; offset += batchSize) {
+    const batch = keys.slice(offset, offset + batchSize);
+    let attempt = 0;
+    for (;;) {
+      try {
+        const batchResults = await withTimeout(
+          fetchBatch(batch),
+          timeoutMs,
+          `getLedgerEntries batch ${offset + 1}-${offset + batch.length}`,
+        );
+        results.push(...batchResults);
+        break;
+      } catch (err) {
+        if (attempt >= retries) throw err;
+        attempt += 1;
+        await sleep(retryDelayMs * attempt);
+      }
+    }
+    fetched += batch.length;
+    emitProgress(fetched);
+  }
+
+  return results;
+}

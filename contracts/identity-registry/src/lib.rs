@@ -36,6 +36,8 @@ pub enum ContractError {
     BatchTooLarge = 15,
     /// `create_dids_batch` was called with an empty entry list.
     EmptyBatch = 16,
+    /// `bulk_resolve_identities` was called with more than 20 controllers.
+    BulkResolveTooLarge = 39,
     /// `set_recovery_address` / `initiate_recovery` called but no recovery address is stored.
     RecoveryNotSet = 17,
     /// `initiate_recovery` called while a recovery request is already pending.
@@ -82,10 +84,13 @@ pub enum ContractError {
     AlreadyApproved = 37,
     /// Issue #1361: no multi-sig deactivation policy is configured for this DID.
     MultiSigNotConfigured = 38,
-    /// Ownership transfer cannot target the controller who already owns the DID.
-    OwnershipTransferToSelf = 39,
-    /// The proposed owner already controls a DID in this registry.
-    OwnershipTransferTargetExists = 40,
+    /// Issue #1573 BUG-62: `freeze_identity` was called on a DID that is already frozen.
+    AlreadyFrozen = 40,
+    /// Issue #1576 BUG-65: `set_service_endpoint` was given a URL that does not
+    /// start with `https://` (or is empty).
+    InvalidServiceUrl = 41,
+    /// Issue #1579: the supplied CID is empty or does not match CIDv1 format.
+    InvalidCid = 42,
 }
 
 /// Version returned by `ping` for deployment health checks.
@@ -235,6 +240,8 @@ pub struct Delegation {
     pub scope: String,
     pub depth: u32,
     pub created_at: u64,
+    /// Ledger sequence at which the delegation expires (inclusive).
+    pub expiry_ledger: u32,
     pub active: bool,
 }
 
@@ -1265,6 +1272,29 @@ impl IdentityRegistry {
         result
     }
 
+    /// Resolve several active DID documents in one read-only call.
+    /// Missing and deactivated DIDs are skipped so a list view can resolve a
+    /// mixed set without a separate error-prone call for each entry.
+    pub fn bulk_resolve_identities(
+        env: Env,
+        controllers: Vec<Address>,
+    ) -> Result<Vec<DidDocument>, ContractError> {
+        if controllers.len() > 20 {
+            return Err(ContractError::BulkResolveTooLarge);
+        }
+
+        let mut result = Vec::new(&env);
+        for controller in controllers.iter() {
+            let key = Self::did_key(&env, &controller);
+            if let Some(document) = env.storage().persistent().get::<_, DidDocument>(&key) {
+                if document.active {
+                    result.push_back(document);
+                }
+            }
+        }
+        Ok(result)
+    }
+
     pub fn get_storage_stats(env: Env) -> IdentityStorageStats {
         IdentityStorageStats {
             total_dids: env.storage().instance().get(&TOTAL_DIDS).unwrap_or(0),
@@ -1468,6 +1498,105 @@ impl IdentityRegistry {
             return Err(ContractError::DidDeactivated);
         }
         Ok(doc.services)
+    }
+
+    // ── Temporary key delegation (#1479) ─────────────────────────────────────
+
+    /// Grants `delegate_key` permission to act for `controller` within `scope`
+    /// until `expiry_ledger`. The DID controller must authorize the call.
+    pub fn delegate(
+        env: Env,
+        controller: Address,
+        delegate_key: Address,
+        scope: String,
+        expiry_ledger: u32,
+    ) -> Result<(), ContractError> {
+        controller.require_auth();
+        Self::require_not_paused(&env)?;
+        let did_key = Self::did_key(&env, &controller);
+        let doc: DidDocument = env
+            .storage()
+            .persistent()
+            .get(&did_key)
+            .ok_or(ContractError::DidNotFound)?;
+        if !doc.active {
+            return Err(ContractError::DidDeactivated);
+        }
+        if scope.len() == 0 || scope.len() > MAX_DELEGATION_SCOPE_LEN {
+            return Err(ContractError::MetadataTooLong);
+        }
+        if expiry_ledger <= env.ledger().sequence() {
+            return Err(ContractError::InvalidDid);
+        }
+        let key = (DELEGATION, controller.clone(), delegate_key.clone(), scope.clone());
+        let record = Delegation {
+            parent: controller.clone(),
+            child: delegate_key.clone(),
+            scope: scope.clone(),
+            depth: 1,
+            created_at: env.ledger().timestamp(),
+            expiry_ledger,
+            active: true,
+        };
+        env.storage().persistent().set(&key, &record);
+        let scopes_key = (DELEGATION_CHILDREN, controller.clone(), delegate_key.clone());
+        let mut scopes: Vec<String> = env.storage().persistent().get(&scopes_key).unwrap_or_else(|| Vec::new(&env));
+        if !scopes.contains(&scope) { scopes.push_back(scope.clone()); }
+        env.storage().persistent().set(&scopes_key, &scopes);
+        env.storage().persistent().extend_ttl(&scopes_key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        env.storage().persistent().extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        env.events().publish(
+            (IDENTITY, symbol_short!("delegated")),
+            (EVENT_VERSION, controller, delegate_key, scope, expiry_ledger),
+        );
+        Ok(())
+    }
+
+    /// Returns a temporary delegation if it is active and has not expired.
+    pub fn get_delegation(
+        env: Env,
+        controller: Address,
+        delegate_key: Address,
+        scope: String,
+    ) -> Option<Delegation> {
+        let key = (DELEGATION, controller, delegate_key, scope);
+        let record: Option<Delegation> = env.storage().persistent().get(&key);
+        record.filter(|delegation| delegation.active && delegation.expiry_ledger >= env.ledger().sequence())
+    }
+
+    /// Checks whether a delegate key may perform an operation in `scope`.
+    pub fn is_delegated(
+        env: Env,
+        controller: Address,
+        delegate_key: Address,
+        scope: String,
+    ) -> bool {
+        Self::get_delegation(env, controller, delegate_key, scope).is_some()
+    }
+
+    /// Revokes all delegations for a delegate key owned by the controller.
+    pub fn revoke_delegation(
+        env: Env,
+        controller: Address,
+        delegate_key: Address,
+    ) -> Result<(), ContractError> {
+        controller.require_auth();
+        let scopes_key = (DELEGATION_CHILDREN, controller.clone(), delegate_key.clone());
+        let scopes: Vec<String> = env.storage().persistent().get(&scopes_key).unwrap_or_else(|| Vec::new(&env));
+        if scopes.is_empty() { return Err(ContractError::DidNotFound); }
+        let mut found = false;
+        for scope in scopes.iter() {
+            let key = (DELEGATION, controller.clone(), delegate_key.clone(), scope);
+            if let Some(mut record) = env.storage().persistent().get::<_, Delegation>(&key) {
+                record.active = false;
+                env.storage().persistent().set(&key, &record);
+                found = true;
+            }
+        }
+        if !found {
+            return Err(ContractError::DidNotFound);
+        }
+        Ok(())
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -2138,6 +2267,43 @@ mod tests {
             String::from_str(&env, "value"),
         );
         assert_eq!(client.try_create_did(&user, &metadata), Err(Ok(ContractError::MetadataTooLong)));
+    }
+
+    /// #1538: fuzz_create_did crash regression. Fuzzer-generated metadata with
+    /// oversized values / many entries must yield a typed ContractError rather
+    /// than panicking in the create_did path.
+    #[test]
+    fn test_create_did_fuzz_crash_input_returns_typed_error() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+
+        // Oversized metadata value (well beyond the per-value limit).
+        let mut metadata: Map<String, String> = Map::new(&env);
+        let long_value = std::string::String::from_utf8(std::vec![b'x'; 4096]).unwrap();
+        metadata.set(
+            String::from_str(&env, "k"),
+            String::from_str(&env, &long_value),
+        );
+        let result = client.try_create_did(&user, &metadata);
+        assert!(result.is_err(), "oversized metadata value must not panic");
+        assert!(!client.did_exists(&user));
+
+        // Many metadata entries must also be rejected cleanly.
+        let mut many: Map<String, String> = Map::new(&env);
+        for i in 0..64u32 {
+            let key = std::format!("key{}", i);
+            many.set(
+                String::from_str(&env, &key),
+                String::from_str(&env, "v"),
+            );
+        }
+        let result = client.try_create_did(&user, &many);
+        assert!(result.is_err(), "too many metadata entries must not panic");
+        assert!(!client.did_exists(&user));
+
+        // A valid call still succeeds afterwards.
+        client.create_did(&user, &Map::new(&env));
+        assert!(client.did_exists(&user));
     }
 
     #[test]
@@ -3045,6 +3211,62 @@ mod tests {
         );
     }
 
+    /// #1573 BUG-62: a second `freeze_identity` call on an already-frozen DID
+    /// returns `AlreadyFrozen` and emits no additional event.
+    #[test]
+    fn test_freeze_identity_duplicate_returns_already_frozen() {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::TryFromVal;
+
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+        client.create_did(&user, &Map::new(&env));
+
+        client.freeze_identity(&user);
+        let events_after_first = env.events().all().len();
+
+        let result = client.try_freeze_identity(&user);
+        assert_eq!(result, Err(Ok(ContractError::AlreadyFrozen)));
+
+        // No event is emitted for the rejected duplicate call.
+        assert_eq!(env.events().all().len(), events_after_first);
+
+        // The DID remains frozen.
+        let doc = client.resolve_did(&user);
+        assert!(!doc.active);
+        let _ = Symbol::try_from_val(&env, &soroban_sdk::Val::from_void());
+    }
+
+    /// #1576 BUG-65: `set_service_endpoint` rejects non-HTTPS schemes and empty URLs.
+    #[test]
+    fn test_set_service_endpoint_rejects_invalid_urls() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+        client.create_did(&user, &Map::new(&env));
+
+        let invalid_urls = [
+            "http://example.com",
+            "ftp://example.com",
+            "custom://example.com",
+            "",
+        ];
+        for url in invalid_urls.iter() {
+            let result = client.try_set_service_endpoint(
+                &user,
+                &String::from_str(&env, "svc"),
+                &String::from_str(&env, url),
+            );
+            assert_eq!(result, Err(Ok(ContractError::InvalidServiceUrl)));
+        }
+
+        // A valid HTTPS URL is accepted.
+        client.set_service_endpoint(
+            &user,
+            &String::from_str(&env, "svc"),
+            &String::from_str(&env, "https://example.com"),
+        );
+    }
+
     /// `deactivate_did` requires the controller's authorization.
     #[test]
     fn test_deactivate_did_unauthorized_caller_is_rejected() {
@@ -3259,6 +3481,121 @@ mod tests {
         let did = String::from_str(&env, "did:stellar:GMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSING");
         let result = client.try_update_identity(&owner, &did, &sample_hash(&env, 2));
         assert_eq!(result, Err(Ok(ContractError::DidNotFound)));
+    }
+
+    /// #1511 BUG-58: `transfer_ownership` must require the current owner's
+    /// authorization; an unauthorized caller is rejected.
+    #[test]
+    fn test_transfer_ownership_unauthorized_caller_is_rejected() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, IdentityRegistry);
+        let client = IdentityRegistryClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let new_owner = Address::generate(&env);
+        let did = String::from_str(&env, "did:stellar:GOWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNER");
+
+        env.mock_all_auths();
+        client.initialize(&admin);
+        client.create_identity(&owner, &did, &sample_hash(&env, 1));
+
+        // No auths mocked: the current owner's signature is missing.
+        env.set_auths(&[]);
+        let result = client.try_transfer_ownership(&attacker, &did, &new_owner);
+        assert!(result.is_err());
+
+        // Ownership is unchanged.
+        env.mock_all_auths();
+        let record = client.resolve_identity(&did);
+        assert_eq!(record.owner, owner);
+    }
+
+    /// #1511 BUG-58: the legitimate current owner can transfer ownership.
+    #[test]
+    fn test_transfer_ownership_by_current_owner_succeeds() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let new_owner = Address::generate(&env);
+        let did = String::from_str(&env, "did:stellar:GOWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNER");
+
+        client.create_identity(&owner, &did, &sample_hash(&env, 1));
+        client.transfer_ownership(&owner, &did, &new_owner);
+
+        let record = client.resolve_identity(&did);
+        assert_eq!(record.owner, new_owner);
+    }
+
+    /// #1579 BUG-68: `update_identity_metadata` must reject an empty CID and
+    /// leave the previously stored valid CID untouched.
+    #[test]
+    fn test_update_identity_metadata_rejects_empty_cid() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let did = String::from_str(&env, "did:stellar:GOWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNER");
+        let valid_cid = String::from_str(
+            &env,
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        );
+        client.create_identity(&owner, &did, &sample_hash(&env, 1));
+        client.update_identity_metadata(&owner, &did, &valid_cid);
+
+        let empty = String::from_str(&env, "");
+        let result = client.try_update_identity_metadata(&owner, &did, &empty);
+        assert_eq!(result, Err(Ok(ContractError::InvalidCid)));
+
+        // The previously stored valid CID is unchanged.
+        let record = client.resolve_identity(&did);
+        assert_eq!(record.cid, Some(valid_cid));
+    }
+
+    /// #1579 BUG-68: malformed CID strings are rejected with InvalidCid.
+    #[test]
+    fn test_update_identity_metadata_rejects_malformed_cid() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let did = String::from_str(&env, "did:stellar:GOWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNEROWNER");
+        let valid_cid = String::from_str(
+            &env,
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        );
+        client.create_identity(&owner, &did, &sample_hash(&env, 1));
+        client.update_identity_metadata(&owner, &did, &valid_cid);
+
+        let malformed = [
+            "not-a-cid",
+            "b",
+            "bafy",
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzd!",
+            "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+        ];
+        for bad in malformed.iter() {
+            let bad_cid = String::from_str(&env, bad);
+            let result = client.try_update_identity_metadata(&owner, &did, &bad_cid);
+            assert_eq!(result, Err(Ok(ContractError::InvalidCid)));
+        }
+
+        // The previously stored valid CID is unchanged after every rejection.
+        let record = client.resolve_identity(&did);
+        assert_eq!(record.cid, Some(valid_cid));
+    }
+
+    /// #1538: fuzz_create_did crash regression — empty metadata map and
+    /// boundary-sized metadata must behave deterministically without panicking.
+    #[test]
+    fn test_create_did_fuzz_boundary_metadata_does_not_panic() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+
+        // Empty metadata is accepted by create_did.
+        let did = client.create_did(&user, &Map::new(&env));
+        assert_eq!(did.to_string().len(), 68);
+
+        // A second create for the same controller returns a typed error.
+        assert_eq!(
+            client.try_create_did(&user, &Map::new(&env)),
+            Err(Ok(ContractError::DidAlreadyExists))
+        );
     }
 
     /// #866: an access only extends the TTL once it has dropped below

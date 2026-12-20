@@ -31,6 +31,7 @@ export PUBLIC_URL=https://api.example.com
 | E | Full primary region outage | [E](#e-region-failover) |
 | F | Soroban RPC provider outage | [F](#f-soroban-rpc-outage) |
 | G | Compromised credentials or infrastructure | [G](#g-security-incident) |
+| H | Contract state snapshot export and re-import | [H](#h-contract-state-snapshots) |
 | — | Returning to the primary region | [Failback](#failback) |
 
 ---
@@ -111,6 +112,67 @@ This is not an infrastructure failover. The circuit breaker (`server/src/circuit
 2. Rotate secrets before restoring: API keys, webhook secrets, the admin key, and cloud credentials.
 3. Rebuild from Terraform and a **known-good** image digest. Do not restore config files from archives taken after the suspected compromise time.
 4. Restore data from the newest archive taken **before** the compromise (scenario D procedure).
+
+## H. Contract state snapshots
+
+The snapshot exporter (`scripts/snapshot-export.js`) reads the full contract persistent storage at a given ledger sequence from Soroban RPC `getLedgerEntries` and writes it as a JSON file. Use it for backups, debugging, and to seed a local test environment. It is read-only and safe to run against production.
+
+```bash
+# Export the state as of ledger 51234567 into a timestamped file
+node scripts/snapshot-export.js \
+  --ledger 51234567 \
+  --output /tmp/snapshots/contract-state-51234567.json
+
+# Optional: point at a specific RPC endpoint (defaults to STELLAR_RPC_URL)
+node scripts/snapshot-export.js \
+  --ledger 51234567 \
+  --output /tmp/snapshots/contract-state-51234567.json \
+  --rpc-url "$STELLAR_RPC_URL"
+```
+
+- `--ledger` (required): the ledger sequence to read. The exporter pages through `getLedgerEntries` until every storage key is fetched, so contracts with more than 10,000 entries are handled without truncation.
+- `--output` (required): destination path. The file is written atomically (temp file + rename) and is valid JSON.
+- Exit code is non-zero if any page fails or the output cannot be written; re-run rather than using a partial file.
+
+**Expected JSON structure** (top-level keys):
+
+```json
+{
+  "ledger": 51234567,
+  "exportedAt": "2025-01-01T00:00:00.000Z",
+  "contractId": "C...",
+  "dids": [ { "id": "...", "document": { } } ],
+  "attestations": [ { "id": "...", "subject": "...", "issuer": "...", "status": "..." } ],
+  "issuers": [ "G..." ]
+}
+```
+
+Validate the file before relying on it:
+
+```bash
+node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' \
+  /tmp/snapshots/contract-state-51234567.json && echo "valid JSON"
+```
+
+**Re-import into a local test environment:**
+
+```bash
+# Start the local stack (contract + RPC) if it is not already running
+docker compose -f docker-compose.test.yml up -d
+
+# Recreate contract state from the snapshot
+node scripts/snapshot-import.js \
+  --input /tmp/snapshots/contract-state-51234567.json \
+  --rpc-url http://localhost:8000
+
+# Verify the re-imported state matches the snapshot
+node scripts/snapshot-import.js \
+  --input /tmp/snapshots/contract-state-51234567.json \
+  --rpc-url http://localhost:8000 \
+  --verify
+```
+
+**Done when** `--verify` reports zero differences (same DID count, attestation count, and issuer list as the snapshot) and the local API `/health` shows the contract as reachable.
 
 ---
 
