@@ -64,9 +64,11 @@ async function writePrivateAtomic(filePath, data) {
  * shared, transaction-capable storage adapter before enabling this feature.
  */
 export class AccountLinksService {
-  constructor(config, { emailTransport, fetchImpl = fetch, now = Date.now } = {}) {
+  constructor(config, { emailTransport, fetchImpl = fetch, now = Date.now, githubAttestations = null } = {}) {
     this.config = config;
     this.emailTransport = emailTransport;
+    // On-chain attestation for linked GitHub accounts (#1548). Null when not configured.
+    this.githubAttestations = githubAttestations;
     this.fetchImpl = fetchImpl;
     this.now = now;
     this.filePath = config.accountLinksStorePath ?? path.resolve(process.cwd(), "data", "account-links.json");
@@ -306,14 +308,35 @@ export class AccountLinksService {
     }
     const linkedAt = new Date(this.now()).toISOString();
     const avatarUrl = typeof user.avatar_url === "string" && user.avatar_url.startsWith("https://") ? user.avatar_url : null;
-    await this._mutate((draft) => {
-      const githubId = String(user.id);
+    const githubId = String(user.id);
+    const assertNotLinkedElsewhere = (draft) => {
       const linkedElsewhere = Object.entries(draft.accounts).some(([owner, item]) => owner !== address && item.github?.id === githubId);
       if (linkedElsewhere) fail(409, "GITHUB_ACCOUNT_ALREADY_LINKED", "That GitHub account is already linked to another wallet.");
-      const item = draft.accounts[address] ?? emptyAccount();
-      item.github = { id: githubId, login: user.login, avatarUrl, linkedAt };
-      draft.accounts[address] = item;
-    });
+    };
+    await this._mutate(assertNotLinkedElsewhere);
+
+    // Record the claim on chain before storing the link, so a stored link always has an attestation (#1548).
+    if (!this.githubAttestations) {
+      fail(503, "GITHUB_ATTESTATION_UNAVAILABLE", "GitHub account linking is not fully configured on this server.");
+    }
+    let attestationId;
+    try {
+      attestationId = await this.githubAttestations.issue(address, user.login);
+    } catch {
+      fail(502, "GITHUB_ATTESTATION_FAILED", "The GitHub link could not be recorded on chain. Try again.");
+    }
+    try {
+      await this._mutate((draft) => {
+        assertNotLinkedElsewhere(draft);
+        const item = draft.accounts[address] ?? emptyAccount();
+        item.github = { id: githubId, login: user.login, avatarUrl, linkedAt, attestationId };
+        draft.accounts[address] = item;
+      });
+    } catch (error) {
+      // Another wallet claimed this account while the attestation was being written: undo the attestation.
+      await this.githubAttestations.revoke(attestationId).catch(() => {});
+      throw error;
+    }
     return { address, login: user.login };
   }
 
@@ -376,6 +399,18 @@ export class AccountLinksService {
 
   async unlink(address, provider) {
     if (!(["github", "email"].includes(provider))) fail(404, "ACCOUNT_LINK_NOT_FOUND", "The requested connected account was not found.");
+    if (provider === "github") {
+      // Revoke on chain first. If that fails, keep the link so the user can retry (#1548).
+      const attestationId = await this._mutate((draft) => draft.accounts[address]?.github?.attestationId ?? null);
+      if (attestationId) {
+        if (!this.githubAttestations) fail(503, "GITHUB_ATTESTATION_UNAVAILABLE", "GitHub account linking is not fully configured on this server.");
+        try {
+          await this.githubAttestations.revoke(attestationId);
+        } catch {
+          fail(502, "GITHUB_ATTESTATION_REVOKE_FAILED", "The GitHub link could not be removed on chain. Try again.");
+        }
+      }
+    }
     await this._mutate((draft) => {
       const item = draft.accounts[address];
       if (item) {

@@ -283,6 +283,7 @@ export function createApp({
   replayNonceStore = null,
   vcSerializer = createVcSerializer(config, { logger }),
   emailTransport = new EmailTransport(config),
+  githubAttestations = null,
   quotaTracker = null,
   deprecationRegistry = null,
   ddosProtection = null,
@@ -294,7 +295,7 @@ export function createApp({
   cacheManager = null,
   meteringService = null,
   ipfsStorage = createIpfsStorage(config),
-  accountLinksService = new AccountLinksService(config, { emailTransport }),
+  accountLinksService = new AccountLinksService(config, { emailTransport, githubAttestations }),
   delegationVerifier = null,
 }) {
   // Expose the key service on config so http-utils.requireAuth can validate
