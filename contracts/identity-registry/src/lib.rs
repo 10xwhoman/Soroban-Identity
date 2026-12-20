@@ -8,10 +8,7 @@ use soroban_sdk::{
 use soroban_sdk::xdr::ToXdr;
 
 pub mod recovery;
-pub mod resolver;
-pub mod did_resolver;
 
-pub use did_resolver::{DidMethod, ResolvedDid};
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -91,6 +88,14 @@ pub enum ContractError {
     InvalidServiceUrl = 41,
     /// Issue #1579: the supplied CID is empty or does not match CIDv1 format.
     InvalidCid = 42,
+    /// Not enough guardian approvals to complete a signer rotation.
+    InsufficientGuardianApprovals = 43,
+    /// Caller is not authorized to propose or approve a signer rotation.
+    SignerRotationNotAuthorized = 44,
+    /// No signer rotation is pending for this controller.
+    NoPendingSignerRotation = 45,
+    /// The signer rotation timelock has not yet elapsed.
+    SignerRotationTimelockActive = 46,
 }
 
 /// Version returned by `ping` for deployment health checks.
@@ -659,7 +664,7 @@ impl IdentityRegistry {
         // Phase 2: Apply updates for entries that passed validation
         for (i, (controller, metadata)) in entries.iter().enumerate() {
             // Check if validation passed for this entry
-            let validation_passed = validation_results.get(i).unwrap_or(Err(ContractError::DidNotFound));
+            let validation_passed = validation_results.get(i as u32).unwrap_or(Err(ContractError::DidNotFound));
             
             if validation_passed.is_err() {
                 // Validation failed, record the error and skip update
@@ -1110,51 +1115,6 @@ impl IdentityRegistry {
         Ok(record)
     }
 
-    // ── Universal DID resolver (#1127) ────────────────────────────────────────
-
-    /// Registers a DID method with the universal resolver. Admin-only.
-    ///
-    /// The `stellar` method is registered by default and cannot be re-registered.
-    ///
-    /// # Errors
-    /// Returns [`ContractError::Unauthorized`] if `admin` is not the current admin.
-    /// Returns [`ContractError::DidMethodAlreadyRegistered`] if the method is already known.
-    pub fn register_did_method(
-        env: Env,
-        admin: Address,
-        method: DidMethod,
-    ) -> Result<(), ContractError> {
-        admin.require_auth();
-        Self::require_admin(&env, &admin)?;
-        did_resolver::register_method(&env, &method)
-    }
-
-    /// Universal string-based DID resolver. Accepts a full DID string such as
-    /// `did:stellar:<address>` and returns the resolved document together with
-    /// the method that handled it.
-    ///
-    /// The legacy [`Self::resolve_did`] entrypoint (address-based) remains
-    /// available for backward compatibility.
-    ///
-    /// # Errors
-    /// Returns [`ContractError::InvalidDid`] if `did` is empty or malformed.
-    /// Returns [`ContractError::UnsupportedDidMethod`] if the method is not registered.
-    /// Returns [`ContractError::DidNotFound`] / [`ContractError::DidDeactivated`]
-    /// depending on the resolved document's state.
-    pub fn resolve_did_string(env: Env, did: String) -> Result<ResolvedDid, ContractError> {
-        if did.len() == 0 {
-            return Err(ContractError::InvalidDid);
-        }
-        // `did_resolver::resolve` returns `Result` and never panics on an
-        // unknown DID; propagate the error to the caller instead of trapping.
-        did_resolver::resolve(&env, &did)
-    }
-
-    /// Returns the list of DID methods currently supported by the resolver.
-    pub fn get_did_methods(env: Env) -> Vec<DidMethod> {
-        did_resolver::get_methods(&env)
-    }
-
     pub fn has_active_did(env: Env, controller: Address) -> bool {
         let key = Self::did_key(&env, &controller);
         match env.storage().persistent().get::<_, DidDocument>(&key) {
@@ -1334,74 +1294,6 @@ impl IdentityRegistry {
         controller: Address,
     ) -> Option<recovery::RecoveryRequest> {
         recovery::get_pending(&env, &controller)
-    }
-
-    // ── Universal DID resolver (#1120) ────────────────────────────────────────
-
-    /// Resolves any supported DID string (`did:stellar:`, `did:ethr:`, `did:web:`)
-    /// to a validated [`resolver::ResolvedDid`], consulting the resolution cache
-    /// first and falling back through the configured chain on failure.
-    ///
-    /// # Errors
-    /// Returns [`ContractError::InvalidDid`] if the DID string is malformed,
-    /// [`ContractError::UnknownDidMethod`] if no resolver (built-in or plugin)
-    /// handles the method, [`ContractError::InvalidDidDocument`] if the resolved
-    /// document fails validation, or [`ContractError::DidNotFound`] if every
-    /// resolver in the fallback chain fails.
-    pub fn resolve_did_universal(env: Env, did: String) -> Result<resolver::ResolvedDid, ContractError> {
-        if did.len() == 0 {
-            return Err(ContractError::InvalidDid);
-        }
-        // `resolver::resolve_universal` returns `Result` and never panics on an
-        // unknown DID; propagate the error to the caller instead of trapping.
-        resolver::resolve_universal(&env, &did)
-    }
-
-    /// Registers a custom resolver plugin for `method` (e.g. `"did:key"`).
-    /// Admin-only. Re-registering an existing method overwrites its handler.
-    pub fn register_resolver_plugin(
-        env: Env,
-        admin: Address,
-        method: String,
-        handler: Address,
-    ) -> Result<(), ContractError> {
-        admin.require_auth();
-        Self::require_admin(&env, &admin)?;
-        Self::require_not_paused(&env)?;
-        if method.len() == 0 {
-            return Err(ContractError::InvalidDid);
-        }
-        resolver::register_plugin(&env, &method, &handler)
-    }
-
-    /// Sets the ordered fallback chain of method names tried when the primary
-    /// resolution fails. Admin-only. An empty chain disables fallback.
-    pub fn set_fallback_chain(env: Env, admin: Address, chain: Vec<String>) -> Result<(), ContractError> {
-        admin.require_auth();
-        Self::require_admin(&env, &admin)?;
-        Self::require_not_paused(&env)?;
-        if chain.is_empty() {
-            return Err(ContractError::InvalidFallbackChain);
-        }
-        resolver::set_fallback_chain(&env, &chain)
-    }
-
-    /// Returns the cached resolution for `did`, or [`ContractError::CacheMiss`]
-    /// if it is absent or expired.
-    pub fn get_cached_did(env: Env, did: String) -> Result<resolver::ResolvedDid, ContractError> {
-        if did.len() == 0 {
-            return Err(ContractError::InvalidDid);
-        }
-        resolver::get_cached(&env, &did)
-    }
-
-    /// Validates a DID document against the required-field rules. Returns
-    /// [`ContractError::InvalidDidDocument`] when the document is malformed.
-    pub fn validate_did_document(env: Env, doc: resolver::ResolvedDid) -> Result<(), ContractError> {
-        if doc.did.len() == 0 {
-            return Err(ContractError::InvalidDidDocument);
-        }
-        resolver::validate_document(&env, &doc)
     }
 
     // ── Service endpoints ─────────────────────────────────────────────────────
