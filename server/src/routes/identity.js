@@ -47,6 +47,13 @@ function invocationArgument(value) {
   }
 }
 
+function isBytes32ScVal(value) {
+  const type = typeof value?.switch === 'function' ? value.switch().name : value?.type;
+  if (type !== 'scvBytes') return false;
+  const bytes = invocationArgument(value);
+  return bytes instanceof Uint8Array && bytes.length === 32;
+}
+
 function mergeAttestations(onChain, indexed) {
   const indexedById = new Map((indexed ?? []).map((item) => [normalizeId(item.id), item]));
   return (onChain ?? [])
@@ -193,9 +200,13 @@ export function createIdentityRouter({ config, soroban, logger = console, realti
       if (req.issuer && !sameAccount(req.issuer, signedIssuer)) {
         return errorResponse(res, 403, 'ATTESTATION_ISSUER_MISMATCH', 'The signed issuer must match the authenticated issuer.');
       }
+      const schemaArgument = args[isBatch ? 2 : 5];
+      if (!isBytes32ScVal(schemaArgument)) {
+        return errorResponse(res, 400, 'INVALID_SCHEMA_ID', 'The signed attestation transaction must include a 32-byte registered schema ID.');
+      }
       let count = 1;
       if (isBatch) {
-        // Contract arguments are (issuer, entries); the vector is inspected
+        // Contract arguments are (issuer, entries, schema_id); the vector is inspected
         // from the signed transaction itself, not a caller-supplied count.
         const entryVector = args[1];
         count = batchLength(entryVector);

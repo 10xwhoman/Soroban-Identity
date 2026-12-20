@@ -497,9 +497,6 @@ export function createApp({
     req.cache = cache;
 
     const handler = async () => {
-    // Distributed Tracing with OpenTelemetry (#801)
-    openTelemetryHttpMiddleware()(req, res);
-
     // #1510: embeddable badge requests are served from a dedicated badge
     // subdomain (e.g. `badge.<domain>`) with a permissive CSP so third-party
     // sites can embed the badge in an iframe. Detect them before the main
@@ -2953,7 +2950,15 @@ export function createApp({
         console.log("DEBUG_NOT_FOUND", req.method, pathname);
         return notFound(res);
     };
-    return dedupe(req, res, () => requestContextStore.run({ requestId, correlationId, tenantId }, handler), config).catch((error) => {
+    return dedupe(
+      req,
+      res,
+      () => requestContextStore.run(
+        { requestId, correlationId, tenantId },
+        () => openTelemetryHttpMiddleware()(req, res, handler),
+      ),
+      config,
+    ).catch((error) => {
         if (error instanceof PayloadEncryptionError) {
           return sendJson(res, error.status, {
             error: "payload_encryption_error",

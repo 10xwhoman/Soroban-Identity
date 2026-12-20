@@ -64,6 +64,7 @@ const MAX_ISSUERS: u32 = 100;
 const ABSOLUTE_MAX_ISSUERS: u32 = 500;
 const SCHEMA: Symbol = symbol_short!("SCHEMA");
 const IDENTITY_REGISTRY: Symbol = symbol_short!("IDREGIST");
+const CLAIM_SCHEMA_REGISTRY: Symbol = symbol_short!("SCHREG");
 /// Configurable max-issuers storage key.
 const MAX_ISSUERS_CFG: Symbol = symbol_short!("MAXISS");
 /// Issue #551: reentrancy guard flag.
@@ -372,6 +373,8 @@ pub enum ContractError {
     DisputeAlreadyOpen = 91,
     /// Issue #1489: dispute was already resolved.
     DisputeAlreadyResolved = 92,
+    /// The trusted claim schema registry has not been configured.
+    SchemaRegistryNotConfigured = 93,
 }
 
 // ── Data types ────────────────────────────────────────────────────────────────
@@ -730,6 +733,28 @@ impl CredentialManager {
         env.events()
             .publish((ADMIN, symbol_short!("init")), (EVENT_VERSION, admin));
         Ok(())
+    }
+
+    /// Configure the trusted on-chain claim schema registry. Owner-only.
+    pub fn set_claim_schema_registry(
+        env: Env,
+        caller: Address,
+        registry_id: Address,
+    ) -> Result<(), ContractError> {
+        Self::require_role(&env, &caller, Role::Owner)?;
+        env.storage()
+            .instance()
+            .set(&CLAIM_SCHEMA_REGISTRY, &registry_id);
+        env.events().publish(
+            (SCHEMA, symbol_short!("registry")),
+            (EVENT_VERSION, caller, registry_id),
+        );
+        Ok(())
+    }
+
+    /// Return the trusted claim schema registry contract, if configured.
+    pub fn get_claim_schema_registry(env: Env) -> Option<Address> {
+        env.storage().instance().get(&CLAIM_SCHEMA_REGISTRY)
     }
 
     pub fn transfer_admin(
@@ -2758,12 +2783,24 @@ impl CredentialManager {
         subject: Address,
         claims: Map<String, String>,
         expires_at_ledger: u32,
+        schema_id: BytesN<32>,
     ) -> bool {
         issuer.require_auth();
         if !issuer::is_trusted_issuer(&env, &issuer) {
             return false;
         }
-        attestation::issue_attestation(&env, &issuer, id, subject, claims, expires_at_ledger)
+        if Self::require_registered_claim_schema(&env, &schema_id).is_err() {
+            return false;
+        }
+        attestation::issue_attestation_with_schema(
+            &env,
+            &issuer,
+            id,
+            subject,
+            claims,
+            expires_at_ledger,
+            schema_id,
+        )
     }
 
     /// Issues a single claim-based attestation with a deterministic ID.
@@ -2774,14 +2811,17 @@ impl CredentialManager {
         claim_type: String,
         value: String,
         expiry: u64,
+        schema_id: BytesN<32>,
     ) -> Result<BytesN<32>, ContractError> {
-        attestation::issue_attestation_for_claim(
+        Self::require_registered_claim_schema(&env, &schema_id)?;
+        attestation::issue_attestation_for_claim_with_schema(
             &env,
             &issuer,
             &subject,
             &claim_type,
             &value,
             expiry,
+            schema_id,
         )
         .map_err(Self::attestation_error)
     }
@@ -2792,8 +2832,10 @@ impl CredentialManager {
         env: Env,
         issuer: Address,
         inputs: Vec<AttestationInput>,
+        schema_id: BytesN<32>,
     ) -> Result<Vec<BytesN<32>>, ContractError> {
-        attestation::issue_attestations_batch(&env, &issuer, &inputs)
+        Self::require_registered_claim_schema(&env, &schema_id)?;
+        attestation::issue_attestations_batch_with_schema(&env, &issuer, &inputs, schema_id)
             .map_err(Self::attestation_error)
     }
 
@@ -4395,6 +4437,23 @@ impl CredentialManager {
         }
     }
 
+    fn require_registered_claim_schema(
+        env: &Env,
+        schema_id: &BytesN<32>,
+    ) -> Result<(), ContractError> {
+        let registry_id: Address = env
+            .storage()
+            .instance()
+            .get(&CLAIM_SCHEMA_REGISTRY)
+            .ok_or(ContractError::SchemaRegistryNotConfigured)?;
+        if !attestation::SchemaRegistryClient::new(env, &registry_id)
+            .schema_is_active(schema_id)
+        {
+            return Err(ContractError::SchemaNotFound);
+        }
+        Ok(())
+    }
+
     fn zk_transcript(
         env: &Env,
         verification_key: &Bytes,
@@ -5184,6 +5243,28 @@ mod tests {
         }
     }
 
+    #[contract]
+    struct MockClaimSchemaRegistry;
+    #[contractimpl]
+    impl MockClaimSchemaRegistry {
+        pub fn schema_is_active(env: Env, schema_id: BytesN<32>) -> bool {
+            env.storage()
+                .persistent()
+                .get(&(symbol_short!("TSTSCH"), schema_id))
+                .unwrap_or(false)
+        }
+
+        pub fn set_schema_active(env: Env, schema_id: BytesN<32>, active: bool) {
+            env.storage()
+                .persistent()
+                .set(&(symbol_short!("TSTSCH"), schema_id), &active);
+        }
+    }
+
+    fn test_schema_id(env: &Env) -> BytesN<32> {
+        BytesN::from_array(env, &[0x42u8; 32])
+    }
+
     fn setup() -> (Env, Address, CredentialManagerClient<'static>) {
         let env = Env::default();
         env.mock_all_auths();
@@ -5192,6 +5273,10 @@ mod tests {
         let client = CredentialManagerClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
         client.initialize(&admin, &registry_id);
+        let schema_registry_id = env.register_contract(None, MockClaimSchemaRegistry);
+        let schema_registry = MockClaimSchemaRegistryClient::new(&env, &schema_registry_id);
+        schema_registry.set_schema_active(&test_schema_id(&env), &true);
+        client.set_claim_schema_registry(&admin, &schema_registry_id);
         (env, admin, client)
     }
 
@@ -5284,15 +5369,47 @@ mod tests {
         let expiry = env.ledger().timestamp() + 1_000;
         let claim_type = String::from_str(&env, "kyc_level");
         let value = String::from_str(&env, "gold");
-        let attestation_id =
-            client.issue_attestation_for_claim(&issuer, &subject, &claim_type, &value, &expiry);
+        let schema_id = test_schema_id(&env);
+        let attestation_id = client.issue_attestation_for_claim(
+            &issuer,
+            &subject,
+            &claim_type,
+            &value,
+            &expiry,
+            &schema_id,
+        );
 
         let record = client.get_attestation(&attestation_id);
         assert_eq!(record.id, attestation_id);
+        assert_eq!(record.schema_id, schema_id);
         assert_eq!(record.issuer, issuer);
         assert_eq!(record.subject, subject);
         assert_eq!(record.claims.get(&claim_type), Some(value));
         assert_eq!(record.expiry, expiry);
+    }
+
+    #[test]
+    fn test_issue_attestation_rejects_inactive_schema() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+        let registry_id = client.get_claim_schema_registry().unwrap();
+        MockClaimSchemaRegistryClient::new(&env, &registry_id)
+            .set_schema_active(&test_schema_id(&env), &false);
+
+        assert_eq!(
+            client.try_issue_attestation_for_claim(
+                &issuer,
+                &subject,
+                &String::from_str(&env, "kyc_level"),
+                &String::from_str(&env, "gold"),
+                &0u64,
+                &test_schema_id(&env),
+            ),
+            Err(Ok(ContractError::SchemaNotFound))
+        );
+        assert_eq!(client.get_attestations_for_account(&subject).len(), 0);
     }
 
     #[test]
@@ -5310,7 +5427,8 @@ mod tests {
                 &subject,
                 &claim_type,
                 &value,
-                &expiry
+                &expiry,
+                &test_schema_id(&env),
             ),
             Err(Ok(ContractError::UnauthorizedIssuer))
         );
@@ -5338,7 +5456,8 @@ mod tests {
             expiry: 0,
         });
 
-        let ids = client.issue_attestations_batch(&issuer, &inputs);
+        let schema_id = test_schema_id(&env);
+        let ids = client.issue_attestations_batch(&issuer, &inputs, &schema_id);
         assert_eq!(ids.len(), 2);
         let first = client.get_attestation(&ids.get(0).unwrap());
         let second = client.get_attestation(&ids.get(1).unwrap());
@@ -5371,7 +5490,7 @@ mod tests {
         client.add_issuer(&issuer);
         let empty = Vec::new(&env);
         assert_eq!(
-            client.try_issue_attestations_batch(&issuer, &empty),
+            client.try_issue_attestations_batch(&issuer, &empty, &test_schema_id(&env)),
             Err(Ok(ContractError::InvalidInput))
         );
         let mut inputs = Vec::new(&env);
@@ -5384,7 +5503,7 @@ mod tests {
             });
         }
         assert_eq!(
-            client.try_issue_attestations_batch(&issuer, &inputs),
+            client.try_issue_attestations_batch(&issuer, &inputs, &test_schema_id(&env)),
             Err(Ok(ContractError::BatchTooLarge))
         );
     }
@@ -5406,7 +5525,7 @@ mod tests {
             });
         }
         assert_eq!(
-            client.try_issue_attestations_batch(&issuer, &duplicate),
+            client.try_issue_attestations_batch(&issuer, &duplicate, &test_schema_id(&env)),
             Err(Ok(ContractError::CredentialAlreadyExists))
         );
         let valid_id = client.issue_attestation_for_claim(
@@ -5415,6 +5534,7 @@ mod tests {
             &String::from_str(&env, "role"),
             &String::from_str(&env, "member"),
             &0u64,
+            &test_schema_id(&env),
         );
         assert_eq!(
             client
@@ -5439,7 +5559,7 @@ mod tests {
             expiry: 0,
         });
         assert_eq!(
-            client.try_issue_attestations_batch(&issuer, &invalid),
+            client.try_issue_attestations_batch(&issuer, &invalid, &test_schema_id(&env)),
             Err(Ok(ContractError::InvalidInput))
         );
         let valid_id = client.issue_attestation_for_claim(
@@ -5448,6 +5568,7 @@ mod tests {
             &String::from_str(&env, "email"),
             &String::from_str(&env, "a@example.test"),
             &0u64,
+            &test_schema_id(&env),
         );
         assert_eq!(client.get_attestation(&valid_id).subject, subject2);
     }
@@ -5468,7 +5589,14 @@ mod tests {
             String::from_str(&env, "region"),
             String::from_str(&env, "north"),
         );
-        assert!(client.issue_attestation(&issuer, &id, &subject, &claims, &0u32));
+        assert!(client.issue_attestation(
+            &issuer,
+            &id,
+            &subject,
+            &claims,
+            &0u32,
+            &test_schema_id(&env),
+        ));
         let record = client.get_attestation(&id);
         assert_eq!(record.claims.len(), 2);
         assert_eq!(client.get_attestations_for_account(&subject).len(), 1);
@@ -5488,7 +5616,14 @@ mod tests {
         let id = BytesN::from_array(&env, &[44u8; 32]);
         let claims = Map::new(&env);
 
-        assert!(!client.issue_attestation(&issuer, &id, &subject, &claims, &0u32));
+        assert!(!client.issue_attestation(
+            &issuer,
+            &id,
+            &subject,
+            &claims,
+            &0u32,
+            &test_schema_id(&env),
+        ));
         assert_eq!(client.get_attestations_for_account(&subject).len(), 0);
     }
 

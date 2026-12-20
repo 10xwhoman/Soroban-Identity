@@ -56,6 +56,26 @@ x-replica-env: &replica-env
   REPLICATION_USER: ${REPLICATION_USER:-replicator}
   REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?REPLICATION_PASSWORD must be supplied}
 
+# Shared private PgBouncer configuration. Each pool is dedicated to one Postgres
+# backend so replica routing and failover remain explicit.
+x-pgbouncer: &pgbouncer
+  build:
+    context: ./pgbouncer
+  restart: unless-stopped
+  environment:
+    POSTGRES_USER: ${POSTGRES_USER:-soroban}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}
+    POSTGRES_DB: ${POSTGRES_DB:-soroban_identity}
+    PGBOUNCER_MAX_CLIENT_CONN: ${PGBOUNCER_MAX_CLIENT_CONN:-1000}
+    PGBOUNCER_DEFAULT_POOL_SIZE: ${PGBOUNCER_DEFAULT_POOL_SIZE:-50}
+    PGBOUNCER_RESERVE_POOL_SIZE: ${PGBOUNCER_RESERVE_POOL_SIZE:-10}
+  healthcheck:
+    test: ["CMD-SHELL", "nc -z 127.0.0.1 6432"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+    start_period: 5s
+
 # Read replica template. Each replica streams from the primary and is
 # read-only; the API routes reads to the nearest healthy replica.
 x-replica: &replica
@@ -119,20 +139,73 @@ services:
     volumes:
       - replica-asia-data:/var/lib/postgresql/data
 
+  # --- PgBouncer transaction pools (private Docker network only) ------------
+  pgbouncer-primary:
+    <<: *pgbouncer
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-soroban}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}
+      POSTGRES_DB: ${POSTGRES_DB:-soroban_identity}
+      PGBOUNCER_UPSTREAM_HOST: primary-db
+      PGBOUNCER_MAX_CLIENT_CONN: ${PGBOUNCER_MAX_CLIENT_CONN:-1000}
+      PGBOUNCER_DEFAULT_POOL_SIZE: ${PGBOUNCER_DEFAULT_POOL_SIZE:-50}
+      PGBOUNCER_RESERVE_POOL_SIZE: ${PGBOUNCER_RESERVE_POOL_SIZE:-10}
+    depends_on:
+      primary-db:
+        condition: service_healthy
+
+  pgbouncer-replica-us:
+    <<: *pgbouncer
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-soroban}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}
+      POSTGRES_DB: ${POSTGRES_DB:-soroban_identity}
+      PGBOUNCER_UPSTREAM_HOST: replica-us
+    depends_on:
+      replica-us:
+        condition: service_healthy
+
+  pgbouncer-replica-eu:
+    <<: *pgbouncer
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-soroban}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}
+      POSTGRES_DB: ${POSTGRES_DB:-soroban_identity}
+      PGBOUNCER_UPSTREAM_HOST: replica-eu
+    depends_on:
+      replica-eu:
+        condition: service_healthy
+
+  pgbouncer-replica-asia:
+    <<: *pgbouncer
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-soroban}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}
+      POSTGRES_DB: ${POSTGRES_DB:-soroban_identity}
+      PGBOUNCER_UPSTREAM_HOST: replica-asia
+    depends_on:
+      replica-asia:
+        condition: service_healthy
+
   # --- API servers (read/write splitting) ----------------------------------
   blue:
     <<: *server
     environment:
       COLOR: blue
-      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be supplied}
-      # Writes always target the primary.
-      DB_PRIMARY_URL: postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@primary-db:5432/${POSTGRES_DB:-soroban_identity}
+      OTEL_SERVICE_NAME: soroban-identity-api-blue
+      OTEL_TRACES_EXPORTER: otlp
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
+      OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_always_on}
+      OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-1}
+      DATABASE_URL: postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@pgbouncer-primary:6432/${POSTGRES_DB:-soroban_identity}
+      # Writes always target the primary through the transaction pool.
+      DB_PRIMARY_URL: postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@pgbouncer-primary:6432/${POSTGRES_DB:-soroban_identity}
       # Reads are routed to the nearest healthy replica; on replica failure the
       # client fails over to the primary (see DB_REPLICA_FAILOVER).
       DB_REPLICA_URLS: >-
-        us=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@replica-us:5432/${POSTGRES_DB:-soroban_identity},
-        eu=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@replica-eu:5432/${POSTGRES_DB:-soroban_identity},
-        asia=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@replica-asia:5432/${POSTGRES_DB:-soroban_identity}
+        us=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@pgbouncer-replica-us:6432/${POSTGRES_DB:-soroban_identity},
+        eu=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@pgbouncer-replica-eu:6432/${POSTGRES_DB:-soroban_identity},
+        asia=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@pgbouncer-replica-asia:6432/${POSTGRES_DB:-soroban_identity}
       DB_REPLICA_REGION: ${DB_REPLICA_REGION:-us}
       DB_REPLICA_FAILOVER: "true"
       # Replica lag monitoring: warn/abort thresholds in milliseconds.
@@ -143,25 +216,32 @@ services:
       DB_READ_AFTER_WRITE_PRIMARY: "true"
     ports: ["127.0.0.1:3001:3001"]
     depends_on:
-      primary-db:
+      pgbouncer-primary:
         condition: service_healthy
-      replica-us:
+      pgbouncer-replica-us:
         condition: service_healthy
-      replica-eu:
+      pgbouncer-replica-eu:
         condition: service_healthy
-      replica-asia:
+      pgbouncer-replica-asia:
         condition: service_healthy
+      jaeger:
+        condition: service_started
 
   green:
     <<: *server
     environment:
       COLOR: green
-      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be supplied}
-      DB_PRIMARY_URL: postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@primary-db:5432/${POSTGRES_DB:-soroban_identity}
+      OTEL_SERVICE_NAME: soroban-identity-api-green
+      OTEL_TRACES_EXPORTER: otlp
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
+      OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_always_on}
+      OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-1}
+      DATABASE_URL: postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@pgbouncer-primary:6432/${POSTGRES_DB:-soroban_identity}
+      DB_PRIMARY_URL: postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@pgbouncer-primary:6432/${POSTGRES_DB:-soroban_identity}
       DB_REPLICA_URLS: >-
-        us=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@replica-us:5432/${POSTGRES_DB:-soroban_identity},
-        eu=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@replica-eu:5432/${POSTGRES_DB:-soroban_identity},
-        asia=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@replica-asia:5432/${POSTGRES_DB:-soroban_identity}
+        us=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@pgbouncer-replica-us:6432/${POSTGRES_DB:-soroban_identity},
+        eu=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@pgbouncer-replica-eu:6432/${POSTGRES_DB:-soroban_identity},
+        asia=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be supplied}@pgbouncer-replica-asia:6432/${POSTGRES_DB:-soroban_identity}
       DB_REPLICA_REGION: ${DB_REPLICA_REGION:-us}
       DB_REPLICA_FAILOVER: "true"
       DB_REPLICA_LAG_WARN_MS: "1000"
@@ -169,14 +249,24 @@ services:
       DB_READ_AFTER_WRITE_PRIMARY: "true"
     ports: ["127.0.0.1:3002:3001"]
     depends_on:
-      primary-db:
+      pgbouncer-primary:
         condition: service_healthy
-      replica-us:
+      pgbouncer-replica-us:
         condition: service_healthy
-      replica-eu:
+      pgbouncer-replica-eu:
         condition: service_healthy
-      replica-asia:
+      pgbouncer-replica-asia:
         condition: service_healthy
+      jaeger:
+        condition: service_started
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    # Keep OTLP collectors private; expose only the query UI on loopback.
+    ports: ["127.0.0.1:16686:16686"]
 
   # Stable entry point. traffic-switch.sh replaces the upstream include and
   # reloads Nginx gracefully, leaving established requests to drain.

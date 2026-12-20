@@ -1,3 +1,4 @@
+import { shutdownTelemetry } from './tracing/bootstrap.js';
 import http from 'node:http';
 import { loadConfig, validateConfig, logDefaultValues } from './config.js';
 import { createApp } from './app.js';
@@ -17,9 +18,10 @@ import { initFeatureFlags, getFlag } from './feature-flags.js';
 import { QueryResultCache } from './query-cache.js';
 import { DdosProtection } from './ddos-protection.js';
 import { createBatchVerificationQueue, createCredentialIssueQueue } from './job-queue.js';
-import { HorizonIndexer } from './indexer.js';
+import { HorizonIndexer } from './horizon-indexer.js';
 import { IndexerFailoverMonitor, indexerActiveAtBoot } from './indexer-failover.js';
 import { createRpcEventFetcher, replayIfEmpty } from './indexer-replay.js';
+import { createIdentityRouter } from './routes/identity.js';
 
 // Load secrets before validation so existing config consumers see the same
 // values as environment-backed deployments. Vault is opt-in and fails closed
@@ -113,14 +115,6 @@ const apiKeyService = new ApiKeyService(config);
 // start must not prevent the API server from serving traffic.
 let horizonIndexer = null;
 let indexerFailoverMonitor = null;
-if (config.indexerEnabled) {
-  try {
-    horizonIndexer = new HorizonIndexer(config, { pool: config.dbPool ?? null });
-  } catch (error) {
-    logger.error({ error: error.message }, 'Failed to initialize Horizon indexer');
-    horizonIndexer = null;
-  }
-}
 
 // Initialize job queues for async processing (#716)
 let credentialIssueQueue = null;
@@ -191,6 +185,20 @@ let dbPool = null;
 if (config.databaseUrl) {
   const { default: pg } = await import('pg');
   dbPool = new pg.Pool({ connectionString: config.databaseUrl, max: config.dbPoolMaxSize ?? 10 });
+}
+
+if (config.indexerEnabled && dbPool) {
+  try {
+    horizonIndexer = new HorizonIndexer({
+      db: dbPool,
+      horizonUrl: config.indexerHorizonUrl,
+      contractIds: config.indexerContractIds,
+      pollIntervalMs: config.indexerPollIntervalMs,
+      logger,
+    });
+  } catch (error) {
+    logger.error({ error: error.message }, 'Failed to initialize Horizon indexer');
+  }
 }
 
 const server = http.createServer(
@@ -350,6 +358,8 @@ function shutdown(signal) {
         logger.info('Closing access log sink');
         await accessLogSink.close();
       }
+
+      await shutdownTelemetry();
 
       logger.info('Shutdown complete');
       process.exit(0);
