@@ -1,134 +1,136 @@
-import { defaultTracer, TraceSpanKind } from './tracer.js';
+import {
+  context as otelContext,
+  propagation,
+  SpanKind,
+  SpanStatusCode,
+  trace,
+} from '@opentelemetry/api';
 import { requestContextStore } from '../request-context.js';
 
-/**
- * Middleware creating trace spans for HTTP requests and adding custom attributes
- * (tenant_id, http.method, http.target, status_code).
- */
-export function openTelemetryHttpMiddleware(tracer = defaultTracer) {
-  return function otelMiddleware(req, res, next) {
-    const parentContext = tracer.extractContext(req.headers);
-    const span = tracer.startSpan(`HTTP ${req.method} ${req.url.split('?')[0]}`, {
-      parentContext,
-      kind: TraceSpanKind.SERVER,
-      attributes: {
-        'http.method': req.method,
-        'http.url': req.url,
-        'http.route': req.url.split('?')[0],
-        'http.user_agent': req.headers['user-agent'] || '',
-        'tenant_id': req.tenantId || req.headers['x-tenant-id'] || 'default',
-      },
-    });
+const tracer = trace.getTracer('soroban-identity-server');
 
-    // Inject traceparent in response headers for client visibility
-    tracer.injectContext(span, res);
-    res.setHeader('X-Trace-Id', span.traceId);
-    const correlationId = req.correlationId ?? req.requestId ?? req.headers['x-correlation-id'] ?? req.headers['x-request-id'] ?? span.traceId;
+function runSpan(name, options, parentContext, operation) {
+  return tracer.startActiveSpan(name, options, parentContext, async (span) => {
+    try {
+      const result = await operation(span);
+      if (span.isRecording()) span.setStatus({ code: SpanStatusCode.OK });
+      return result;
+    } catch (error) {
+      span.recordException(error);
+      span.setStatus({ code: SpanStatusCode.ERROR, message: error?.message ?? String(error) });
+      throw error;
+    } finally {
+      span.end();
+    }
+  });
+}
+
+/** Create an OpenTelemetry server span for each API request. */
+export function openTelemetryHttpMiddleware() {
+  return function otelMiddleware(req, res, next) {
+    const parentContext = propagation.extract(otelContext.active(), req.headers);
+    const span = tracer.startSpan(
+      `HTTP ${req.method}`,
+      {
+        kind: SpanKind.SERVER,
+        attributes: {
+          'http.request.method': req.method,
+          'http.request.scheme': req.socket?.encrypted ? 'https' : 'http',
+        },
+      },
+      parentContext,
+    );
+    const activeContext = trace.setSpan(parentContext, span);
+    const ids = span.spanContext();
+    const carrier = {};
+    propagation.inject(activeContext, carrier);
+    for (const [name, value] of Object.entries(carrier)) {
+      if (typeof value === 'string') res.setHeader(name, value);
+    }
+
+    const currentStore = requestContextStore.getStore() || {};
+    const correlationId =
+      req.correlationId ??
+      req.requestId ??
+      req.headers['x-correlation-id'] ??
+      req.headers['x-request-id'] ??
+      currentStore.correlationId ??
+      ids.traceId;
+    res.setHeader('X-Trace-Id', ids.traceId);
     res.setHeader('X-Correlation-ID', correlationId);
     res.setHeader('X-Request-ID', correlationId);
-    req.traceId = span.traceId;
-    req.spanId = span.spanId;
+    req.traceId = ids.traceId;
+    req.spanId = ids.spanId;
 
-    // Bind span in request context. `run` keeps the context attached to every
-    // async continuation, including database queries that resolve later.
-    const currentStore = requestContextStore.getStore() || {};
     const traceStore = {
       ...currentStore,
       span,
-      tracer,
-      traceId: span.traceId,
-      spanId: span.spanId,
+      traceId: ids.traceId,
+      spanId: ids.spanId,
+      otelContext: activeContext,
     };
-
     const originalEnd = res.end;
+    let ended = false;
     res.end = function (...args) {
-      span.setAttribute('http.status_code', res.statusCode);
-      if (res.statusCode >= 500) {
-        span.setStatus({ code: 'ERROR', message: `HTTP ${res.statusCode}` });
-      } else {
-        span.setStatus({ code: 'OK' });
+      if (!ended) {
+        ended = true;
+        span.setAttribute('http.response.status_code', res.statusCode);
+        if (res.statusCode >= 500) {
+          span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${res.statusCode}` });
+        } else {
+          span.setStatus({ code: SpanStatusCode.OK });
+        }
+        span.end();
       }
-      tracer.endSpan(span);
       return originalEnd.apply(this, args);
     };
 
-    if (typeof next === 'function') requestContextStore.run(traceStore, next);
+    if (typeof next === 'function') {
+      return otelContext.with(activeContext, () => requestContextStore.run(traceStore, next));
+    }
+    return undefined;
   };
 }
 
-/**
- * Trace a Soroban contract invocation with custom attributes (contract_name, contract_id, method, tenant_id)
- */
-export async function traceContractCall(contractName, method, args, invokeFn, tracer = defaultTracer) {
+/** Trace Soroban contract calls as child spans of the active request when present. */
+export async function traceContractCall(contractName, method, args, invokeFn) {
   const currentStore = requestContextStore.getStore() || {};
-  const parentSpan = currentStore.span;
-  const tenant_id = currentStore.tenantId || 'default';
-
-  const span = tracer.startSpan(`soroban.${contractName}.${method}`, {
-    parentContext: parentSpan ? { traceId: parentSpan.traceId, spanId: parentSpan.spanId } : null,
-    kind: TraceSpanKind.CLIENT,
-    attributes: {
-      'rpc.system': 'soroban',
-      'contract_name': contractName,
-      'contract_id': args?.contractId || contractName,
-      'rpc.method': method,
-      'tenant_id': tenant_id,
+  const parentContext = currentStore.otelContext ?? otelContext.active();
+  return runSpan(
+    `soroban.${contractName}.${method}`,
+    {
+      kind: SpanKind.CLIENT,
+      attributes: {
+        'rpc.system': 'soroban',
+        'rpc.service': contractName,
+        'rpc.method': method,
+        ...(args?.contractId ? { 'server.address': args.contractId } : {}),
+      },
     },
-  });
-
-  try {
-    const result = await invokeFn();
-    span.setStatus({ code: 'OK' });
-    return result;
-  } catch (err) {
-    span.recordException(err);
-    throw err;
-  } finally {
-    tracer.endSpan(span);
-  }
+    parentContext,
+    () => invokeFn(),
+  );
 }
 
-/**
- * Trace cross-service calls (Redis, external webhooks)
- */
-export async function traceExternalCall(serviceType, operation, fn, tracer = defaultTracer) {
+/** Trace Redis and external-service operations as child spans. */
+export async function traceExternalCall(serviceType, operation, fn) {
   const currentStore = requestContextStore.getStore() || {};
-  const parentSpan = currentStore.span;
-  const tenant_id = currentStore.tenantId || 'default';
-
-  const span = tracer.startSpan(`${serviceType}.${operation}`, {
-    parentContext: parentSpan ? { traceId: parentSpan.traceId, spanId: parentSpan.spanId } : null,
-    kind: TraceSpanKind.CLIENT,
-    attributes: {
-      'peer.service': serviceType,
-      'db.operation': operation,
-      'tenant_id': tenant_id,
+  const parentContext = currentStore.otelContext ?? otelContext.active();
+  return runSpan(
+    `${serviceType}.${operation}`,
+    {
+      kind: SpanKind.CLIENT,
+      attributes: { 'peer.service': serviceType, 'db.operation': operation },
     },
-  });
-
-  try {
-    const res = await fn(span);
-    span.setStatus({ code: 'OK' });
-    return res;
-  } catch (err) {
-    span.recordException(err);
-    throw err;
-  } finally {
-    tracer.endSpan(span);
-  }
+    parentContext,
+    (span) => fn(span),
+  );
 }
 
-/**
- * Propagate trace context to a worker thread payload
- */
-export function createWorkerTraceContext(tracer = defaultTracer) {
+/** Propagate active W3C trace context to a worker-thread payload. */
+export function createWorkerTraceContext() {
   const currentStore = requestContextStore.getStore() || {};
-  const parentSpan = currentStore.span;
-  if (!parentSpan) return {};
   const carrier = {};
-  tracer.injectContext(parentSpan, carrier);
-  return {
-    ...carrier,
-    tenant_id: currentStore.tenantId || 'default',
-  };
+  propagation.inject(currentStore.otelContext ?? otelContext.active(), carrier);
+  return { ...carrier, tenant_id: currentStore.tenantId || 'default' };
 }

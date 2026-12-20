@@ -49,6 +49,13 @@ function invocationArgument(value) {
   }
 }
 
+function isBytes32ScVal(value) {
+  const type = typeof value?.switch === 'function' ? value.switch().name : value?.type;
+  if (type !== 'scvBytes') return false;
+  const bytes = invocationArgument(value);
+  return bytes instanceof Uint8Array && bytes.length === 32;
+}
+
 function mergeAttestations(onChain, indexed) {
   const indexedById = new Map((indexed ?? []).map((item) => [normalizeId(item.id), item]));
   return (onChain ?? [])
