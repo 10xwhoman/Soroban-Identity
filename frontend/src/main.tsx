@@ -10,9 +10,13 @@ import "./i18n";
 import "./index.css";
 import "./styles/index.css";
 import { initializeTheme } from "./utils/themePreference";
+import { initAnalytics } from "./services/analytics";
 
 // Initialize theme before React renders to prevent flicker
 initializeTheme();
+
+// Privacy-first, cookie-free analytics (no-op unless configured and not opted out)
+initAnalytics();
 
 // Initialize the animation system before React renders so CSS can gate
 // animations and the transition wrapper is ready before the first paint.
