@@ -91,6 +91,8 @@ pub enum ContractError {
     InvalidServiceUrl = 41,
     /// Issue #1579: the supplied CID is empty or does not match CIDv1 format.
     InvalidCid = 42,
+    /// Issue #1561: `set_service_endpoint` would exceed [`MAX_SERVICES`] endpoints.
+    TooManyServices = 43,
 }
 
 /// Version returned by `ping` for deployment health checks.
@@ -229,6 +231,8 @@ pub struct DidRecord {
     pub version: u32,
     /// Whether the DID is active.
     pub active: bool,
+    /// W3C DID Core `service` array, populated from the owner's DID document on resolve (#1561).
+    pub services: Vec<ServiceEndpoint>,
 }
 
 #[contracttype]
@@ -1022,6 +1026,7 @@ impl IdentityRegistry {
             updated_at: now,
             version: 1,
             active: true,
+            services: Vec::new(&env),
         };
         storage.set(&key, &record);
         storage.extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
@@ -1096,7 +1101,7 @@ impl IdentityRegistry {
         }
         Self::validate_identity_did(&env, &did)?;
         let key = Self::identity_key(&env, &did);
-        let record: DidRecord = env
+        let mut record: DidRecord = env
             .storage()
             .persistent()
             .get(&key)
@@ -1107,6 +1112,10 @@ impl IdentityRegistry {
         env.storage()
             .persistent()
             .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        let doc_key = Self::did_key(&env, &record.owner);
+        if let Some(doc) = env.storage().persistent().get::<_, DidDocument>(&doc_key) {
+            record.services = doc.services;
+        }
         Ok(record)
     }
 
@@ -1434,6 +1443,53 @@ impl IdentityRegistry {
         Ok(())
     }
 
+    /// Registers (or replaces) a W3C DID Core service endpoint on the caller's DID (#1561).
+    ///
+    /// # Errors
+    /// * [`ContractError::InvalidServiceUrl`] if `url` is not a well-formed `https://` URL.
+    /// * [`ContractError::InvalidDid`] if `id` or `type_` is empty.
+    /// * [`ContractError::TooManyServices`] if adding a new id would exceed [`MAX_SERVICES`].
+    pub fn set_service_endpoint(
+        env: Env,
+        controller: Address,
+        id: String,
+        type_: String,
+        url: String,
+    ) -> Result<(), ContractError> {
+        controller.require_auth();
+        Self::require_not_paused(&env)?;
+        if id.len() == 0 || type_.len() == 0 || id.len() > 64 || type_.len() > 64 {
+            return Err(ContractError::InvalidDid);
+        }
+        Self::validate_https_url(&url)?;
+        let storage = env.storage().persistent();
+        let key = Self::did_key(&env, &controller);
+        let mut doc: DidDocument = storage.get(&key).ok_or(ContractError::DidNotFound)?;
+        if !doc.active {
+            return Err(ContractError::DidDeactivated);
+        }
+        let entry = ServiceEndpoint { id: id.clone(), type_, service_endpoint: url };
+        match doc.services.iter().position(|s| s.id == id) {
+            Some(i) => doc.services.set(i as u32, entry),
+            None => {
+                if doc.services.len() >= MAX_SERVICES {
+                    return Err(ContractError::TooManyServices);
+                }
+                doc.services.push_back(entry);
+            }
+        }
+        doc.updated_at = env.ledger().timestamp();
+        storage.set(&key, &doc);
+        storage.extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        env.events().publish((IDENTITY, symbol_short!("svc_set")), (EVENT_VERSION, controller, id));
+        Ok(())
+    }
+
+    /// Removes a service endpoint by id (#1561). Alias of [`Self::remove_service`].
+    pub fn remove_service_endpoint(env: Env, controller: Address, id: String) -> Result<(), ContractError> {
+        Self::remove_service(env, controller, id)
+    }
+
     /// Returns all service endpoints for a DID.
     pub fn get_services(env: Env, controller: Address) -> Result<Vec<ServiceEndpoint>, ContractError> {
         let key = Self::did_key(&env, &controller);
@@ -1544,6 +1600,25 @@ impl IdentityRegistry {
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    /// Accepts only `https://<host>...` URLs of at most 256 bytes with no whitespace.
+    fn validate_https_url(url: &String) -> Result<(), ContractError> {
+        const PREFIX: &[u8] = b"https://";
+        let len = url.len() as usize;
+        if len <= PREFIX.len() || len > 256 {
+            return Err(ContractError::InvalidServiceUrl);
+        }
+        let mut buf = [0u8; 256];
+        url.copy_into_slice(&mut buf[..len]);
+        let bytes = &buf[..len];
+        if &bytes[..PREFIX.len()] != PREFIX
+            || bytes[PREFIX.len()] == b'/'
+            || bytes.iter().any(|b| *b <= b' ' || *b == 0x7f)
+        {
+            return Err(ContractError::InvalidServiceUrl);
+        }
+        Ok(())
+    }
 
     fn require_uninitialized(env: &Env) -> Result<(), ContractError> {
         if env.storage().instance().has(&ADMIN) {
@@ -3095,6 +3170,7 @@ mod tests {
             let result = client.try_set_service_endpoint(
                 &user,
                 &String::from_str(&env, "svc"),
+                &String::from_str(&env, "LinkedDomains"),
                 &String::from_str(&env, url),
             );
             assert_eq!(result, Err(Ok(ContractError::InvalidServiceUrl)));
@@ -3104,8 +3180,37 @@ mod tests {
         client.set_service_endpoint(
             &user,
             &String::from_str(&env, "svc"),
+            &String::from_str(&env, "LinkedDomains"),
             &String::from_str(&env, "https://example.com"),
         );
+    }
+
+    /// #1561: add, replace-by-id, remove, and overflow for `set_service_endpoint`.
+    #[test]
+    fn test_set_service_endpoint_lifecycle() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+        client.create_did(&user, &Map::new(&env));
+        let ty = String::from_str(&env, "DIDCommMessaging");
+        let url = String::from_str(&env, "https://example.com/a");
+        let ids = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"];
+        for id in ids.iter() {
+            client.set_service_endpoint(&user, &String::from_str(&env, id), &ty, &url);
+        }
+        // Same id replaces instead of duplicating.
+        let url2 = String::from_str(&env, "https://example.com/b");
+        client.set_service_endpoint(&user, &String::from_str(&env, "s0"), &ty, &url2);
+        let services = client.get_services(&user);
+        assert_eq!(services.len(), MAX_SERVICES);
+        assert_eq!(services.get(0).unwrap().service_endpoint, url2);
+        // Overflow.
+        assert_eq!(
+            client.try_set_service_endpoint(&user, &String::from_str(&env, "s10"), &ty, &url),
+            Err(Ok(ContractError::TooManyServices))
+        );
+        // Remove.
+        client.remove_service_endpoint(&user, &String::from_str(&env, "s3"));
+        assert_eq!(client.get_services(&user).len(), MAX_SERVICES - 1);
     }
 
     /// `deactivate_did` requires the controller's authorization.
