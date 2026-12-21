@@ -28,6 +28,7 @@ import { IdentityClient, ReputationClient } from '../../../sdk/src';
 import { getNetworkConfig } from '../network';
 import ClaimVerificationBadge, { getClaimStatus } from './ClaimVerificationBadge';
 import AuditLogViewer from './AuditLogViewer';
+import AttestationTimeline from './AttestationTimeline';
 import { buildIdentityVerifyLink, fetchClaimStatuses, type ClaimStatus } from '../utils/identityApi';
 import { copyToClipboard } from '../utils/clipboard';
 import { trackEvent } from '../services/analytics';
@@ -870,6 +871,7 @@ export default function IdentityPanel({
         )}
 
         {resolvedAddress && <AuditLogViewer did={`did:stellar:${resolvedAddress}`} />}
+        {resolvedAddress && <AttestationTimeline did={`did:stellar:${resolvedAddress}`} />}
 
         {resolvedDoc?.metadata && Object.keys(resolvedDoc.metadata).length > 0 && (
           <div

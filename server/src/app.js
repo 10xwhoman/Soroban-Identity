@@ -192,6 +192,7 @@ import { createIdentityRouter } from "./routes/identity.js";
 import { verifyJwt } from "./jwt-auth.js";
 import { createIpfsStorage } from "./ipfs-storage.js";
 import { AccountLinksError, AccountLinksService } from "./account-links.js";
+import { ContractMetadataService, UpgradeDecisionLog } from "./contract-metadata.js";
 const SERVER_VERSION = "0.1.0";
 const MIN_SDK_VERSION = "0.1.0";
 const SERVER_FEATURES = [
@@ -297,6 +298,8 @@ export function createApp({
   ipfsStorage = createIpfsStorage(config),
   accountLinksService = new AccountLinksService(config, { emailTransport }),
   delegationVerifier = null,
+  contractMetadataService = null,
+  upgradeDecisionLog = new UpgradeDecisionLog(),
 }) {
   // Expose the key service on config so http-utils.requireAuth can validate
   // issued API keys instead of falling back to the single admin key.
@@ -2056,6 +2059,36 @@ export function createApp({
         if (req.method === "GET" && url.pathname === "/admin/analytics") {
           if (!await requireAuth(req, res, config, ['admin:read'])) return;
           return sendFormatted(req, res, 200, analytics.getSummary());
+        }
+
+        // Contract upgrade diff viewer (#1551): WASM metadata per hash.
+        const wasmMetaMatch = req.method === "GET" && url.pathname.match(/^\/admin\/contracts\/wasm\/([^/]+)\/metadata$/);
+        if (wasmMetaMatch) {
+          if (!await requireAuth(req, res, config, ['admin:read'])) return;
+          contractMetadataService ??= new ContractMetadataService(config);
+          try {
+            return sendFormatted(req, res, 200, await contractMetadataService.getMetadata(decodeURIComponent(wasmMetaMatch[1])));
+          } catch (err) {
+            const status = err.status ?? (/not found/i.test(err.message ?? "") ? 404 : 502);
+            return sendJson(res, status, { error: err.message ?? "failed to load contract metadata" });
+          }
+        }
+
+        if (url.pathname === "/admin/contracts/upgrades") {
+          if (req.method === "GET") {
+            if (!await requireAuth(req, res, config, ['admin:read'])) return;
+            return sendFormatted(req, res, 200, { decisions: upgradeDecisionLog.list() });
+          }
+          if (req.method === "POST") {
+            if (!await requireAuth(req, res, config, ['admin:write'])) return;
+            const body = await readJson(req, config);
+            try {
+              const entry = upgradeDecisionLog.record({ ...body, actor: req.headers["x-actor"] ?? config.adminActor });
+              return sendJson(res, 201, entry);
+            } catch (err) {
+              return sendJson(res, err.status ?? 400, { error: err.message });
+            }
+          }
         }
 
         if (req.method === "POST" && (pathname === "/credentials" || pathname === "/credentials/issue")) {
