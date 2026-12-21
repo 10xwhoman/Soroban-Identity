@@ -12,7 +12,7 @@
 
 use soroban_sdk::{contractimpl, contracttype, symbol_short, Address, BytesN, Env, Symbol};
 
-use crate::{ContractError, Credential, CredentialManager, CredentialManagerClient};
+use crate::{ContractError, Credential, CredentialManager, CredentialManagerArgs, CredentialManagerClient};
 
 /// Storage key prefix: `(SUSPENDED, credential_id) -> SuspensionRecord`.
 pub(crate) const SUSPENDED: Symbol = symbol_short!("SUSPEND");

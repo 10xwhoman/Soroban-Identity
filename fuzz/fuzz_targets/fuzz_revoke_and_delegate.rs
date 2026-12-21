@@ -110,7 +110,7 @@ libfuzzer_sys::fuzz_target!(|input: RevokeAndDelegateInput| {
             let _ = cred_client.try_revoke_credential(
                 &issuer,
                 &cred_id,
-                &RevocationReason::Compromised,
+                &RevocationReason::KeyCompromise,
             );
             // After revocation, delegate verification should fail.
             let _ = cred_client.try_verify_credential_as_delegate(&delegate, &subject, &cred_id);
@@ -119,7 +119,7 @@ libfuzzer_sys::fuzz_target!(|input: RevokeAndDelegateInput| {
             let _ = cred_client.try_revoke_credential(
                 &issuer,
                 &cred_id,
-                &RevocationReason::Compromised,
+                &RevocationReason::KeyCompromise,
             );
             let _ = cred_client.try_delegate_verification(
                 &subject, &delegate, &unscoped_id, &expires_at,

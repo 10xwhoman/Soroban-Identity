@@ -1,7 +1,13 @@
 
-### Evidence uploads
+### Public identity links
 
-Set VITE_IPFS_UPLOAD_URL to a trusted upload proxy accepting multipart POST
-with a file field. The JSON response should contain cid, Hash or IpfsHash.
-Keep pinning credentials on the server. Files are limited to 1 MiB and
-users must confirm publication before the upload begins.
+Serve the SPA entry point on deep links. Use
+/identity/{encoded DID}/attestation/{encoded credential ID} for details.
+To show whether a DID has verified claims, embed the public badge with
+an iframe such as the following. Substitute your host and URL-encoded DID.
+
+```html
+<iframe src="https://identity.example/badge/did%3Astellar%3AG..." title="Identity verification" width="340" height="120" loading="lazy"></iframe>
+```
+
+Allow framing only on the badge route. The activity grid counts loaded feed events by UTC date.

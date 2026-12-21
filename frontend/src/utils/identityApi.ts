@@ -75,3 +75,29 @@ export function parseVerifyPath(pathname: string): string | null {
     return null;
   }
 }
+
+// ── Attestation lifecycle events (#1544) ─────────────────────────────────────
+
+export type AttestationEventStatus = "issued" | "updated" | "revoked";
+
+export interface AttestationEvent {
+  id: string;
+  status: AttestationEventStatus;
+  issuer: string;
+  claimType: string;
+  ledger: number;
+  timestamp: number; // unix seconds
+  txHash?: string;
+}
+
+/** Fetches all attestation lifecycle events (issued/updated/revoked) for a DID. */
+export async function fetchAttestationEvents(did: string, signal?: AbortSignal): Promise<AttestationEvent[]> {
+  const res = await fetch(
+    `${getIndexerBaseUrl()}/identities/${encodeURIComponent(toDid(did))}/attestations/events`,
+    { signal },
+  );
+  if (!res.ok) throw new Error(`Attestation events request failed (${res.status})`);
+  const body = (await res.json()) as AttestationEvent[] | { events?: AttestationEvent[] };
+  const events = Array.isArray(body) ? body : body.events ?? [];
+  return events.filter((e) => e.status === "issued" || e.status === "updated" || e.status === "revoked");
+}

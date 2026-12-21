@@ -507,7 +507,7 @@ button:disabled { background: var(--btn-disabled-bg); color: var(--btn-disabled-
 .skeleton {
   background: linear-gradient(90deg, var(--bg-subtle) 25%, var(--card-border) 50%, var(--bg-subtle) 75%);
   background-size: 200% 100%;
-  animation: skeleton-shimmer 1.2s ease-in-out infinite;
+  animation: skeleton-shimmer 1.5s ease-in-out infinite;
 }
 @keyframes skeleton-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 @media (prefers-reduced-motion: reduce) { .skeleton { animation: none; } }
@@ -862,6 +862,11 @@ html.dark .credential-badge img:hover {
 .attestation-details dt { color: var(--text-muted); }
 .attestation-details dd { margin: 0; word-break: break-all; }
 .btn-danger { background: var(--badge-red-text); color: #fff; }
+.ledger-countdown { font-variant-numeric: tabular-nums; font-weight: 600; word-break: normal; }
+.ledger-countdown__eta { font-weight: 400; color: var(--text-muted); }
+.ledger-countdown--pending { font-weight: 400; color: var(--text-muted); }
+.ledger-countdown--urgent { color: var(--warning-text); }
+.ledger-countdown--expired { color: var(--badge-red-text); }
 
 /* Modal */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.5); display: flex; align-items: center; justify-content: center; z-index: 9999; }

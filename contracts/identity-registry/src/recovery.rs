@@ -78,6 +78,29 @@ pub(crate) fn remove_recovery_address(env: &Env, controller: &Address) {
     env.storage().persistent().remove(&key);
 }
 
+/// Move DID-scoped recovery configuration to a new controller. Pending
+/// recovery and signer-rotation approvals are invalidated because they were
+/// collected for the previous controller identity.
+pub(crate) fn transfer_controller_state(env: &Env, old: &Address, new: &Address) {
+    if let Some(recovery_address) = load_recovery_address(env, old) {
+        let new_key = recovery_addr_key(env, new);
+        env.storage().persistent().set(&new_key, &recovery_address);
+        env.storage().persistent().remove(&recovery_addr_key(env, old));
+    }
+    env.storage()
+        .persistent()
+        .remove(&recovery_pending_key(env, old));
+    env.storage()
+        .persistent()
+        .remove(&recovery_pending_key(env, new));
+    env.storage()
+        .persistent()
+        .remove(&signer_rotation_key(env, old));
+    env.storage()
+        .persistent()
+        .remove(&signer_rotation_key(env, new));
+}
+
 // ── Recovery flow ─────────────────────────────────────────────────────────────
 
 /// Phase 1 – recovery address calls this to start the recovery challenge.

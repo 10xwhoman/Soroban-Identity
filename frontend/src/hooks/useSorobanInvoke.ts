@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import { BASE_FEE, Contract, SorobanRpc, TransactionBuilder, type xdr } from "@stellar/stellar-sdk";
 import { getNetworkConfig } from "../network";
 import { useWalletContext } from "../context/WalletContext";
+import { useXdrPreview } from "../context/XdrPreviewContext";
 
 export interface SorobanInvokeParams {
   contractId: string;
@@ -47,6 +48,7 @@ export function useSorobanInvoke(walletOverride?: SigningWallet) {
   const contextWallet = useWalletContext();
   // IdentityPanel accepts an injected wallet in tests; honour it when given.
   const wallet = walletOverride ?? contextWallet;
+  const requestPreview = useXdrPreview();
 
   return useCallback(
     async ({
@@ -85,10 +87,18 @@ export function useSorobanInvoke(walletOverride?: SigningWallet) {
 
       // Freighter receives the prepared (simulated) XDR together with the
       // active network passphrase; the signed result is what gets submitted.
-      if (!window.confirm("Estimated transaction fee: " + fee + " stroops. Continue to wallet?"))
-        throw new Error("Transaction cancelled");
-      const signedXdr = await wallet.signTransaction(prepared.toXDR());
-      const signedTx = TransactionBuilder.fromXDR(signedXdr, networkConfig.networkPassphrase);
+      // Show a human-readable breakdown (function, args, fee) and wait for
+      // the user's approval before the wallet is asked to sign (#1457).
+      const preparedXdr = prepared.toXDR();
+      if (requestPreview) {
+        const approved = await requestPreview(preparedXdr, networkConfig.networkPassphrase);
+        if (!approved) throw new Error("Transaction signing was cancelled.");
+      }
+      const signedXdr = await wallet.signTransaction(preparedXdr);
+      const signedTx = TransactionBuilder.fromXDR(
+        signedXdr,
+        networkConfig.networkPassphrase,
+      );
 
       const sent = await withRetry(() => server.sendTransaction(signedTx as never));
       if (sent.status !== "PENDING") {
@@ -111,6 +121,6 @@ export function useSorobanInvoke(walletOverride?: SigningWallet) {
         returnValue: (txStatus as { returnValue?: unknown }).returnValue,
       };
     },
-    [wallet.connected, wallet.publicKey, wallet.signTransaction]
+    [wallet.connected, wallet.publicKey, wallet.signTransaction, requestPreview],
   );
 }

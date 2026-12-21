@@ -1,4 +1,4 @@
-import formatLocale from "../i18n";
+import {ActivityYear} from "../Discovery";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useContractEvents } from '../hooks/useContractEvents';
 import CredentialTimeline from '../components/CredentialTimeline';
@@ -264,6 +264,7 @@ const ActivityFeed: React.FC = () => {
     <div className="activity-feed">
       <header className="activity-feed__header">
         <h1>Activity Feed</h1>
+        <ActivityYear events={events || []}/>
         <p className="activity-feed__subtitle">
           Recent credential and DID operations
         </p>

@@ -23,6 +23,8 @@ function useSkeletonFadeIn(): { className: string; style: CSSProperties } {
 
 interface Props {
   rows?: number;
+  /** Row count for the identity (DID card) skeleton. Defaults to 5. */
+  lines?: number;
   variant?: SkeletonVariant;
   height?: number | string;
   width?: number | string;
@@ -51,16 +53,24 @@ function CredentialSkeleton({ style, ariaLabel }: SkeletonProps) {
   );
 }
 
-function IdentitySkeleton({ style, ariaLabel }: SkeletonProps) {
+/**
+ * Row widths for the identity skeleton. Rows alternate between full and reduced
+ * widths so the placeholder looks like text, and the last row is the shortest.
+ */
+export function identityLineWidths(lines: number): string[] {
+  const count = Math.max(1, Math.floor(lines));
+  const pattern = ['100%', '100%', '85%', '90%'];
+  return Array.from({ length: count }, (_, i) => (i === count - 1 ? '60%' : pattern[i % pattern.length]));
+}
+
+function IdentitySkeleton({ style, ariaLabel, lines }: SkeletonProps & { lines: number }) {
   const fade = useSkeletonFadeIn();
   return (
     <div className={`card skeleton-card ${fade.className}`} aria-busy="true" aria-label={ariaLabel ?? "Loading…"} style={{ ...style, ...fade.style }}>
       <div className="skeleton skeleton-title" style={{ width: '60%', marginBottom: '0.75rem' }} />
-      <div className="skeleton skeleton-row" style={{ width: '100%' }} />
-      <div className="skeleton skeleton-row" style={{ width: '100%' }} />
-      <div className="skeleton skeleton-row" style={{ width: '85%' }} />
-      <div className="skeleton skeleton-row" style={{ width: '90%' }} />
-      <div className="skeleton skeleton-row" style={{ width: '60%' }} />
+      {identityLineWidths(lines).map((width, i) => (
+        <div key={i} className="skeleton skeleton-row" style={{ width }} />
+      ))}
     </div>
   );
 }
@@ -84,6 +94,7 @@ function ReputationSkeleton({ style, ariaLabel }: SkeletonProps) {
 
 export default function SkeletonCard({
   rows = 3,
+  lines = 5,
   variant,
   height,
   width,
@@ -97,7 +108,7 @@ export default function SkeletonCard({
   };
 
   if (variant === 'credential') return <CredentialSkeleton style={containerStyle} ariaLabel={ariaLabel} />;
-  if (variant === 'identity') return <IdentitySkeleton style={containerStyle} ariaLabel={ariaLabel} />;
+  if (variant === 'identity') return <IdentitySkeleton style={containerStyle} ariaLabel={ariaLabel} lines={lines} />;
   if (variant === 'reputation') return <ReputationSkeleton style={containerStyle} ariaLabel={ariaLabel} />;
 
   return <DefaultSkeleton rows={rows} style={containerStyle} ariaLabel={ariaLabel} />;

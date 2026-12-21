@@ -1,4 +1,5 @@
 import { useState } from "react";
+import HapticsToggle from "./HapticsToggle";
 
 const STORAGE_KEY = "soroban-identity.notification-preferences.v1";
 
@@ -85,6 +86,7 @@ export default function NotificationPreferences() {
           <label htmlFor="notification-preference-in-app">In-app notifications</label>
         </div>
       </fieldset>
+      <HapticsToggle />
       <button
         type="button"
         onClick={handleMarkAllRead}
