@@ -1,6 +1,7 @@
 import { useState } from "react";
 import IdentityPanel from "./components/IdentityPanel";
 import CredentialsPanel from "./components/CredentialsPanel";
+import DidComparisonPanel from "./components/DidComparisonPanel";
 import Navbar, { type Tab } from "./components/Navbar";
 import { useWallet } from "./hooks/useWallet";
 import { useTheme } from "./hooks/useTheme";
@@ -20,6 +21,7 @@ export default function App() {
         </header>
 
         {tab === "identity" && <IdentityPanel wallet={wallet} />}
+        {tab === "identity" && <DidComparisonPanel wallet={wallet} />}
         {tab === "credentials" && <CredentialsPanel wallet={wallet} />}
       </div>
     </>
