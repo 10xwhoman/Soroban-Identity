@@ -310,9 +310,10 @@ mod test {
         let mut on_left = Vec::new(&env);
         on_left.push_back(false);
         let resolved = client.resolve_external_did(&resolver, &1, &did, &document, &siblings, &on_left, &Vec::new(&env));
+        // `events().all()` only holds the latest invocation's events.
+        assert!(!env.events().all().events().is_empty());
         assert_eq!(resolved, document);
         assert_eq!(client.get_cached_did(&1, &did).unwrap().document, document);
-        assert!(!env.events().all().is_empty());
 
         let tampered = Bytes::from_slice(&env, b"nope");
         assert_eq!(
@@ -451,12 +452,7 @@ mod test {
         assert!(client.get_cached_did(&1, &prefix_only).is_none());
 
         let did = String::from_str(&env, "did:ethr:0xabc");
-        let mut huge = Vec::new(&env);
-        for _ in 0..(MAX_DOCUMENT_BYTES + 1) {
-            huge.push_back(0u8);
-        }
         let huge_doc = Bytes::from_slice(&env, &[0u8; 1]);
-        let _ = huge;
         let oversized = Bytes::from_slice(&env, &[b'x'; 1]);
         let _ = oversized;
         let mut big_doc = Bytes::new(&env);

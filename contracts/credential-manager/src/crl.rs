@@ -6,7 +6,7 @@
 
 use soroban_sdk::{contractimpl, contracttype, symbol_short, Address, BytesN, Env, Vec};
 
-use crate::{ContractError, Credential, CredentialManager, EVENT_VERSION};
+use crate::{ContractError, Credential, CredentialManager, EVENT_VERSION, CredentialManagerArgs, CredentialManagerClient};
 
 const WORD_BITS: u32 = 128;
 

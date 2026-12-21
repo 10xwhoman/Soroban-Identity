@@ -12,7 +12,7 @@
 
 use soroban_sdk::{contractimpl, contracttype, symbol_short, Address, BytesN, Env, Symbol};
 
-use crate::{ContractError, Credential, CredentialManager, CredentialManagerClient};
+use crate::{ContractError, Credential, CredentialManager, CredentialManagerClient, CredentialManagerArgs};
 
 /// Storage key prefix: `(SUSPENDED, credential_id) -> SuspensionRecord`.
 pub(crate) const SUSPENDED: Symbol = symbol_short!("SUSPEND");
@@ -602,7 +602,7 @@ mod tests {
 
         s.client
             .suspend_credential(&s.issuer, &id, &SuspensionReason::Administrative);
-        let (_, topics, data) = s.env.events().all().last().unwrap();
+        let (_, topics, data) = crate::test_support::events(&s.env).last().cloned().unwrap();
         assert_eq!(
             topics,
             (crate::CRED, symbol_short!("suspended")).into_val(&s.env)
@@ -620,7 +620,7 @@ mod tests {
         );
 
         s.client.reactivate_credential(&s.issuer, &id);
-        let (_, topics, data) = s.env.events().all().last().unwrap();
+        let (_, topics, data) = crate::test_support::events(&s.env).last().cloned().unwrap();
         assert_eq!(
             topics,
             (crate::CRED, symbol_short!("unsuspend")).into_val(&s.env)

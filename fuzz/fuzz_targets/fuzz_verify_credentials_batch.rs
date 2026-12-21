@@ -98,7 +98,7 @@ libfuzzer_sys::fuzz_target!(|input: BatchVerifyInput| {
             let _ = cred_client.try_revoke_credential(
                 &issuer,
                 id,
-                &RevocationReason::Compromised,
+                &RevocationReason::KeyCompromise,
             );
         }
     }

@@ -236,7 +236,6 @@ pub enum DidEvent {
 ///
 /// These carry the DID identifier, its owner and the metadata hash so that
 /// indexers and subscribers can reconstruct the DID document state.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum DidIdentityEvent {
     /// A new DID was created and its initial metadata hash stored.
@@ -258,7 +257,6 @@ pub enum DidIdentityEvent {
 }
 
 /// Attestation events emitted by the identity contract.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum AttestationEvent {
     /// A trusted issuer issued an attestation for a DID.
@@ -338,7 +336,6 @@ pub enum EscrowEvent {
 }
 
 /// Oracle-related events emitted by oracle integration contracts.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum OracleEvent {
     /// An off-chain data request was submitted to an oracle.
@@ -376,7 +373,6 @@ pub enum OracleEvent {
 }
 
 /// Credential template events emitted by template registry contracts.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum TemplateEvent {
     /// A new credential template was registered.
@@ -409,7 +405,6 @@ pub enum TemplateEvent {
 }
 
 /// Threshold signature events emitted by multi-signature contracts.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum ThresholdEvent {
     /// The signer set or weights were updated.
@@ -435,7 +430,6 @@ pub enum ThresholdEvent {
 }
 
 /// DID resolver events emitted by the decentralized identifier resolver.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum DidResolverEvent {
     /// A new DID method was registered with the resolver.
@@ -458,7 +452,6 @@ pub enum DidResolverEvent {
 }
 
 /// DID resolver events emitted by the DID resolver contract.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum DidResolutionEvent {
     /// A DID was resolved to a document hash.
@@ -489,7 +482,6 @@ pub enum DidResolutionEvent {
 }
 
 /// Credential revocation events emitted by the revocation list contract.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum RevocationEvent {
     /// A batch of credentials was revoked.
@@ -518,7 +510,6 @@ pub enum RevocationEvent {
 }
 
 /// Staking events emitted by the reputation staking contract.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum StakingEvent {
     /// A holder deposited stake.
@@ -561,7 +552,6 @@ pub enum StakingEvent {
 }
 
 /// Verifiable presentation events emitted by the presentation contract.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum PresentationEvent {
     /// A verifiable presentation was created.
@@ -828,13 +818,13 @@ impl EventEmitter {
                     DidIdentityEvent::Created { .. } => symbol_short!("did_crt"),
                     DidIdentityEvent::Updated { .. } => symbol_short!("did_upd"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Attestation(att_event) => {
                 let topic = match att_event {
                     AttestationEvent::Issued { .. } => symbol_short!("att_iss"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Reputation(rep_event) => {
                 let topic = match rep_event {
@@ -858,7 +848,7 @@ impl EventEmitter {
                     OracleEvent::Responded { .. } => symbol_short!("orc_resp"),
                     OracleEvent::FallbackUsed { .. } => symbol_short!("orc_fb"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Template(template_event) => {
                 let topic = match template_event {
@@ -866,21 +856,21 @@ impl EventEmitter {
                     TemplateEvent::VersionPublished { .. } => symbol_short!("tpl_ver"),
                     TemplateEvent::Purchased { .. } => symbol_short!("tpl_buy"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Threshold(threshold_event) => {
                 let topic = match threshold_event {
                     ThresholdEvent::SignerSetUpdated { .. } => symbol_short!("thr_set"),
                     ThresholdEvent::Signed { .. } => symbol_short!("thr_sign"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::DidResolver(resolver_event) => {
                 let topic = match resolver_event {
                     DidResolverEvent::MethodRegistered { .. } => symbol_short!("did_mreg"),
                     DidResolverEvent::Resolved { .. } => symbol_short!("did_res"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::DidResolution(resolver_event) => {
                 let topic = match resolver_event {
@@ -888,7 +878,7 @@ impl EventEmitter {
                     DidResolutionEvent::ResolutionCached { .. } => symbol_short!("did_cache"),
                     DidResolutionEvent::PluginRegistered { .. } => symbol_short!("did_plug"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Revocation(rev_event) => {
                 let topic = match rev_event {
@@ -896,7 +886,7 @@ impl EventEmitter {
                     RevocationEvent::Reversed { .. } => symbol_short!("rev_rev"),
                     RevocationEvent::ProofGenerated { .. } => symbol_short!("rev_proof"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Staking(stake_event) => {
                 let topic = match stake_event {
@@ -906,7 +896,7 @@ impl EventEmitter {
                     StakingEvent::RewardsDistributed { .. } => symbol_short!("stk_rew"),
                     StakingEvent::DelegationCreated { .. } => symbol_short!("stk_del"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Presentation(pres_event) => {
                 let topic = match pres_event {
@@ -914,7 +904,7 @@ impl EventEmitter {
                     PresentationEvent::Verified { .. } => symbol_short!("pres_vrf"),
                     PresentationEvent::TemplateRegistered { .. } => symbol_short!("pres_tpl"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Custom(msg) => {
                 env.events()
@@ -1121,6 +1111,7 @@ mod test {
         let cred_id = BytesN::from_array(&env, &[0u8; 32]);
 
         let issued_event = EventPayload::Credential(CredentialEvent::Issued {
+            schema_version: CURRENT_SCHEMA_VERSION,
             credential_id: cred_id.clone(),
             subject: subject.clone(),
             issuer: issuer.clone(),
@@ -1140,6 +1131,7 @@ mod test {
         let escrow_id = BytesN::from_array(&env, &[1u8; 32]);
 
         let deposited_event = EventPayload::Escrow(EscrowEvent::Deposited {
+            schema_version: CURRENT_SCHEMA_VERSION,
             escrow_id: escrow_id.clone(),
             depositor: depositor.clone(),
             beneficiary: beneficiary.clone(),
@@ -1154,6 +1146,7 @@ mod test {
         );
 
         let released_event = EventPayload::Escrow(EscrowEvent::Released {
+            schema_version: CURRENT_SCHEMA_VERSION,
             escrow_id: escrow_id.clone(),
             beneficiary: beneficiary.clone(),
             amount: 1000,
@@ -1165,6 +1158,7 @@ mod test {
         );
 
         let disputed_event = EventPayload::Escrow(EscrowEvent::Disputed {
+            schema_version: CURRENT_SCHEMA_VERSION,
             escrow_id: escrow_id.clone(),
             disputer: depositor.clone(),
             reason: String::from_str(&env, "not delivered"),
@@ -1176,6 +1170,7 @@ mod test {
         );
 
         let resolved_event = EventPayload::Escrow(EscrowEvent::Resolved {
+            schema_version: CURRENT_SCHEMA_VERSION,
             escrow_id: escrow_id.clone(),
             arbiter: beneficiary.clone(),
             release_to_beneficiary: true,
@@ -1187,6 +1182,7 @@ mod test {
         );
 
         let refunded_event = EventPayload::Escrow(EscrowEvent::Refunded {
+            schema_version: CURRENT_SCHEMA_VERSION,
             escrow_id: escrow_id.clone(),
             depositor: depositor.clone(),
             amount: 1000,
@@ -1207,6 +1203,7 @@ mod test {
         let metadata_hash = BytesN::from_array(&env, &[7u8; 32]);
 
         let created = EventPayload::DidIdentity(DidIdentityEvent::Created {
+            schema_version: CURRENT_SCHEMA_VERSION,
             did: did.clone(),
             owner: owner.clone(),
             metadata_hash: metadata_hash.clone(),
@@ -1218,6 +1215,7 @@ mod test {
         );
 
         let updated = EventPayload::DidIdentity(DidIdentityEvent::Updated {
+            schema_version: CURRENT_SCHEMA_VERSION,
             did,
             owner,
             metadata_hash,
@@ -1236,6 +1234,7 @@ mod test {
         let attestation_id = BytesN::from_array(&env, &[8u8; 32]);
 
         let issued = EventPayload::Attestation(AttestationEvent::Issued {
+            schema_version: CURRENT_SCHEMA_VERSION,
             attestation_id,
             did: String::from_str(&env, "did:stellar:GABC"),
             issuer,
@@ -1257,6 +1256,7 @@ mod test {
         let plugin = Address::generate(&env);
 
         let resolved = EventPayload::DidResolution(DidResolutionEvent::Resolved {
+            schema_version: CURRENT_SCHEMA_VERSION,
             did: did.clone(),
             method: 0,
             document_hash: doc_hash.clone(),
@@ -1268,6 +1268,7 @@ mod test {
         );
 
         let cached = EventPayload::DidResolution(DidResolutionEvent::ResolutionCached {
+            schema_version: CURRENT_SCHEMA_VERSION,
             did: did.clone(),
             document_hash: doc_hash.clone(),
             expires_at: 100,
@@ -1279,6 +1280,7 @@ mod test {
         );
 
         let registered = EventPayload::DidResolution(DidResolutionEvent::PluginRegistered {
+            schema_version: CURRENT_SCHEMA_VERSION,
             method: 1,
             plugin,
             registered_at: 3,
@@ -1297,6 +1299,7 @@ mod test {
         let proof_hash = BytesN::from_array(&env, &[4u8; 32]);
 
         let batch = EventPayload::Revocation(RevocationEvent::RevokedBatch {
+            schema_version: CURRENT_SCHEMA_VERSION,
             issuer: issuer.clone(),
             count: 10,
             reason: 1,
@@ -1308,6 +1311,7 @@ mod test {
         );
 
         let reversed = EventPayload::Revocation(RevocationEvent::Reversed {
+            schema_version: CURRENT_SCHEMA_VERSION,
             credential_id: cred_id.clone(),
             issuer: issuer.clone(),
             reversed_at: 2,
@@ -1318,6 +1322,7 @@ mod test {
         );
 
         let proof = EventPayload::Revocation(RevocationEvent::ProofGenerated {
+            schema_version: CURRENT_SCHEMA_VERSION,
             credential_id: cred_id,
             proof_hash,
             generated_at: 3,
@@ -1335,6 +1340,7 @@ mod test {
         let delegatee = Address::generate(&env);
 
         let deposited = EventPayload::Staking(StakingEvent::Deposited {
+            schema_version: CURRENT_SCHEMA_VERSION,
             staker: staker.clone(),
             amount: 100,
             deposited_at: 1,
@@ -1345,6 +1351,7 @@ mod test {
         );
 
         let withdrawn = EventPayload::Staking(StakingEvent::Withdrawn {
+            schema_version: CURRENT_SCHEMA_VERSION,
             staker: staker.clone(),
             amount: 100,
             withdrawn_at: 2,
@@ -1355,6 +1362,7 @@ mod test {
         );
 
         let slashed = EventPayload::Staking(StakingEvent::Slashed {
+            schema_version: CURRENT_SCHEMA_VERSION,
             staker: staker.clone(),
             amount: 50,
             reason: 1,
@@ -1366,6 +1374,7 @@ mod test {
         );
 
         let rewards = EventPayload::Staking(StakingEvent::RewardsDistributed {
+            schema_version: CURRENT_SCHEMA_VERSION,
             staker: staker.clone(),
             amount: 5,
             distributed_at: 4,
@@ -1376,6 +1385,7 @@ mod test {
         );
 
         let delegation = EventPayload::Staking(StakingEvent::DelegationCreated {
+            schema_version: CURRENT_SCHEMA_VERSION,
             delegator: staker,
             delegatee,
             amount: 25,
@@ -1397,6 +1407,7 @@ mod test {
         let template_id = BytesN::from_array(&env, &[6u8; 32]);
 
         let created = EventPayload::Presentation(PresentationEvent::Created {
+            schema_version: CURRENT_SCHEMA_VERSION,
             presentation_id: pres_id.clone(),
             holder,
             credential_count: 2,
@@ -1408,6 +1419,7 @@ mod test {
         );
 
         let verified = EventPayload::Presentation(PresentationEvent::Verified {
+            schema_version: CURRENT_SCHEMA_VERSION,
             presentation_id: pres_id,
             verifier,
             verified_at: 2,
@@ -1418,6 +1430,7 @@ mod test {
         );
 
         let template = EventPayload::Presentation(PresentationEvent::TemplateRegistered {
+            schema_version: CURRENT_SCHEMA_VERSION,
             template_id,
             issuer,
             registered_at: 3,

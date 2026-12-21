@@ -458,7 +458,7 @@ fn validate_claim_batch(
     if inputs.len() > MAX_ATTESTATION_BATCH {
         return Err(6);
     }
-    if !crate::issuer::is_trusted_issuer(env, issuer) {
+    if !crate::CredentialManager::get_issuers_internal(env).contains(issuer) {
         return Err(1);
     }
     let now = env
@@ -625,331 +625,428 @@ mod tests {
     #[test]
     fn verify_fails_when_attestation_is_missing() {
         let (env, _issuer, _subject, id) = setup();
-        assert!(!verify_attestation(&env, &id));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(!verify_attestation(&env, &id));
+        });
     }
 
     #[test]
     fn verify_succeeds_before_the_expiry_ledger() {
         let (env, issuer, subject, id) = setup();
-        assert!(issue_attestation(
-            &env,
-            &issuer,
-            id.clone(),
-            subject,
-            claims(&env),
-            150
-        ));
-        assert!(verify_attestation(&env, &id));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(issue_attestation(
+                &env,
+                &issuer,
+                id.clone(),
+                subject,
+                claims(&env),
+                150
+            ));
+            assert!(verify_attestation(&env, &id));
+        });
     }
 
     #[test]
     fn verify_repairs_missing_account_indexes_for_live_records() {
         let (env, issuer, subject, id) = setup();
-        assert!(issue_attestation(
-            &env,
-            &issuer,
-            id.clone(),
-            subject.clone(),
-            claims(&env),
-            150
-        ));
-        env.storage().persistent().remove(&account_key(&subject));
-        env.storage().persistent().remove(&account_key(&issuer));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(issue_attestation(
+                &env,
+                &issuer,
+                id.clone(),
+                subject.clone(),
+                claims(&env),
+                150
+            ));
+            env.storage().persistent().remove(&account_key(&subject));
+            env.storage().persistent().remove(&account_key(&issuer));
 
-        assert!(get_records_for_account(&env, &subject).is_empty());
-        assert!(verify_attestation(&env, &id));
-        assert_eq!(get_records_for_account(&env, &subject).len(), 1);
-        assert_eq!(get_records_for_account(&env, &issuer).len(), 1);
+            assert!(get_records_for_account(&env, &subject).is_empty());
+            assert!(verify_attestation(&env, &id));
+            assert_eq!(get_records_for_account(&env, &subject).len(), 1);
+            assert_eq!(get_records_for_account(&env, &issuer).len(), 1);
+        });
     }
 
     #[test]
     fn verify_fails_once_the_expiry_ledger_is_passed() {
         let (env, issuer, subject, id) = setup();
-        assert!(issue_attestation(
-            &env,
-            &issuer,
-            id.clone(),
-            subject,
-            claims(&env),
-            150
-        ));
-        env.ledger().with_mut(|li| li.sequence_number = 151);
-        assert!(!verify_attestation(&env, &id));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(issue_attestation(
+                &env,
+                &issuer,
+                id.clone(),
+                subject,
+                claims(&env),
+                150
+            ));
+            env.ledger().with_mut(|li| li.sequence_number = 151);
+            assert!(!verify_attestation(&env, &id));
+        });
     }
 
     #[test]
     fn expiry_is_enforced_by_expiry_ledger_not_timestamp() {
         let (env, issuer, subject, id) = setup();
-        assert!(issue_attestation(
-            &env,
-            &issuer,
-            id.clone(),
-            subject,
-            claims(&env),
-            150
-        ));
-        env.ledger().with_mut(|li| {
-            li.sequence_number = 151;
-            li.timestamp = 10;
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(issue_attestation(
+                &env,
+                &issuer,
+                id.clone(),
+                subject,
+                claims(&env),
+                150
+            ));
+            env.ledger().with_mut(|li| {
+                li.sequence_number = 151;
+                li.timestamp = 10;
+            });
+            assert!(is_expired(&env, &get(&env, &id).unwrap()));
+            assert!(!verify_attestation(&env, &id));
         });
-        assert!(is_expired(&env, &get(&env, &id).unwrap()));
-        assert!(!verify_attestation(&env, &id));
     }
 
     #[test]
     fn zero_expiry_means_no_expiry() {
         let (env, issuer, subject, id) = setup();
-        assert!(issue_attestation(
-            &env,
-            &issuer,
-            id.clone(),
-            subject,
-            claims(&env),
-            0
-        ));
-        env.ledger().with_mut(|li| li.sequence_number = 10_000);
-        assert!(verify_attestation(&env, &id));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(issue_attestation(
+                &env,
+                &issuer,
+                id.clone(),
+                subject,
+                claims(&env),
+                0
+            ));
+            env.ledger().with_mut(|li| li.sequence_number = 10_000);
+            assert!(verify_attestation(&env, &id));
+        });
     }
 
     #[test]
     fn revoked_attestation_fails_verification() {
         let (env, issuer, subject, id) = setup();
-        assert!(issue_attestation(
-            &env,
-            &issuer,
-            id.clone(),
-            subject,
-            claims(&env),
-            150
-        ));
-        assert!(revoke_attestation(&env, &issuer, &id));
-        assert!(!verify_attestation(&env, &id));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(issue_attestation(
+                &env,
+                &issuer,
+                id.clone(),
+                subject,
+                claims(&env),
+                150
+            ));
+            assert!(revoke_attestation(&env, &issuer, &id));
+            assert!(!verify_attestation(&env, &id));
+        });
     }
 
     #[test]
     fn only_the_issuer_can_revoke_an_attestation() {
         let (env, issuer, subject, id) = setup();
-        assert!(issue_attestation(
-            &env,
-            &issuer,
-            id.clone(),
-            subject,
-            claims(&env),
-            150
-        ));
-        let other = Address::generate(&env);
-        assert!(!revoke_attestation(&env, &other, &id));
-        assert!(verify_attestation(&env, &id));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(issue_attestation(
+                &env,
+                &issuer,
+                id.clone(),
+                subject,
+                claims(&env),
+                150
+            ));
+            let other = Address::generate(&env);
+            assert!(!revoke_attestation(&env, &other, &id));
+            assert!(verify_attestation(&env, &id));
+        });
     }
 
     #[test]
     fn successful_revocation_records_metadata() {
         let (env, issuer, subject, id) = setup();
-        assert!(issue_attestation(
-            &env,
-            &issuer,
-            id.clone(),
-            subject,
-            claims(&env),
-            150
-        ));
-        env.ledger().with_mut(|li| li.sequence_number = 120);
-        assert!(revoke_attestation(&env, &issuer, &id));
-        let stored = get(&env, &id).unwrap();
-        assert!(stored.revoked);
-        assert_eq!(stored.revoked_at_ledger, 120);
-        assert_eq!(stored.revoked_by, Some(issuer));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(issue_attestation(
+                &env,
+                &issuer,
+                id.clone(),
+                subject,
+                claims(&env),
+                150
+            ));
+            env.ledger().with_mut(|li| li.sequence_number = 120);
+            assert!(revoke_attestation(&env, &issuer, &id));
+            let stored = get(&env, &id).unwrap();
+            assert!(stored.revoked);
+            assert_eq!(stored.revoked_at_ledger, 120);
+            assert_eq!(stored.revoked_by, Some(issuer));
+        });
     }
 
     #[test]
     fn double_revocation_is_rejected() {
         let (env, issuer, subject, id) = setup();
-        assert!(issue_attestation(
-            &env,
-            &issuer,
-            id.clone(),
-            subject,
-            claims(&env),
-            150
-        ));
-        assert!(revoke_attestation(&env, &issuer, &id));
-        assert!(!revoke_attestation(&env, &issuer, &id));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(issue_attestation(
+                &env,
+                &issuer,
+                id.clone(),
+                subject,
+                claims(&env),
+                150
+            ));
+        });
+        env.as_contract(&contract_id, || {
+            assert!(revoke_attestation(&env, &issuer, &id));
+        });
+        env.as_contract(&contract_id, || {
+            assert!(!revoke_attestation(&env, &issuer, &id));
+        });
     }
 
     #[test]
     fn revoking_a_missing_attestation_fails() {
         let (env, issuer, _subject, id) = setup();
-        assert!(!revoke_attestation(&env, &issuer, &id));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(!revoke_attestation(&env, &issuer, &id));
+        });
     }
 
     #[test]
     fn duplicate_attestation_ids_are_rejected() {
         let (env, issuer, subject, id) = setup();
-        assert!(issue_attestation(
-            &env,
-            &issuer,
-            id.clone(),
-            subject.clone(),
-            claims(&env),
-            150
-        ));
-        assert!(!issue_attestation(
-            &env,
-            &issuer,
-            id,
-            subject,
-            claims(&env),
-            150
-        ));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(issue_attestation(
+                &env,
+                &issuer,
+                id.clone(),
+                subject.clone(),
+                claims(&env),
+                150
+            ));
+            assert!(!issue_attestation(
+                &env,
+                &issuer,
+                id,
+                subject,
+                claims(&env),
+                150
+            ));
+        });
     }
 
     fn register_issuer(env: &Env, issuer: &Address) {
-        crate::issuer::add_trusted_issuer(env, issuer);
+        let mut issuers: soroban_sdk::Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&crate::ISSUER)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(env));
+        issuers.push_back(issuer.clone());
+        env.storage().instance().set(&crate::ISSUER, &issuers);
     }
 
     #[test]
+    #[should_panic]
     fn issue_for_claim_requires_issuer_authorization() {
         let (env, issuer, subject, _id) = setup();
-        register_issuer(&env, &issuer);
-        let claim_type = String::from_str(&env, "role");
-        let value = String::from_str(&env, "verified");
-        env.mock_auths(&[]);
-        let result = issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 150);
-        assert!(result.is_err());
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            register_issuer(&env, &issuer);
+            let claim_type = String::from_str(&env, "role");
+            let value = String::from_str(&env, "verified");
+            env.mock_auths(&[]);
+            // Missing auth traps the host; it never reaches a Result.
+            let _ = issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 150);
+        });
     }
 
     #[test]
     fn issue_for_claim_rejects_untrusted_issuer() {
         let (env, issuer, subject, _id) = setup();
-        let claim_type = String::from_str(&env, "role");
-        let value = String::from_str(&env, "verified");
-        let result = issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 150);
-        assert!(result.is_err());
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            let claim_type = String::from_str(&env, "role");
+            let value = String::from_str(&env, "verified");
+            let result = issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 150);
+            assert!(result.is_err());
+        });
     }
 
     #[test]
     fn issue_for_claim_rejects_empty_claim_type_or_value() {
         let (env, issuer, subject, _id) = setup();
-        register_issuer(&env, &issuer);
-        let empty = String::from_str(&env, "");
-        let claim_type = String::from_str(&env, "role");
-        let value = String::from_str(&env, "verified");
-        assert!(issue_attestation_for_claim(&env, &issuer, &subject, &empty, &value, 150).is_err());
-        assert!(
-            issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &empty, 150).is_err()
-        );
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            register_issuer(&env, &issuer);
+            let empty = String::from_str(&env, "");
+            let claim_type = String::from_str(&env, "role");
+            let value = String::from_str(&env, "verified");
+            assert!(issue_attestation_for_claim(&env, &issuer, &subject, &empty, &value, 150).is_err());
+        });
+        env.as_contract(&contract_id, || {
+            let empty = String::from_str(&env, "");
+            let claim_type = String::from_str(&env, "role");
+            assert!(
+                issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &empty, 150).is_err()
+            );
+        });
     }
 
     #[test]
     fn issue_for_claim_rejects_past_expiry() {
         let (env, issuer, subject, _id) = setup();
-        register_issuer(&env, &issuer);
-        let claim_type = String::from_str(&env, "role");
-        let value = String::from_str(&env, "verified");
-        assert!(
-            issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 100).is_err()
-        );
-        assert!(
-            issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 50).is_err()
-        );
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            register_issuer(&env, &issuer);
+            let claim_type = String::from_str(&env, "role");
+            let value = String::from_str(&env, "verified");
+            assert!(
+                issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 100).is_err()
+            );
+        });
+        env.as_contract(&contract_id, || {
+            let claim_type = String::from_str(&env, "role");
+            let value = String::from_str(&env, "verified");
+            assert!(
+                issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 50).is_err()
+            );
+        });
     }
 
     #[test]
     fn issue_for_claim_accepts_zero_expiry_and_stores_attestation() {
         let (env, issuer, subject, _id) = setup();
-        register_issuer(&env, &issuer);
-        let claim_type = String::from_str(&env, "role");
-        let value = String::from_str(&env, "verified");
-        let id =
-            issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 0).unwrap();
-        let stored = get(&env, &id).unwrap();
-        assert_eq!(stored.subject, subject);
-        assert_eq!(stored.issuer, issuer);
-        assert_eq!(expiry(&env, &stored), 0);
-        assert!(verify_attestation(&env, &id));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            register_issuer(&env, &issuer);
+            let claim_type = String::from_str(&env, "role");
+            let value = String::from_str(&env, "verified");
+            let id =
+                issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 0).unwrap();
+            let stored = get(&env, &id).unwrap();
+            assert_eq!(stored.subject, subject);
+            assert_eq!(stored.issuer, issuer);
+            assert_eq!(expiry(&env, &stored), 0);
+            assert!(verify_attestation(&env, &id));
+        });
     }
 
     #[test]
     fn issue_for_claim_rejects_duplicate_claim() {
         let (env, issuer, subject, _id) = setup();
-        register_issuer(&env, &issuer);
-        let claim_type = String::from_str(&env, "role");
-        let value = String::from_str(&env, "verified");
-        assert!(
-            issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 150).is_ok()
-        );
-        assert!(
-            issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 150).is_err()
-        );
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            register_issuer(&env, &issuer);
+            let claim_type = String::from_str(&env, "role");
+            let value = String::from_str(&env, "verified");
+            assert!(
+                issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 150).is_ok()
+            );
+        });
+        env.as_contract(&contract_id, || {
+            let claim_type = String::from_str(&env, "role");
+            let value = String::from_str(&env, "verified");
+            assert!(
+                issue_attestation_for_claim(&env, &issuer, &subject, &claim_type, &value, 150).is_err()
+            );
+        });
     }
 
     #[test]
     fn batch_validates_every_item_before_writing() {
         let (env, issuer, subject, _) = setup();
-        register_issuer(&env, &issuer);
-        let mut inputs = Vec::new(&env);
-        inputs.push_back(AttestationInput {
-            subject: subject.clone(),
-            claim_type: String::from_str(&env, "role"),
-            value: String::from_str(&env, "member"),
-            expiry: 0,
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            register_issuer(&env, &issuer);
+            let mut inputs = Vec::new(&env);
+            inputs.push_back(AttestationInput {
+                subject: subject.clone(),
+                claim_type: String::from_str(&env, "role"),
+                value: String::from_str(&env, "member"),
+                expiry: 0,
+            });
+            inputs.push_back(AttestationInput {
+                subject: subject.clone(),
+                claim_type: String::from_str(&env, ""),
+                value: String::from_str(&env, "bad"),
+                expiry: 0,
+            });
+            assert!(issue_attestations_batch(&env, &issuer, &inputs).is_err());
+            assert!(env
+                .storage()
+                .persistent()
+                .get::<_, BytesN<32>>(&claim_key(
+                    &subject,
+                    &String::from_str(&env, "role"),
+                    &issuer,
+                ))
+                .is_none());
         });
-        inputs.push_back(AttestationInput {
-            subject: subject.clone(),
-            claim_type: String::from_str(&env, ""),
-            value: String::from_str(&env, "bad"),
-            expiry: 0,
-        });
-        assert!(issue_attestations_batch(&env, &issuer, &inputs).is_err());
-        assert!(env
-            .storage()
-            .persistent()
-            .get::<_, BytesN<32>>(&claim_key(
-                &subject,
-                &String::from_str(&env, "role"),
-                &issuer,
-            ))
-            .is_none());
     }
 
     #[test]
     fn dispute_enters_review_queue_and_upheld_revokes() {
         let (env, issuer, subject, id) = setup();
-        assert!(issue_attestation(&env, &issuer, id.clone(), subject, claims(&env), 0));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(issue_attestation(&env, &issuer, id.clone(), subject, claims(&env), 0));
+        });
         let reporter = Address::generate(&env);
         let reason = String::from_str(&env, "claim is inaccurate");
-        let dispute = raise_dispute(&env, &reporter, &id, &reason).unwrap();
-        assert_eq!(dispute.status, DISPUTE_PENDING);
-        assert_eq!(list_dispute_queue(&env).len(), 1);
-        // duplicate pending dispute by same reporter rejected
-        assert_eq!(raise_dispute(&env, &reporter, &id, &reason), Err(10));
         let arbitrator = Address::generate(&env);
-        let resolved = resolve_dispute(&env, &arbitrator, &id, &reporter, true).unwrap();
-        assert_eq!(resolved.status, DISPUTE_UPHELD);
-        assert_eq!(list_dispute_queue(&env).len(), 0);
-        assert!(!verify_attestation(&env, &id));
-        // already resolved
-        assert_eq!(resolve_dispute(&env, &arbitrator, &id, &reporter, false), Err(11));
+        env.as_contract(&contract_id, || {
+            let dispute = raise_dispute(&env, &reporter, &id, &reason).unwrap();
+            assert_eq!(dispute.status, DISPUTE_PENDING);
+            assert_eq!(list_dispute_queue(&env).len(), 1);
+            // duplicate pending dispute by same reporter rejected
+        });
+        env.as_contract(&contract_id, || {
+            assert_eq!(raise_dispute(&env, &reporter, &id, &reason), Err(10));
+        });
+        env.as_contract(&contract_id, || {
+            let resolved = resolve_dispute(&env, &arbitrator, &id, &reporter, true).unwrap();
+            assert_eq!(resolved.status, DISPUTE_UPHELD);
+            assert_eq!(list_dispute_queue(&env).len(), 0);
+            assert!(!verify_attestation(&env, &id));
+            // already resolved
+        });
+        env.as_contract(&contract_id, || {
+            assert_eq!(resolve_dispute(&env, &arbitrator, &id, &reporter, false), Err(11));
+        });
     }
 
     #[test]
     fn rejected_dispute_keeps_attestation_valid() {
         let (env, issuer, subject, id) = setup();
-        assert!(issue_attestation(&env, &issuer, id.clone(), subject, claims(&env), 0));
-        let reporter = Address::generate(&env);
-        let reason = String::from_str(&env, "suspect claim");
-        assert!(raise_dispute(&env, &reporter, &id, &reason).is_ok());
-        let arbitrator = Address::generate(&env);
-        let resolved = resolve_dispute(&env, &arbitrator, &id, &reporter, false).unwrap();
-        assert_eq!(resolved.status, DISPUTE_REJECTED);
-        assert!(verify_attestation(&env, &id));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            assert!(issue_attestation(&env, &issuer, id.clone(), subject, claims(&env), 0));
+            let reporter = Address::generate(&env);
+            let reason = String::from_str(&env, "suspect claim");
+            assert!(raise_dispute(&env, &reporter, &id, &reason).is_ok());
+            let arbitrator = Address::generate(&env);
+            let resolved = resolve_dispute(&env, &arbitrator, &id, &reporter, false).unwrap();
+            assert_eq!(resolved.status, DISPUTE_REJECTED);
+            assert!(verify_attestation(&env, &id));
+        });
     }
 
     #[test]
     fn dispute_requires_existing_attestation_and_reason() {
         let (env, _issuer, _subject, id) = setup();
-        let reporter = Address::generate(&env);
-        let reason = String::from_str(&env, "x");
-        assert_eq!(raise_dispute(&env, &reporter, &id, &reason), Err(7));
+        let contract_id = env.register(crate::CredentialManager, ());
+        env.as_contract(&contract_id, || {
+            let reporter = Address::generate(&env);
+            let reason = String::from_str(&env, "x");
+            assert_eq!(raise_dispute(&env, &reporter, &id, &reason), Err(7));
+        });
     }
 }

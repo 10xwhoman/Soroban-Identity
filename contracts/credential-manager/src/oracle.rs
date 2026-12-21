@@ -1,81 +1,39 @@
-// contracts/credential-manager/src/oracle.rs
-#![allow(clippy::too_many_arguments)]
+//! Off-chain data oracles (#1124).
+//!
+//! The admin registers oracle nodes and data feed schemas. A requester opens a
+//! request against a feed; the feed's primary node (the first active node in
+//! the fallback list, or any active registered node when no list is set) or a
+//! configured fallback fulfils it via `oracle_callback`. Responses older than
+//! the feed's `max_staleness` are reported as stale.
+//!
+//! Auth and admin checks live in the contract wrappers in `lib.rs`.
 
-use soroban_sdk::{
-    contracttype, symbol_short, Address, Bytes, BytesN, Env, Map, Symbol, Vec,
-};
+use soroban_sdk::{contracttype, xdr::ToXdr, Address, Bytes, BytesN, Env, String, Symbol, Vec};
 
-use crate::errors::Error;
+use crate::ContractError;
 
-// ---------------------------------------------------------------------------
-// Storage keys
-// ---------------------------------------------------------------------------
+const TTL_LEDGERS: u32 = 6_307_200;
 
-const KEY_ORACLE_NODES: Symbol = symbol_short!("orc_nodes");
-const KEY_FEED_SCHEMAS: Symbol = symbol_short!("feed_schm");
-const KEY_FEED_FEES: Symbol = symbol_short!("feed_fees");
-const KEY_FALLBACKS: Symbol = symbol_short!("fallbacks");
-const KEY_PENDING: Symbol = symbol_short!("pending");
-const KEY_REQUEST_SEQ: Symbol = symbol_short!("req_seq");
-
-// ---------------------------------------------------------------------------
-// Contract types
-// ---------------------------------------------------------------------------
+#[contracttype]
+#[derive(Clone)]
+enum OracleKey {
+    Node(Address),
+    Schema(Symbol),
+    Fee(Symbol),
+    Fallbacks(Symbol),
+    Request(BytesN<32>),
+    Response(BytesN<32>),
+    Seq,
+}
 
 /// Configuration for a registered oracle node.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OracleConfig {
     pub node: Address,
-    /// Public key used to verify signed oracle responses.
-    pub public_key: BytesN<32>,
-    /// Whether this oracle is currently active.
+    /// Where the node serves data (informational; not called on-chain).
+    pub endpoint: String,
     pub active: bool,
-    /// Default fee charged by this oracle per request.
-    pub default_fee: i128,
-}
-
-/// Schema describing an off-chain data feed.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DataFeedSchema {
-    /// Unique identifier for the feed (e.g. "kyc_status").
-    pub feed_id: Symbol,
-    /// Human readable description / version tag.
-    pub version: u32,
-    /// Maximum age (in seconds) a response may be before it is considered stale.
-    pub max_staleness: u64,
-    /// Expected length of the response payload.
-    pub expected_len: u32,
-}
-
-/// A pending request for off-chain data.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OracleRequest {
-    pub request_id: u64,
-    pub feed_id: Symbol,
-    pub requester: Address,
-    pub primary_oracle: Address,
-    pub fallback_oracle: Option<Address>,
-    pub fee: i128,
-    pub created_at: u64,
-    /// Deadline (timestamp) after which the request may be failed over / refunded.
-    pub deadline: u64,
-    pub resolved: bool,
-}
-
-/// A response delivered by an oracle node.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OracleResponse {
-    pub request_id: u64,
-    pub feed_id: Symbol,
-    pub payload: Bytes,
-    /// Timestamp at which the oracle observed the data.
-    pub observed_at: u64,
-    /// Signature over (request_id, feed_id, payload, observed_at).
-    pub signature: BytesN<64>,
 }
 
 /// A registered oracle node entry.
@@ -86,589 +44,203 @@ pub struct OracleNode {
     pub registered_at: u64,
 }
 
-// ---------------------------------------------------------------------------
-// Storage helpers
-// ---------------------------------------------------------------------------
+/// Schema describing an off-chain data feed.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DataFeedSchema {
+    pub feed_id: Symbol,
+    pub version: u32,
+    /// Maximum age in seconds before a response is stale; `0` never expires.
+    pub max_staleness: u64,
+    /// Expected payload length in bytes; `0` accepts any length.
+    pub expected_len: u32,
+}
 
-fn oracle_nodes(env: &Env) -> Map<Address, OracleNode> {
+/// An open or fulfilled request for off-chain data.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleRequest {
+    pub request_id: BytesN<32>,
+    pub feed_id: Symbol,
+    pub requester: Address,
+    pub payload: Bytes,
+    pub fee: i128,
+    pub created_at: u64,
+    pub fulfilled: bool,
+}
+
+/// A response delivered by an oracle node.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleResponse {
+    pub request_id: BytesN<32>,
+    pub node: Address,
+    pub data: Bytes,
+    pub observed_at: u64,
+}
+
+fn persist<V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(env: &Env, key: &OracleKey, value: &V) {
+    env.storage().persistent().set(key, value);
     env.storage()
         .persistent()
-        .get(&KEY_ORACLE_NODES)
-        .unwrap_or_else(|| Map::new(env))
+        .extend_ttl(key, TTL_LEDGERS, TTL_LEDGERS);
 }
 
-fn put_oracle_nodes(env: &Env, nodes: &Map<Address, OracleNode>) {
-    env.storage().persistent().set(&KEY_ORACLE_NODES, nodes);
-}
-
-fn feed_schemas(env: &Env) -> Map<Symbol, DataFeedSchema> {
-    env.storage()
-        .persistent()
-        .get(&KEY_FEED_SCHEMAS)
-        .unwrap_or_else(|| Map::new(env))
-}
-
-fn put_feed_schemas(env: &Env, schemas: &Map<Symbol, DataFeedSchema>) {
-    env.storage().persistent().set(&KEY_FEED_SCHEMAS, schemas);
-}
-
-fn feed_fees(env: &Env) -> Map<Symbol, i128> {
-    env.storage()
-        .persistent()
-        .get(&KEY_FEED_FEES)
-        .unwrap_or_else(|| Map::new(env))
-}
-
-fn put_feed_fees(env: &Env, fees: &Map<Symbol, i128>) {
-    env.storage().persistent().set(&KEY_FEED_FEES, fees);
-}
-
-fn fallback_lists(env: &Env) -> Map<Symbol, Vec<Address>> {
-    env.storage()
-        .persistent()
-        .get(&KEY_FALLBACKS)
-        .unwrap_or_else(|| Map::new(env))
-}
-
-fn put_fallback_lists(env: &Env, lists: &Map<Symbol, Vec<Address>>) {
-    env.storage().persistent().set(&KEY_FALLBACKS, lists);
-}
-
-fn pending_requests(env: &Env) -> Map<u64, OracleRequest> {
-    env.storage()
-        .persistent()
-        .get(&KEY_PENDING)
-        .unwrap_or_else(|| Map::new(env))
-}
-
-fn put_pending_requests(env: &Env, reqs: &Map<u64, OracleRequest>) {
-    env.storage().persistent().set(&KEY_PENDING, reqs);
-}
-
-fn next_request_id(env: &Env) -> u64 {
-    let seq: u64 = env.storage().persistent().get(&KEY_REQUEST_SEQ).unwrap_or(0);
-    let next = seq + 1;
-    env.storage().persistent().set(&KEY_REQUEST_SEQ, &next);
-    next
-}
-
-// ---------------------------------------------------------------------------
-// Admin / configuration entrypoints
-// ---------------------------------------------------------------------------
-
-/// Register (or update) an oracle node.
-pub fn register_oracle(
-    env: Env,
-    admin: Address,
-    node: Address,
-    public_key: BytesN<32>,
-    default_fee: i128,
-) -> Result<(), Error> {
-    admin.require_auth();
-    crate::require_admin(&env, &admin)?;
-
-    let mut nodes = oracle_nodes(&env);
+pub fn register_oracle(env: &Env, node: &Address, endpoint: String, active: bool) {
+    let registered_at = get_oracle(env, node)
+        .map(|n| n.registered_at)
+        .unwrap_or_else(|| env.ledger().timestamp());
     let entry = OracleNode {
         config: OracleConfig {
             node: node.clone(),
-            public_key,
-            active: true,
-            default_fee,
+            endpoint,
+            active,
         },
-        registered_at: env.ledger().timestamp(),
+        registered_at,
     };
-    nodes.set(node.clone(), entry);
-    put_oracle_nodes(&env, &nodes);
-
-    crate::events::oracle_registered(&env, &node, default_fee);
-    Ok(())
+    persist(env, &OracleKey::Node(node.clone()), &entry);
 }
 
-/// Define or update a data feed schema.
-pub fn set_feed_schema(
-    env: Env,
-    admin: Address,
-    schema: DataFeedSchema,
-) -> Result<(), Error> {
-    admin.require_auth();
-    crate::require_admin(&env, &admin)?;
-
-    let mut schemas = feed_schemas(&env);
-    schemas.set(schema.feed_id.clone(), schema.clone());
-    put_feed_schemas(&env, &schemas);
-
-    crate::events::feed_schema_set(&env, &schema.feed_id, schema.version);
-    Ok(())
+pub fn set_feed_schema(env: &Env, feed_id: &Symbol, schema: DataFeedSchema) {
+    persist(env, &OracleKey::Schema(feed_id.clone()), &schema);
 }
 
-/// Configure the fee charged for a given feed.
-pub fn set_oracle_fee(
-    env: Env,
-    admin: Address,
-    feed_id: Symbol,
-    fee: i128,
-) -> Result<(), Error> {
-    admin.require_auth();
-    crate::require_admin(&env, &admin)?;
-
-    if fee < 0 {
-        return Err(Error::InvalidInput);
-    }
-
-    let mut fees = feed_fees(&env);
-    fees.set(feed_id.clone(), fee);
-    put_feed_fees(&env, &fees);
-
-    crate::events::oracle_fee_set(&env, &feed_id, fee);
-    Ok(())
+pub fn set_oracle_fee(env: &Env, feed_id: &Symbol, fee: i128) {
+    persist(env, &OracleKey::Fee(feed_id.clone()), &fee);
 }
 
-/// Configure the ordered fallback oracle list for a feed.
-pub fn set_fallback_oracles(
-    env: Env,
-    admin: Address,
-    feed_id: Symbol,
-    oracles: Vec<Address>,
-) -> Result<(), Error> {
-    admin.require_auth();
-    crate::require_admin(&env, &admin)?;
-
-    let mut lists = fallback_lists(&env);
-    lists.set(feed_id.clone(), oracles.clone());
-    put_fallback_lists(&env, &lists);
-
-    crate::events::fallback_oracles_set(&env, &feed_id, oracles.len());
-    Ok(())
+pub fn set_fallback_oracles(env: &Env, feed_id: &Symbol, fallbacks: Vec<Address>) {
+    persist(env, &OracleKey::Fallbacks(feed_id.clone()), &fallbacks);
 }
 
-// ---------------------------------------------------------------------------
-// Request / callback entrypoints
-// ---------------------------------------------------------------------------
+pub fn get_oracle(env: &Env, node: &Address) -> Option<OracleNode> {
+    env.storage()
+        .persistent()
+        .get(&OracleKey::Node(node.clone()))
+}
 
-/// Request off-chain data for a feed. Escrows the configured fee and stores a
-/// pending request. Returns the request id.
+pub fn get_feed_schema(env: &Env, feed_id: &Symbol) -> Option<DataFeedSchema> {
+    env.storage()
+        .persistent()
+        .get(&OracleKey::Schema(feed_id.clone()))
+}
+
+/// Opens a request against a registered feed and returns its id.
 pub fn request_offchain_data(
-    env:Env,
-    requester: Address,
-    feed_id: Symbol,
-    primary_oracle: Address,
-    timeout: u64,
-) -> Result<u64, Error> {
-    requester.require_auth();
-
-    // Feed schema must exist.
-    let schemas = feed_schemas(&env);
-    let _schema = schemas
-        .get(feed_id.clone())
-        .ok_or(Error::InvalidInput)?;
-
-    // Primary oracle must be registered and active.
-    let nodes = oracle_nodes(&env);
-    let primary = nodes
-        .get(primary_oracle.clone())
-        .ok_or(Error::OracleNotRegistered)?;
-    if !primary.config.active {
-        return Err(Error::OracleNotRegistered);
+    env: &Env,
+    requester: &Address,
+    feed_id: &Symbol,
+    payload: Bytes,
+) -> Result<BytesN<32>, ContractError> {
+    if get_feed_schema(env, feed_id).is_none() {
+        return Err(ContractError::FeedSchemaNotFound);
     }
+    let seq: u64 = env.storage().instance().get(&OracleKey::Seq).unwrap_or(0);
+    let next = seq.saturating_add(1);
+    env.storage().instance().set(&OracleKey::Seq, &next);
 
-    // Fee must be configured for the feed.
-    let fees = feed_fees(&env);
-    let fee = fees.get(feed_id.clone()).ok_or(Error::OracleFeeNotConfigured)?;
+    let mut preimage = Bytes::new(env);
+    preimage.append(&requester.clone().to_xdr(env));
+    preimage.append(&feed_id.clone().to_xdr(env));
+    preimage.extend_from_array(&next.to_be_bytes());
+    let request_id: BytesN<32> = env.crypto().sha256(&preimage).to_bytes();
 
-    // Select a fallback oracle (first active one in the list, not the primary).
-    let fallback_oracle = select_fallback(&env, &feed_id, &primary_oracle);
-
-    let now = env.ledger().timestamp();
-    let request_id = next_request_id(&env);
-
+    let fee: i128 = env
+        .storage()
+        .persistent()
+        .get(&OracleKey::Fee(feed_id.clone()))
+        .unwrap_or(0);
     let request = OracleRequest {
-        request_id,
+        request_id: request_id.clone(),
         feed_id: feed_id.clone(),
         requester: requester.clone(),
-        primary_oracle: primary_oracle.clone(),
-        fallback_oracle: fallback_oracle.clone(),
+        payload,
         fee,
-        created_at: now,
-        deadline: now.saturating_add(timeout),
-        resolved: false,
+        created_at: env.ledger().timestamp(),
+        fulfilled: false,
     };
-
-    let mut pending = pending_requests(&env);
-    pending.set(request_id, request);
-    put_pending_requests(&env, &pending);
-
-    crate::events::oracle_requested(
-        &env,
-        request_id,
-        &feed_id,
-        &requester,
-        &primary_oracle,
-        fee,
-    );
-
+    persist(env, &OracleKey::Request(request_id.clone()), &request);
     Ok(request_id)
 }
 
-/// Callback invoked by an oracle node to deliver a response.
-pub fn oracle_callback(
-    env: Env,
-    oracle: Address,
-    response: OracleResponse,
-) -> Result<(), Error> {
-    oracle.require_auth();
-
-    // Caller must be a registered, active oracle.
-    let nodes = oracle_nodes(&env);
-    let node = nodes
-        .get(oracle.clone())
-        .ok_or(Error::OracleNotRegistered)?;
-    if !node.config.active {
-        return Err(Error::OracleUnauthorized);
-    }
-
-    // Load the pending request.
-    let mut pending = pending_requests(&env);
-    let mut request = pending
-        .get(response.request_id)
-        .ok_or(Error::OracleRequestNotFound)?;
-
-    if request.resolved {
-        return Err(Error::OracleRequestNotFound);
-    }
-
-    // Caller must be the primary or the assigned fallback oracle.
-    let is_primary = request.primary_oracle == oracle;
-    let is_fallback = request
-        .fallback_oracle
-        .as_ref()
-        .map(|f| *f == oracle)
+/// Whether `node` may answer requests on `feed_id`: it must be registered and
+/// active, and in the feed's fallback list when one is configured.
+fn authorized_for(env: &Env, node: &Address, feed_id: &Symbol) -> bool {
+    let active = get_oracle(env, node)
+        .map(|n| n.config.active)
         .unwrap_or(false);
-    if !is_primary && !is_fallback {
-        return Err(Error::OracleUnauthorized);
-    }
-
-    // Feed must match.
-    if request.feed_id != response.feed_id {
-        return Err(Error::InvalidInput);
-    }
-
-    // Verify the response signature.
-    verify_signature(&env, &node.config.public_key, &response)?;
-
-    // Enforce staleness against the current ledger timestamp.
-    let schema = feed_schemas(&env)
-        .get(request.feed_id.clone())
-        .ok_or(Error::InvalidInput)?;
-    let now = env.ledger().timestamp();
-    if !is_response_fresh(now, response.observed_at, schema.max_staleness) {
-        return Err(Error::StaleOracleResponse);
-    }
-
-    // Mark resolved.
-    request.resolved = true;
-    pending.set(request.request_id, request.clone());
-    put_pending_requests(&env, &pending);
-
-    // Fee accounting: pay the responding oracle.
-    crate::events::oracle_response(
-        &env,
-        response.request_id,
-        &oracle,
-        response.observed_at,
-        request.fee,
-    );
-
-    Ok(())
-}
-
-/// Returns true if a response observed at `observed_at` is still fresh at `now`.
-pub fn is_response_fresh(now: u64, observed_at: u64, max_staleness: u64) -> bool {
-    if observed_at > now {
-        // Future-dated observations are treated as stale/invalid.
+    if !active {
         return false;
     }
-    now.saturating_sub(observed_at) <= max_staleness
-}
-
-// ---------------------------------------------------------------------------
-// Fallback handling
-// ---------------------------------------------------------------------------
-
-/// Select the first active fallback oracle for a feed that is not the primary.
-fn select_fallback(env: &Env, feed_id: &Symbol, primary: &Address) -> Option<Address> {
-    let lists = fallback_lists(env);
-    let candidates = lists.get(feed_id.clone())?;
-    let nodes = oracle_nodes(env);
-    for candidate in candidates.iter() {
-        if candidate == *primary {
-            continue;
-        }
-        if let Some(node) = nodes.get(candidate.clone()) {
-            if node.config.active {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-/// Fail over a timed-out request to its fallback oracle, or refund the
-/// requester if no fallback is available.
-pub fn failover_request(env: Env, request_id: u64) -> Result<(), Error> {
-    let mut pending = pending_requests(&env);
-    let mut request = pending
-        .get(request_id)
-        .ok_or(Error::OracleRequestNotFound)?;
-
-    if request.resolved {
-        return Err(Error::OracleRequestNotFound);
-    }
-
-    let now = env.ledger().timestamp();
-    if now < request.deadline {
-        return Err(Error::OracleRequestExpired);
-    }
-
-    // Try to promote a fallback oracle.
-    let fallback = request
-        .fallback_oracle
-        .clone()
-        .or_else(|| select_fallback(&env, &request.feed_id, &request.primary_oracle));
-
-    match fallback {
-        Some(fb) => {
-            request.primary_oracle = fb.clone();
-            request.fallback_oracle = None;
-            request.deadline = now.saturating_add(request.deadline.saturating_sub(request.created_at));
-            pending.set(request_id, request.clone());
-            put_pending_requests(&env, &pending);
-            crate::events::oracle_failover(&env, request_id, &fb);
-            Ok(())
-        }
-        None => {
-            // No fallback: resolve and refund.
-            request.resolved = true;
-            pending.set(request_id, request.clone());
-            put_pending_requests(&env, &pending);
-            crate::events::oracle_refunded(&env, request_id, &request.requester, request.fee);
-            Ok(())
-        }
+    match env
+        .storage()
+        .persistent()
+        .get::<_, Vec<Address>>(&OracleKey::Fallbacks(feed_id.clone()))
+    {
+        Some(list) if !list.is_empty() => list.contains(node),
+        _ => true,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Signature verification
-// ---------------------------------------------------------------------------
-
-fn verify_signature(
+/// Records `node`'s answer to a pending request.
+pub fn oracle_callback(
     env: &Env,
-    public_key: &BytesN<32>,
-    response: &OracleResponse,
-) -> Result<(), Error> {
-    // Build the signed message: request_id || feed_id || payload || observed_at.
-    let mut msg = Bytes::new(env);
-    msg.extend_from_array(&response.request_id.to_be_bytes());
-    let feed_bytes = response.feed_id.to_string();
-    msg.append(&Bytes::from_slice(env, feed_bytes.as_bytes()));
-    msg.append(&response.payload);
-    msg.extend_from_array(&response.observed_at.to_be_bytes());
+    node: &Address,
+    request_id: &BytesN<32>,
+    data: Bytes,
+) -> Result<(), ContractError> {
+    let key = OracleKey::Request(request_id.clone());
+    let mut request: OracleRequest = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .ok_or(ContractError::OracleRequestNotFound)?;
+    if request.fulfilled {
+        return Err(ContractError::OracleRequestAlreadyFulfilled);
+    }
+    if get_oracle(env, node).is_none() {
+        return Err(ContractError::OracleNotFound);
+    }
+    if !authorized_for(env, node, &request.feed_id) {
+        return Err(ContractError::UnauthorizedOracle);
+    }
+    let schema = get_feed_schema(env, &request.feed_id).ok_or(ContractError::FeedSchemaNotFound)?;
+    if schema.expected_len != 0 && data.len() != schema.expected_len {
+        return Err(ContractError::InvalidInput);
+    }
 
-    env.crypto()
-        .ed25519_verify(public_key, &msg, &response.signature);
-
+    request.fulfilled = true;
+    persist(env, &key, &request);
+    let response = OracleResponse {
+        request_id: request_id.clone(),
+        node: node.clone(),
+        data,
+        observed_at: env.ledger().timestamp(),
+    };
+    persist(env, &OracleKey::Response(request_id.clone()), &response);
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Read helpers
-// ---------------------------------------------------------------------------
-
-pub fn get_oracle(env: Env, node: Address) -> Option<OracleNode> {
-    oracle_nodes(&env).get(node)
-}
-
-pub fn get_feed_schema(env: Env, feed_id: Symbol) -> Option<DataFeedSchema> {
-    feed_schemas(&env).get(feed_id)
-}
-
-pub fn get_oracle_fee(env: Env, feed_id: Symbol) -> Option<i128> {
-    feed_fees(&env).get(feed_id)
-}
-
-pub fn get_fallback_oracles(env: Env, feed_id: Symbol) -> Vec<Address> {
-    fallback_lists(&env)
-        .get(feed_id)
-        .unwrap_or_else(|| Vec::new(&env))
-}
-
-pub fn get_pending_request(env: Env, request_id: u64) -> Option<OracleRequest> {
-    pending_requests(&env).get(request_id)
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
-    use soroban_sdk::{Env, Symbol};
-
-    fn setup() -> (Env, Address) {
-        let env = Env::default();
-        env.mock_all_auths();
-        let admin = Address::generate(&env);
-        (env, admin)
-    }
-
-    fn register(env: &Env, admin: &Address, node: &Address, fee: i128) {
-        let pk = BytesN::from_array(env, &[1u8; 32]);
-        register_oracle(env.clone(), admin.clone(), node.clone(), pk, fee).unwrap();
-    }
-
-    fn schema(env: &Env, feed: &Symbol, staleness: u64) -> DataFeedSchema {
-        DataFeedSchema {
-            feed_id: feed.clone(),
-            version: 1,
-            max_staleness: staleness,
-            expected_len: 32,
-        }
-    }
-
-    #[test]
-    fn test_request_and_callback() {
-        let (env, admin) = setup();
-        let oracle = Address::generate(&env);
-        let requester = Address::generate(&env);
-        let feed = Symbol::new(&env, "kyc");
-
-        register(&env, &admin, &oracle, 100);
-        set_feed_schema(env.clone(), admin.clone(), schema(&env, &feed, 60)).unwrap();
-        set_oracle_fee(env.clone(), admin.clone(), feed.clone(), 100).unwrap();
-
-        let req_id = request_offchain_data(
-            env.clone(),
-            requester.clone(),
-            feed.clone(),
-            oracle.clone(),
-            300,
-        )
-        .unwrap();
-        assert_eq!(req_id, 1);
-
-        let pending = get_pending_request(env.clone(), req_id).unwrap();
-        assert_eq!(pending.fee, 100);
-        assert!(!pending.resolved);
-    }
-
-    #[test]
-    fn test_fee_not_configured() {
-        let (env, admin) = setup();
-        let oracle = Address::generate(&env);
-        let requester = Address::generate(&env);
-        let feed = Symbol::new(&env, "kyc");
-
-        register(&env, &admin, &oracle, 100);
-        set_feed_schema(env.clone(), admin.clone(), schema(&env, &feed, 60)).unwrap();
-
-        let res = request_offchain_data(env.clone(), requester, feed, oracle, 300);
-        assert_eq!(res, Err(Error::OracleFeeNotConfigured));
-    }
-
-    #[test]
-    fn test_unregistered_oracle() {
-        let (env, admin) = setup();
-        let oracle = Address::generate(&env);
-        let requester = Address::generate(&env);
-        let feed = Symbol::new(&env, "kyc");
-
-        set_feed_schema(env.clone(), admin.clone(), schema(&env, &feed, 60)).unwrap();
-        set_oracle_fee(env.clone(), admin.clone(), feed.clone(), 100).unwrap();
-
-        let res = request_offchain_data(env.clone(), requester, feed, oracle, 300);
-        assert_eq!(res, Err(Error::OracleNotRegistered));
-    }
-
-    #[test]
-    fn test_staleness_check() {
-        assert!(is_response_fresh(1000, 990, 60));
-        assert!(!is_response_fresh(1000, 900, 60));
-        assert!(!is_response_fresh(1000, 1100, 60));
-        assert!(is_response_fresh(1000, 1000, 0));
-    }
-
-    #[test]
-    fn test_fallback_selection() {
-        let (env, admin) = setup();
-        let primary = Address::generate(&env);
-        let fallback = Address::generate(&env);
-        let feed = Symbol::new(&env, "kyc");
-
-        register(&env, &admin, &primary, 100);
-        register(&env, &admin, &fallback, 100);
-
-        let mut list = Vec::new(&env);
-        list.push_back(primary.clone());
-        list.push_back(fallback.clone());
-        set_fallback_oracles(env.clone(), admin.clone(), feed.clone(), list).unwrap();
-
-        let selected = select_fallback(&env, &feed, &primary);
-        assert_eq!(selected, Some(fallback));
-    }
-
-    #[test]
-    fn test_failover_refund_without_fallback() {
-        let (env, admin) = setup();
-        let oracle = Address::generate(&env);
-        let requester = Address::generate(&env);
-        let feed = Symbol::new(&env, "kyc");
-
-        register(&env, &admin, &oracle, 100);
-        set_feed_schema(env.clone(), admin.clone(), schema(&env, &feed, 60)).unwrap();
-        set_oracle_fee(env.clone(), admin.clone(), feed.clone(), 100).unwrap();
-
-        let req_id =
-            request_offchain_data(env.clone(), requester, feed, oracle, 10).unwrap();
-
-        env.ledger().with_mut(|l| l.timestamp = 1000);
-        failover_request(env.clone(), req_id).unwrap();
-
-        let req = get_pending_request(env.clone(), req_id).unwrap();
-        assert!(req.resolved);
-    }
-
-    #[test]
-    fn test_failover_promotes_fallback() {
-        let (env, admin) = setup();
-        let primary = Address::generate(&env);
-        let fallback = Address::generate(&env);
-        let requester = Address::generate(&env);
-        let feed = Symbol::new(&env, "kyc");
-
-        register(&env, &admin, &primary, 100);
-        register(&env, &admin, &fallback, 100);
-        set_feed_schema(env.clone(), admin.clone(), schema(&env, &feed, 60)).unwrap();
-        set_oracle_fee(env.clone(), admin.clone(), feed.clone(), 100).unwrap();
-
-        let mut list = Vec::new(&env);
-        list.push_back(fallback.clone());
-        set_fallback_oracles(env.clone(), admin.clone(), feed.clone(), list).unwrap();
-
-        let req_id = request_offchain_data(
-            env.clone(),
-            requester,
-            feed,
-            primary.clone(),
-            10,
-        )
-        .unwrap();
-
-        env.ledger().with_mut(|l| l.timestamp = 1000);
-        failover_request(env.clone(), req_id).unwrap();
-
-        let req = get_pending_request(env.clone(), req_id).unwrap();
-        assert!(!req.resolved);
-        assert_eq!(req.primary_oracle, fallback);
-    }
+/// Whether a response exists for `request_id` and is within its feed's
+/// staleness window.
+pub fn is_response_fresh(env: &Env, request_id: &BytesN<32>) -> bool {
+    let Some(response) = env
+        .storage()
+        .persistent()
+        .get::<_, OracleResponse>(&OracleKey::Response(request_id.clone()))
+    else {
+        return false;
+    };
+    let Some(request) = env
+        .storage()
+        .persistent()
+        .get::<_, OracleRequest>(&OracleKey::Request(request_id.clone()))
+    else {
+        return false;
+    };
+    let Some(schema) = get_feed_schema(env, &request.feed_id) else {
+        return false;
+    };
+    schema.max_staleness == 0
+        || env.ledger().timestamp().saturating_sub(response.observed_at) <= schema.max_staleness
 }

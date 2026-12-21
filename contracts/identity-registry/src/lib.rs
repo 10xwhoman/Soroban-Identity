@@ -93,6 +93,14 @@ pub enum ContractError {
     InvalidCid = 42,
     /// Issue #1561: `set_service_endpoint` would exceed [`MAX_SERVICES`] endpoints.
     TooManyServices = 43,
+    // DID ownership transfer
+    OwnershipTransferToSelf = 44,
+    OwnershipTransferTargetExists = 45,
+    // Guardian-approved signer rotation (recovery.rs)
+    InsufficientGuardianApprovals = 46,
+    SignerRotationNotAuthorized = 47,
+    NoPendingSignerRotation = 48,
+    SignerRotationTimelockActive = 49,
 }
 
 /// Version returned by `ping` for deployment health checks.
@@ -715,7 +723,7 @@ impl IdentityRegistry {
         // Phase 2: Apply updates for entries that passed validation
         for (i, (controller, metadata)) in entries.iter().enumerate() {
             // Check if validation passed for this entry
-            let validation_passed = validation_results.get(i).unwrap_or(Err(ContractError::DidNotFound));
+            let validation_passed = validation_results.get(i as u32).unwrap_or(Err(ContractError::DidNotFound));
             
             if validation_passed.is_err() {
                 // Validation failed, record the error and skip update

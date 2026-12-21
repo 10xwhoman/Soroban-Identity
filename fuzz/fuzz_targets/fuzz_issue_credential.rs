@@ -126,7 +126,7 @@ libfuzzer_sys::fuzz_target!(|input: IssueCredentialInput| {
             let _ = cred_client.try_revoke_credential(
                 &issuer,
                 &credential_id,
-                &RevocationReason::Compromised,
+                &RevocationReason::KeyCompromise,
             );
 
             // After revocation, verify should indicate revoked status
