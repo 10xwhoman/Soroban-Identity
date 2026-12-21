@@ -51,13 +51,13 @@ function verify(overrides = {}) {
   });
 }
 
-test('hashBody hashes an empty body as the SHA-256 of the empty string', () => {
+test('hashBody hashes an empty body as the SHA-256 of the empty string', async () => {
   const expected = crypto.createHash('sha256').update('').digest('hex');
   assert.equal(hashBody(''), expected);
   assert.equal(hashBody(Buffer.alloc(0)), expected);
 });
 
-test('the canonical string covers method, path, timestamp, nonce and body', () => {
+test('the canonical string covers method, path, timestamp, nonce and body', async () => {
   const canonical = buildCanonicalString({
     method: 'post',
     path: '/credentials?limit=10',
@@ -75,143 +75,143 @@ test('the canonical string covers method, path, timestamp, nonce and body', () =
   ]);
 });
 
-test('a correctly signed request verifies', () => {
-  assert.deepEqual(verify(), { ok: true });
+test('a correctly signed request verifies', async () => {
+  assert.deepEqual(await verify(), { ok: true });
 });
 
-test('a signature over a different body is rejected', () => {
+test('a signature over a different body is rejected', async () => {
   const headers = signedHeaders({ body: '{"amount":1}' });
-  const result = verify({ headers, body: '{"amount":1000}' });
+  const result = await verify({ headers, body: '{"amount":1000}' });
 
   assert.equal(result.ok, false);
   assert.equal(result.code, 'SIGNATURE_INVALID');
   assert.equal(result.status, 401);
 });
 
-test('a signature over a different path is rejected', () => {
+test('a signature over a different path is rejected', async () => {
   const headers = signedHeaders({ path: '/credentials' });
-  const result = verify({ headers, path: '/admin/api-keys' });
+  const result = await verify({ headers, path: '/admin/api-keys' });
 
   assert.equal(result.ok, false);
   assert.equal(result.code, 'SIGNATURE_INVALID');
 });
 
-test('a signature over a different method is rejected', () => {
+test('a signature over a different method is rejected', async () => {
   const headers = signedHeaders({ method: 'GET' });
-  const result = verify({ headers, method: 'DELETE' });
+  const result = await verify({ headers, method: 'DELETE' });
 
   assert.equal(result.ok, false);
   assert.equal(result.code, 'SIGNATURE_INVALID');
 });
 
-test('a signature made with another secret is rejected', () => {
+test('a signature made with another secret is rejected', async () => {
   const headers = signedHeaders({ secret: 'ss_someone_elses_secret' });
-  const result = verify({ headers });
+  const result = await verify({ headers });
 
   assert.equal(result.ok, false);
   assert.equal(result.code, 'SIGNATURE_INVALID');
 });
 
-test('missing signature headers are reported as such', () => {
+test('missing signature headers are reported as such', async () => {
   for (const header of [SIGNATURE_HEADER, TIMESTAMP_HEADER, NONCE_HEADER]) {
     const headers = signedHeaders();
     delete headers[header];
 
-    const result = verify({ headers });
+    const result = await verify({ headers });
     assert.equal(result.ok, false, `${header} should be required`);
     assert.equal(result.code, 'SIGNATURE_REQUIRED');
   }
 });
 
-test('a request is rejected when no signing secret is registered for the key', () => {
-  const result = verify({ secret: null });
+test('a request is rejected when no signing secret is registered for the key', async () => {
+  const result = await verify({ secret: null });
 
   assert.equal(result.ok, false);
   assert.equal(result.code, 'SIGNING_KEY_UNKNOWN');
 });
 
-test('an unsupported signature version is rejected rather than compared as v1', () => {
+test('an unsupported signature version is rejected rather than compared as v1', async () => {
   const headers = signedHeaders();
   headers[SIGNATURE_HEADER] = headers[SIGNATURE_HEADER].replace('v1=', 'v2=');
 
-  const result = verify({ headers });
+  const result = await verify({ headers });
   assert.equal(result.ok, false);
   assert.equal(result.code, 'SIGNATURE_VERSION_UNSUPPORTED');
   assert.equal(result.status, 400);
 });
 
-test('a non-numeric timestamp is rejected', () => {
+test('a non-numeric timestamp is rejected', async () => {
   const headers = signedHeaders();
   headers[TIMESTAMP_HEADER] = 'not-a-timestamp';
 
-  const result = verify({ headers });
+  const result = await verify({ headers });
   assert.equal(result.ok, false);
   assert.equal(result.code, 'SIGNATURE_TIMESTAMP_INVALID');
 });
 
-test('a request older than the max age is rejected', () => {
+test('a request older than the max age is rejected', async () => {
   const staleSeconds = Math.floor(Date.now() / 1000) - (DEFAULT_MAX_AGE_SECONDS + 60);
   const headers = signedHeaders({ timestamp: staleSeconds });
 
-  const result = verify({ headers });
+  const result = await verify({ headers });
   assert.equal(result.ok, false);
   assert.equal(result.code, 'SIGNATURE_EXPIRED');
 });
 
-test('a request just inside the max age is accepted', () => {
+test('a request just inside the max age is accepted', async () => {
   const freshEnough = Math.floor(Date.now() / 1000) - (DEFAULT_MAX_AGE_SECONDS - 10);
   const headers = signedHeaders({ timestamp: freshEnough });
 
-  assert.deepEqual(verify({ headers }), { ok: true });
+  assert.deepEqual(await verify({ headers }), { ok: true });
 });
 
-test('a future-dated request beyond the skew allowance is rejected', () => {
+test('a future-dated request beyond the skew allowance is rejected', async () => {
   // Post-dating would otherwise let a captured signature stay valid for as
   // long as the attacker chose.
   const future = Math.floor(Date.now() / 1000) + DEFAULT_MAX_AGE_SECONDS + 60;
   const headers = signedHeaders({ timestamp: future });
 
-  const result = verify({ headers });
+  const result = await verify({ headers });
   assert.equal(result.ok, false);
   assert.equal(result.code, 'SIGNATURE_EXPIRED');
 });
 
-test('replaying an identical signed request is rejected', () => {
+test('replaying an identical signed request is rejected', async () => {
   const nonceStore = new NonceStore();
   const headers = signedHeaders();
 
-  assert.deepEqual(verify({ headers, nonceStore }), { ok: true });
+  assert.deepEqual(await verify({ headers, nonceStore }), { ok: true });
 
-  const replay = verify({ headers, nonceStore });
+  const replay = await verify({ headers, nonceStore });
   assert.equal(replay.ok, false);
   assert.equal(replay.code, 'SIGNATURE_REPLAYED');
   assert.equal(replay.status, 409);
 });
 
-test('a failed signature does not consume the nonce', () => {
+test('a failed signature does not consume the nonce', async () => {
   // Otherwise an attacker could burn a client's nonces with garbage
   // signatures and lock out the requests that follow.
   const nonceStore = new NonceStore();
   const nonce = 'shared-nonce';
 
   const tampered = signedHeaders({ nonce, body: '{"a":1}' });
-  const rejected = verify({ headers: tampered, body: '{"a":2}', nonceStore });
+  const rejected = await verify({ headers: tampered, body: '{"a":2}', nonceStore });
   assert.equal(rejected.code, 'SIGNATURE_INVALID');
 
   const genuine = signedHeaders({ nonce, body: '{"a":2}' });
-  assert.deepEqual(verify({ headers: genuine, body: '{"a":2}', nonceStore }), { ok: true });
+  assert.deepEqual(await verify({ headers: genuine, body: '{"a":2}', nonceStore }), { ok: true });
 });
 
-test('two clients may use the same nonce because it is scoped per key', () => {
+test('two clients may use the same nonce because it is scoped per key', async () => {
   const nonceStore = new NonceStore();
   const nonce = 'collision';
   const headers = signedHeaders({ nonce });
 
-  assert.deepEqual(verify({ headers, nonceStore, scope: 'key_a' }), { ok: true });
-  assert.deepEqual(verify({ headers, nonceStore, scope: 'key_b' }), { ok: true });
+  assert.deepEqual(await verify({ headers, nonceStore, scope: 'key_a' }), { ok: true });
+  assert.deepEqual(await verify({ headers, nonceStore, scope: 'key_b' }), { ok: true });
 });
 
-test('NonceStore forgets entries once they fall outside the window', () => {
+test('NonceStore forgets entries once they fall outside the window', async () => {
   let clock = 1_000_000;
   const store = new NonceStore({ ttlSeconds: 60, now: () => clock });
 
@@ -224,7 +224,7 @@ test('NonceStore forgets entries once they fall outside the window', () => {
   assert.equal(store.consume('n1'), true);
 });
 
-test('NonceStore refuses new nonces rather than evicting live ones when full', () => {
+test('NonceStore refuses new nonces rather than evicting live ones when full', async () => {
   const store = new NonceStore({ ttlSeconds: 60, maxEntries: 2 });
 
   assert.equal(store.consume('a'), true);
@@ -234,6 +234,6 @@ test('NonceStore refuses new nonces rather than evicting live ones when full', (
   assert.equal(store.consume('a'), false, 'the earlier nonce is still protected');
 });
 
-test('the key id header is exported for callers signing with a non-authenticating key', () => {
+test('the key id header is exported for callers signing with a non-authenticating key', async () => {
   assert.equal(KEY_ID_HEADER, 'x-signature-key-id');
 });

@@ -1,4 +1,3 @@
-import { createDataLoaders } from './dataloader.js';
 import {
   readCredentials,
   createAndPersistCredential,
@@ -13,9 +12,7 @@ import {
   getWebhookRecord,
   readWebhookLogs,
 } from './webhooks.js';
-import { paginateCursor } from './expiry.js';
-import { requireAuth, sendJson, sendText } from './http-utils.js';
-import { logger } from './logger.js';
+import { paginateCursor } from './cursor.js';
 
 export const GRAPHQL_SCHEMA_SDL = `
 """
@@ -292,20 +289,9 @@ type ReputationEvent { subject: ID!, score: Float!, tier: String, timestamp: Str
 /**
  * Execute GraphQL query against resolvers and dataLoaders.
  */
-export async function executeGraphQL({
-  query,
-  variables = {},
-  operationName,
-  context,
-}) {
-  if (!query || typeof query !== 'string') {
-    return { errors: [{ message: 'Must provide a valid GraphQL query string.' }] };
-  }
-
+export function createRoots(context) {
   const { config, soroban, webhookService, loaders, req } = context;
-
-  // Resolvers implementation
-  const rootResolvers = {
+  return {
     Query: {
       async did({ id }) {
         return loaders.didLoader.load(id);
@@ -357,25 +343,8 @@ export async function executeGraphQL({
       async reputation({ did }) {
         return loaders.reputationLoader.load(did);
       },
-      async identity({ id }, _context, info) {
-        // Call load() before any await so identity fields resolving in the
-        // same tick queue into one attestation batch (#1494).
-        const attestations = wantsAttestations(info)
-          ? await loaders.attestationLoader.load(id)
-          : [];
-        return { id, attestations };
-      },
-      async identities({ ids }, _context, info) {
-        if (!Array.isArray(ids)) {
-          throw new Error('identities requires an ids list.');
-        }
-        // loadMany queues every DID in one tick, so the whole list resolves
-        // with a single attestation store read instead of one per identity.
-        const attestations = wantsAttestations(info)
-          ? await loaders.attestationLoader.loadMany(ids)
-          : ids.map(() => []);
-        return ids.map((id, i) => ({ id, attestations: attestations[i] }));
-      },
+      identity: ({id}) => ({id}),
+      identities: ({ids}) => ids.map(id => ({id})),
       async issuers() {
         if (!soroban) return [];
         return soroban.getIssuers();
@@ -446,35 +415,6 @@ export async function executeGraphQL({
     },
   };
 
-  try {
-    const data = await executeParsedQuery(query, variables, rootResolvers, context);
-    return { data };
-  } catch (err) {
-    logger.error({ error: err.message, stack: err.stack }, 'GraphQL execution error');
-    return { errors: [{ message: err.message }] };
-  }
-}
-
-/**
- * Root query fields whose resolvers read the credential store. When a query
- * selects any of them, the store is prefetched once up front (#1078).
- */
-const CREDENTIAL_BACKED_FIELDS = new Set(['credential', 'credentials', 'verifyCredential', 'reputation']);
-
-/**
- * Invalidate credential-derived loader caches after a write so later fields
- * in the same request see it. Falls back to per-key clears for loader sets
- * that predate the shared snapshot.
- */
-/**
- * Whether an identity selection asks for the attestations field. When the
- * selection is unknown (no sub-fields written) attestations are loaded, so
- * the whole Identity object is returned; when sub-fields are written without
- * `attestations`, the attestation store is not touched at all.
- */
-function wantsAttestations(info) {
-  if (!info || !info.subFieldsRaw) return true;
-  return /\battestations\b/.test(info.subFieldsRaw);
 }
 
 function invalidateCredentialLoaders(loaders, credential) {
@@ -488,199 +428,6 @@ function invalidateCredentialLoaders(loaders, credential) {
 
 /**
  * Lightweight GraphQL AST-like parser and executor.
- */
-async function executeParsedQuery(queryString, variables, rootResolvers, context) {
-  const clean = queryString
-    .replace(/#[^\n\r]*/g, '') // remove comments
-    .trim();
-
-  const isMutation = /^\s*mutation\b/i.test(clean);
-  const typeResolvers = isMutation ? rootResolvers.Mutation : rootResolvers.Query;
-  const result = {};
-
-  // Extract root selections
-  const fieldRegex = /([a-zA-Z0-9_]+)(?:\s*\(([^)]*)\))?\s*(?:\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\})?/g;
-  
-  // Find body inside outermost { ... }
-  const firstBrace = clean.indexOf('{');
-  const lastBrace = clean.lastIndexOf('}');
-  if (firstBrace === -1 || lastBrace === -1) {
-    throw new Error('Invalid GraphQL syntax: missing braces.');
-  }
-
-  const selectionBlock = clean.slice(firstBrace + 1, lastBrace).trim();
-  const selections = [];
-  let match;
-
-  while ((match = fieldRegex.exec(selectionBlock)) !== null) {
-    const fieldName = match[1];
-    const rawArgs = match[2];
-    const subFieldsRaw = match[3];
-
-    // Skip keyword identifiers like 'query' or 'mutation' if matched
-    if ((fieldName === 'query' || fieldName === 'mutation') && !typeResolvers[fieldName]) {
-      continue;
-    }
-
-    const resolver = typeResolvers[fieldName];
-    if (!resolver) {
-      // If field not found on root, skip or mark null
-      continue;
-    }
-
-    selections.push({ fieldName, resolver, args: parseFieldArgs(rawArgs, variables), subFieldsRaw });
-  }
-
-  const shape = (resolvedValue, subFieldsRaw) =>
-    subFieldsRaw && resolvedValue && typeof resolvedValue === 'object'
-      ? selectSubFields(resolvedValue, subFieldsRaw)
-      : resolvedValue;
-
-  if (isMutation) {
-    // Mutation fields run serially, in document order, per the GraphQL spec.
-    for (const { fieldName, resolver, args, subFieldsRaw } of selections) {
-      result[fieldName] = shape(await resolver(args, context, { subFieldsRaw }), subFieldsRaw);
-
-  const shape = (resolvedValue, subFieldsRaw) =>
-    subFieldsRaw && resolvedValue && typeof resolvedValue === 'object'
-      ? selectSubFields(resolvedValue, subFieldsRaw)
-      : resolvedValue;
-
-  if (isMutation) {
-    // Mutation fields run serially, in document order, per the GraphQL spec.
-    for (const { fieldName, resolver, args, subFieldsRaw } of selections) {
-      result[fieldName] = shape(await resolver(args, context), subFieldsRaw);
-    }
-    return result;
-  }
-
-  // #1078: start the credential read before any resolver runs, then resolve
-  // query fields concurrently so their loader calls land in the same batch
-  // and share that single read instead of each making its own round trip.
-  const loaders = context.loaders;
-  if (
-    loaders &&
-    typeof loaders.prefetchCredentials === 'function' &&
-    selections.some(({ fieldName }) => CREDENTIAL_BACKED_FIELDS.has(fieldName))
-  ) {
-    // Failures surface through the resolvers that await the same promise.
-    loaders.prefetchCredentials().catch(() => {});
-  }
-
-  const values = await Promise.all(
-    selections.map(({ resolver, args, subFieldsRaw }) =>
-      resolver(args, context, { subFieldsRaw }))
-    selections.map(({ resolver, args }) => resolver(args, context))
-  );
-  selections.forEach(({ fieldName, subFieldsRaw }, i) => {
-    result[fieldName] = shape(values[i], subFieldsRaw);
-  });
-
-  return result;
-}
-
-function parseFieldArgs(rawArgs, variables) {
-  if (!rawArgs || !rawArgs.trim()) return {};
-  const args = {};
-
-  for (const pair of splitTopLevel(rawArgs)) {
-    const colonIdx = pair.indexOf(':');
-    if (colonIdx === -1) continue;
-    const key = pair.slice(0, colonIdx).trim();
-    args[key] = parseArgValue(pair.slice(colonIdx + 1).trim(), variables);
-  }
-  return args;
-}
-
-/**
- * Split on commas that are not nested inside (), [], {} or a string, so
- * list arguments such as `ids: ["a", "b"]` stay in one piece.
- */
-function splitTopLevel(raw) {
-  const parts = [];
-  let depth = 0;
-  let inString = false;
-  let start = 0;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (inString) {
-      if (ch === '\\') i++;
-      else if (ch === '"') inString = false;
-    } else if (ch === '"') {
-      inString = true;
-    } else if (ch === '(' || ch === '[' || ch === '{') {
-      depth++;
-    } else if (ch === ')' || ch === ']' || ch === '}') {
-      depth--;
-    } else if (ch === ',' && depth === 0) {
-      parts.push(raw.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(raw.slice(start));
-  return parts;
-}
-
-function parseArgValue(valStr, variables) {
-  if (valStr.startsWith('$')) {
-    return variables[valStr.slice(1)];
-  }
-  if (valStr.startsWith('"') && valStr.endsWith('"') && valStr.length >= 2) {
-    return valStr.slice(1, -1);
-  }
-  if (valStr === 'true') return true;
-  if (valStr === 'false') return false;
-  if (valStr === 'null') return null;
-  if (valStr.startsWith('[') && valStr.endsWith(']')) {
-    const inner = valStr.slice(1, -1).trim();
-    if (!inner) return [];
-    return splitTopLevel(inner).map((item) => parseArgValue(item.trim(), variables));
-  }
-  if (valStr.startsWith('{') && valStr.endsWith('}')) {
-    try {
-      // Simple JSON-like parse
-      const normalized = valStr.replace(/([a-zA-Z0-9_]+)\s*:/g, '"$1":');
-      return JSON.parse(normalized);
-    } catch {
-      return valStr;
-    }
-  }
-  if (valStr !== '' && !isNaN(Number(valStr))) return Number(valStr);
-  return valStr;
-}
-
-function selectSubFields(target, subFieldsRaw) {
-  if (Array.isArray(target)) {
-    return target.map((item) => selectSubFields(item, subFieldsRaw));
-  }
-  if (!target || typeof target !== 'object') return target;
-
-  const requestedFields = subFieldsRaw
-    .replace(/\{[^}]*\}/g, '')
-    .split(/\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  if (requestedFields.length === 0) return target;
-
-  const out = {};
-  for (const field of requestedFields) {
-    if (target[field] !== undefined) {
-      out[field] = target[field];
-    }
-  }
-  return out;
-}
-
-/**
- * Render GraphiQL Playground HTML page for dev mode.
- */
-/**
- * Render the playground page.
- *
- * @param {string|null} [cspNonce] - Per-response CSP nonce. The page's inline
- *   <style> and <script> carry it so they run under a policy that does not
- *   allow 'unsafe-inline'; without it a strict CSP would blank the page.
  */
 export function renderGraphiQLPlayground(cspNonce = null) {
   const nonceAttr = cspNonce ? ` nonce="${cspNonce}"` : '';
@@ -822,4 +569,9 @@ export function renderGraphiQLPlayground(cspNonce = null) {
   </script>
 </body>
 </html>`;
+}
+
+export async function executeGraphQL(request) {
+  const {executeApollo} = await import('./apollo.js');
+  return structuredClone(await executeApollo(request));
 }
