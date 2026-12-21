@@ -1,37 +1,17 @@
-import { useState } from "react";
-import IdentityPanel from "./components/IdentityPanel";
-import CredentialsPanel from "./components/CredentialsPanel";
-import DidComparisonPanel from "./components/DidComparisonPanel";
-import Navbar, { type Tab } from "./components/Navbar";
-import { useWallet } from "./hooks/useWallet";
-import { useTheme } from "./hooks/useTheme";
-
-export default function App() {
-  const [tab, setTab] = useState<Tab>("identity");
-  const wallet = useWallet();
-  const { isDark, toggle } = useTheme();
-
-  return (
-    <>
-      <Navbar tab={tab} onTab={setTab} isDark={isDark} onToggleTheme={toggle} wallet={wallet} />
-      <div className="container">
-        <header>
-          <h1>Soroban Identity</h1>
-          <p>Decentralized Identity for a Trustless World</p>
-        </header>
-
-        {tab === "identity" && <IdentityPanel wallet={wallet} />}
-        {tab === "identity" && <DidComparisonPanel wallet={wallet} />}
-        {tab === "credentials" && <CredentialsPanel wallet={wallet} />}
-      </div>
-    </>
-import { Suspense, useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { SorobanRpc } from "@stellar/stellar-sdk";
 import LoadingFallback from "./components/LoadingFallback";
 import ChunkErrorBoundary from "./components/ChunkErrorBoundary";
 import { lazyWithPreload, onIdle } from "./utils/lazyWithPreload";
 import { trackVirtualPage } from "./services/analytics";
+import { WalletBalance } from "./components/WalletBalance";
+import IdentityPanel from "./components/IdentityPanel";
+import CredentialsPanel from "./components/CredentialsPanel";
+import DidComparisonPanel from "./components/DidComparisonPanel";
+import Navbar, { type Tab } from "./components/Navbar";
+import { useWallet } from "./hooks/useWallet";
+import { useTheme } from "./hooks/useTheme";
 import KeyboardShortcutsModal from "./components/KeyboardShortcutsModal";
 import { useKeyboardShortcuts, useSequentialShortcuts } from "./hooks/useKeyboardShortcuts";
 import { useKeyboardShortcutsContext } from "./context/KeyboardShortcutsContext";
@@ -570,6 +550,7 @@ function AppContent() {
           <h1>{t("app.title")}</h1>
           <p>{t("app.subtitle")}</p>
         </div>
+        <WalletBalance account={wallet.publicKey} network={activeNetwork} label={networkConfig.label} />
         <button
           ref={menuButtonRef}
           type="button"

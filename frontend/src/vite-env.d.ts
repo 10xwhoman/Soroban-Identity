@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
+  readonly VITE_IPFS_GATEWAY?: string;
   readonly VITE_ADMIN_ADDRESSES?: string;
   readonly VITE_NETWORK?: string;
   /** Plausible site domain; analytics are disabled when unset. */
