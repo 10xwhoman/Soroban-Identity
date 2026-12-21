@@ -24,6 +24,8 @@ import { useSorobanInvoke } from '../hooks/useSorobanInvoke';
 import { downloadIdentityExport } from '../utils/exportIdentity';
 import { RecoveryPhraseBackup } from './RecoveryPhraseBackup';
 import { ProfilePictureUpload } from './ProfilePictureUpload';
+import { ProgressiveAvatar } from './ProgressiveAvatar';
+import { avatarGatewayUrl } from '../utils/avatarUrl';
 import { IdentityClient, ReputationClient } from '../../../sdk/src';
 import { getNetworkConfig } from '../network';
 import ClaimVerificationBadge, { getClaimStatus } from './ClaimVerificationBadge';
@@ -1257,6 +1259,13 @@ export default function IdentityPanel({
       </div>
 
       <div className="card">
+        {resolvedAddress && avatarGatewayUrl(resolvedDoc?.metadata?.avatar) && (
+          <ProgressiveAvatar
+            did={resolvedAddress}
+            src={avatarGatewayUrl(resolvedDoc?.metadata?.avatar)}
+            size={96}
+          />
+        )}
         <ProfilePictureUpload
           address={resolvedAddress ?? wallet.publicKey ?? ''}
           currentCid={resolvedDoc?.metadata?.avatar?.replace(/^ipfs:\/\//, '') ?? null}
