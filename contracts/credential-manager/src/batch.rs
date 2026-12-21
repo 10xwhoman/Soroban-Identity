@@ -80,8 +80,8 @@ pub struct MerkleProof {
 /// SHA-256 hashing, matching the hashing used elsewhere for credential ids.
 fn hash_merkle_pair(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
     let mut buf = [0u8; 64];
-    left.copy_into_slice(&mut buf[0..32]);
-    right.copy_into_slice(&mut buf[32..64]);
+    buf[0..32].copy_from_slice(&left.to_array());
+    buf[32..64].copy_from_slice(&right.to_array());
     let bytes = soroban_sdk::Bytes::from_array(env, &buf);
     env.crypto().sha256(&bytes).to_bytes()
 }

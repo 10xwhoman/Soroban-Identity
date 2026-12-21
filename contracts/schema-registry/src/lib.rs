@@ -397,6 +397,23 @@ impl SchemaRegistry {
         Ok(SchemaValidationResult { valid, errors })
     }
 
+    /// Return whether `schema_id` identifies a currently active registered
+    /// schema. This lightweight query is intended for cross-contract guards.
+    pub fn schema_is_active(env: Env, schema_id: BytesN<32>) -> bool {
+        let key = Self::schema_key(&schema_id);
+        let Some(schema) = env
+            .storage()
+            .persistent()
+            .get::<_, SchemaDefinition>(&key)
+        else {
+            return false;
+        };
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_MAX);
+        schema.active
+    }
+
     /// Retrieve a schema by its ID.
     pub fn get_schema(
         env: Env,
@@ -788,9 +805,11 @@ mod tests {
             &schema_hash,
         );
 
+        assert!(client.schema_is_active(&schema_id));
         client.deactivate_schema(&issuer, &schema_id);
         let schema = client.get_schema(&schema_id);
         assert!(!schema.active);
+        assert!(!client.schema_is_active(&schema_id));
     }
 
     #[test]

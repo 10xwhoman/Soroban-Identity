@@ -7,8 +7,7 @@
 use arbitrary::Arbitrary;
 use did_bridge::{DidBridge, DidBridgeClient};
 use soroban_sdk::{
-    testutils::Address as _,
-    xdr::ToXdr,
+    testutils::Address as _, xdr::ToXdr,
     Bytes, BytesN, Env, String, Vec as SorobanVec,
 };
 

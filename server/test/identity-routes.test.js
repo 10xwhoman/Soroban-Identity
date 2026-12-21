@@ -85,6 +85,7 @@ function batchArgs(length) {
   return [
     stellarAddressScVal(Keypair.random().publicKey()),
     xdr.ScVal.scvVec(Array.from({ length }, (_, index) => xdr.ScVal.scvString(`entry-${index}`))),
+    xdr.ScVal.scvBytes(Buffer.alloc(32, 9)),
   ];
 }
 
@@ -101,6 +102,7 @@ function legacyIssueArgs(issuer) {
     stellarAddressScVal(Keypair.random().publicKey()),
     xdr.ScVal.scvMap([]),
     xdr.ScVal.scvU32(0),
+    xdr.ScVal.scvBytes(Buffer.alloc(32, 9)),
   ];
 }
 
@@ -169,6 +171,22 @@ test('single attestation endpoint binds the signed issuer to the authenticated p
 
   assert.equal(res.statusCode, 403);
   assert.equal(res.json().code, 'ATTESTATION_ISSUER_MISMATCH');
+  assert.deepEqual(submissions, []);
+});
+
+test('single attestation endpoint rejects a signed transaction without a schema ID', async () => {
+  const issuer = Keypair.random().publicKey();
+  const submissions = [];
+  const router = createIdentityRouter({
+    config: routeConfig(),
+    soroban: { submitSignedXdr: async (signedXdr) => submissions.push(signedXdr) },
+  });
+  const signedXdr = signedInvocation('issue_attestation', legacyIssueArgs(issuer).slice(0, 5));
+
+  const res = await callRoute(router, '/attestation', { signedXdr });
+
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.json().code, 'INVALID_SCHEMA_ID');
   assert.deepEqual(submissions, []);
 });
 

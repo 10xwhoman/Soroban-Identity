@@ -7,12 +7,12 @@ on:
         description: Container image tag to canary
         required: true
         type: string
-      canary_duration_hours:
-        description: Observation window before promotion
+      canary_duration_minutes:
+        description: Observation window at 10% before promotion (minimum 15)
         required: true
-        default: "1"
+        default: "15"
         type: choice
-        options: ["1", "2", "3", "4"]
+        options: ["15", "30", "60", "120", "240"]
       canary_health_url:
         description: Public canary health URL
         required: true
@@ -31,10 +31,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       IMAGE_TAG: ${{ inputs.image_tag }}
-      CANARY_DURATION_HOURS: ${{ inputs.canary_duration_hours }}
+      CANARY_DURATION_MINUTES: ${{ inputs.canary_duration_minutes }}
       CANARY_HEALTH_URL: ${{ inputs.canary_health_url }}
       METRICS_URL: ${{ inputs.metrics_url }}
-      ERROR_RATE_THRESHOLD: "0.02"
+      ERROR_RATE_THRESHOLD: "0.01"
     steps:
       - uses: actions/checkout@v7
       - name: Read cluster credentials from Vault
@@ -76,14 +76,36 @@ jobs:
           exit 1
       - name: Observe canary error rate
         run: |
-          deadline=$(( $(date +%s) + CANARY_DURATION_HOURS * 3600 ))
+          if [ "$CANARY_DURATION_MINUTES" -lt 15 ]; then echo 'Canary window must be >= 15 minutes' >&2; exit 1; fi
+          deadline=$(( $(date +%s) + CANARY_DURATION_MINUTES * 60 ))
           while [ "$(date +%s)" -lt "$deadline" ]; do
             payload=$(curl --fail --silent --show-error "$METRICS_URL")
             node -e 'const m=JSON.parse(process.argv[1]); if (m.requests > 0 && m.errorRate > Number(process.env.ERROR_RATE_THRESHOLD)) { console.error(`error rate ${m.errorRate} exceeded ${process.env.ERROR_RATE_THRESHOLD}`); process.exit(1); }' "$payload"
-            sleep 60
+            sleep 30
           done
       - name: Promote canary
         run: kubectl argo rollouts promote soroban-identity
       - name: Roll back on failure
         if: failure()
         run: kubectl argo rollouts abort soroban-identity && kubectl argo rollouts undo soroban-identity
+      - name: Alert #deployments on rollback
+        if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_DEPLOYMENTS_WEBHOOK_URL }}
+        run: |
+          [ -n "$SLACK_WEBHOOK_URL" ] || { echo 'SLACK_DEPLOYMENTS_WEBHOOK_URL not set'; exit 0; }
+          text=":rotating_light: Canary \`$IMAGE_TAG\` rolled back (5xx > 1% or health failure). Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS -X POST -H 'Content-Type: application/json' \
+            --data "$(node -e 'console.log(JSON.stringify({channel:"#deployments",text:process.argv[1]}))' "$text")" \
+            "$SLACK_WEBHOOK_URL"
+      - name: Deployment status summary
+        if: always()
+        run: |
+          {
+            echo "## Canary deployment: \`$IMAGE_TAG\`"
+            echo "- Result: **${{ job.status }}**"
+            echo "- Window: ${CANARY_DURATION_MINUTES}m at 10% traffic, rollback threshold 1% 5xx"
+            echo '```'
+            kubectl argo rollouts get rollout soroban-identity 2>&1 | head -40 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

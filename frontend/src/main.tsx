@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { WalletProvider } from "./context/WalletContext";
+import { XdrPreviewProvider } from "./context/XdrPreviewContext";
 import { ToastProvider } from "./context/ToastContext";
 import { ThemeProvider } from "./context/ThemeContext";
 import { KeyboardShortcutsProvider } from "./context/KeyboardShortcutsContext";
@@ -10,9 +11,13 @@ import "./i18n";
 import "./index.css";
 import "./styles/index.css";
 import { initializeTheme } from "./utils/themePreference";
+import { initAnalytics } from "./services/analytics";
 
 // Initialize theme before React renders to prevent flicker
 initializeTheme();
+
+// Privacy-first, cookie-free analytics (no-op unless configured and not opted out)
+initAnalytics();
 
 // Initialize the animation system before React renders so CSS can gate
 // animations and the transition wrapper is ready before the first paint.
@@ -47,6 +52,7 @@ initializeTheme();
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ErrorBoundary>
+      <XdrPreviewProvider>
       <WalletProvider>
         <ToastProvider>
           <App />
@@ -59,6 +65,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
           </KeyboardShortcutsProvider>
         </WalletProvider>
       </ThemeProvider>
+      </XdrPreviewProvider>
     </ErrorBoundary>
   </React.StrictMode>
 );

@@ -9,6 +9,7 @@ import { buildFeeBumpXdr, FeeBumpError, inspectSorobanInvocation } from '../fee-
 import { scValToNative } from '@stellar/stellar-sdk';
 import { createDispute, listDisputes, resolveDispute, DisputeError } from '../disputes.js';
 import { withIdempotency } from '../idempotency.js';
+import { paginateList, InvalidCursorError } from './cursor-list.js';
 
 const MAX_BATCH_ATTESTATIONS = 50;
 
@@ -46,6 +47,13 @@ function invocationArgument(value) {
   } catch {
     return undefined;
   }
+}
+
+function isBytes32ScVal(value) {
+  const type = typeof value?.switch === 'function' ? value.switch().name : value?.type;
+  if (type !== 'scvBytes') return false;
+  const bytes = invocationArgument(value);
+  return bytes instanceof Uint8Array && bytes.length === 32;
 }
 
 function mergeAttestations(onChain, indexed) {
@@ -88,6 +96,24 @@ async function getAttestation(soroban, id) {
   } catch {
     return null;
   }
+}
+
+async function loadListItems(soroban, config, isIdentity) {
+  const fn = isIdentity ? soroban?.listIdentities : soroban?.listAttestations;
+  if (typeof fn === 'function') return (await fn.call(soroban)) ?? [];
+  const { readCredentials } = await import('../storage.js');
+  const credentials = await readCredentials(config);
+  if (!isIdentity) return credentials;
+  // Derive identities from credential subjects, keeping the earliest timestamp.
+  const byDid = new Map();
+  for (const c of credentials) {
+    const did = typeof c.subject === 'string' ? c.subject : c.subject?.id;
+    if (!did) continue;
+    const created = c.created_at ?? c.createdAt ?? c.issuedAt ?? '';
+    const prev = byDid.get(did);
+    if (!prev || String(created) < String(prev.created_at)) byDid.set(did, { id: did, did, created_at: created });
+  }
+  return [...byDid.values()];
 }
 
 function sameAccount(left, right) {
@@ -136,8 +162,32 @@ function validateSignedTransaction(signedXdr, config, { contract, methods }) {
  * user-signed XDR; the server never substitutes its own issuer signature.
  */
 export function createIdentityRouter({ config, soroban, logger = console, realtime = null }) {
-  return async function identityRouter(req, res, { pathname }) {
+  return async function identityRouter(req, res, { pathname, url = new URL(req.url ?? '/', 'http://localhost') }) {
     const path = String(pathname ?? '').replace(/^\/v\d+(?=\/)/, '');
+
+    // Cursor-paginated list endpoints (#1562).
+    if (req.method === 'GET' && (path === '/identity' || path === '/attestation')) {
+      const isIdentity = path === '/identity';
+      let items;
+      try {
+        items = await loadListItems(soroban, config, isIdentity);
+      } catch (error) {
+        logger.error?.({ error: error.message }, 'Failed to list records');
+        return errorResponse(res, 502, 'LIST_UNAVAILABLE', 'Listing is temporarily unavailable.');
+      }
+      let page;
+      try {
+        page = paginateList(items, url.searchParams);
+      } catch (error) {
+        if (error instanceof InvalidCursorError) return errorResponse(res, 400, 'INVALID_CURSOR', error.message);
+        throw error;
+      }
+      if (page.deprecatedOffset) {
+        res.setHeader('Deprecation', 'true');
+        res.setHeader('Warning', '299 - "offset pagination is deprecated; use cursor"');
+      }
+      return handledJson(res, 200, { data: page.data, next_cursor: page.next_cursor, has_more: page.has_more });
+    }
 
     if (req.method === 'GET' && path.startsWith('/identity/')) {
       const encodedDid = path.slice('/identity/'.length);
