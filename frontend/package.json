@@ -24,7 +24,7 @@
     "@stellar/stellar-sdk": "^12.0.0",
     "@walletconnect/sign-client": "^2.26.2",
     "date-fns": "^4.4.0",
-    "framer-motion": "^14.14.0",
+    "framer-motion": "^15.0.3",
     "i18next": "^27.2.13",
     "jspdf": "^2.5.2",
     "jszip": "^3.10.1",
