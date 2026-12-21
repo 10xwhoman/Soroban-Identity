@@ -11,7 +11,8 @@ pub mod recovery;
 pub mod resolver;
 pub mod did_resolver;
 
-pub use did_resolver::{DidMethod, ResolvedDid};
+pub use did_resolver::DidMethod;
+pub use resolver::ResolvedDid;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -91,6 +92,14 @@ pub enum ContractError {
     InvalidServiceUrl = 41,
     /// Issue #1579: the supplied CID is empty or does not match CIDv1 format.
     InvalidCid = 42,
+    /// Issue #879: not enough guardians approved the pending signer rotation.
+    InsufficientGuardianApprovals = 43,
+    /// Issue #879: the caller is not authorized to approve or perform a signer rotation.
+    SignerRotationNotAuthorized = 44,
+    /// Issue #879: no signer rotation is pending for this controller.
+    NoPendingSignerRotation = 45,
+    /// Issue #879: the signer rotation is still within its timelock window.
+    SignerRotationTimelockActive = 46,
 }
 
 /// Version returned by `ping` for deployment health checks.
@@ -659,7 +668,7 @@ impl IdentityRegistry {
         // Phase 2: Apply updates for entries that passed validation
         for (i, (controller, metadata)) in entries.iter().enumerate() {
             // Check if validation passed for this entry
-            let validation_passed = validation_results.get(i).unwrap_or(Err(ContractError::DidNotFound));
+            let validation_passed = validation_results.get(i as u32).unwrap_or(Err(ContractError::DidNotFound));
             
             if validation_passed.is_err() {
                 // Validation failed, record the error and skip update
@@ -1126,7 +1135,7 @@ impl IdentityRegistry {
     ) -> Result<(), ContractError> {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
-        did_resolver::register_method(&env, &method)
+        resolver::register_method(&env, &method)
     }
 
     /// Universal string-based DID resolver. Accepts a full DID string such as
@@ -1147,12 +1156,12 @@ impl IdentityRegistry {
         }
         // `did_resolver::resolve` returns `Result` and never panics on an
         // unknown DID; propagate the error to the caller instead of trapping.
-        did_resolver::resolve(&env, &did)
+        resolver::resolve(&env, &did)
     }
 
     /// Returns the list of DID methods currently supported by the resolver.
     pub fn get_did_methods(env: Env) -> Vec<DidMethod> {
-        did_resolver::get_methods(&env)
+        resolver::get_methods(&env)
     }
 
     pub fn has_active_did(env: Env, controller: Address) -> bool {

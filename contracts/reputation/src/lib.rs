@@ -876,7 +876,7 @@ impl Reputation {
         // Apply time-based decay first, then add the staking boost on top so
         // that credential holders who stake tokens earn a higher effective
         // reputation score (closes the stake-to-reputation feature).
-        let base = Self::decayed_score(&env, &record);
+        let base = Self::decayed_score_at(&env, &record, env.ledger().timestamp());
         let effective = Self::effective_stake(&env, &subject);
         let boost = Self::stake_boost(effective);
         let total = base.saturating_add(boost).clamp(MIN_SCORE, i64::MAX);
@@ -1003,8 +1003,8 @@ impl Reputation {
             .storage()
             .instance()
             .get(&DISPUTE_CNT)
-            .unwrap_or(0)
-            .saturating_add(1);
+            .unwrap_or(0u32)
+            .saturating_add(1u32);
         env.storage().instance().set(&DISPUTE_CNT, &dispute_id);
 
         let dispute = Dispute {

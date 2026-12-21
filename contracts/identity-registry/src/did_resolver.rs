@@ -1,6 +1,17 @@
 // contracts/identity-registry/src/did_resolver.rs
 
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::ToString;
+
 use soroban_sdk::{contracttype, Address, Bytes, Env, Map, String, Symbol, Vec};
+
+/// Convert a symbol to a contract string without pulling in the host allocator.
+pub(crate) fn symbol_to_string(env: &Env, symbol: &Symbol) -> String {
+    let owned = symbol.to_string();
+    String::from_slice(env, owned.as_str())
+}
 
 /// Supported DID methods.
 #[contracttype]
@@ -146,7 +157,7 @@ impl DidResolver {
     }
 
     /// Parse the method prefix from a DID string of the form `did:<method>:<id>`.
-    fn parse_method(did: &String) -> Result<(Symbol, String), DidResolverError> {
+    pub(crate) fn parse_method(env: &Env, did: &String) -> Result<(Symbol, String), DidResolverError> {
         let bytes = did.to_bytes();
         let len = bytes.len();
 
@@ -185,8 +196,22 @@ impl DidResolver {
         let method_bytes = bytes.slice(4..method_end);
         let id_bytes = bytes.slice(method_end + 1..len);
 
-        let method_str = String::from_bytes(env, &method_bytes);
-        let id_str = String::from_bytes(env, &id_bytes);
+        let method_len = method_bytes.len() as usize;
+        let id_len = id_bytes.len() as usize;
+        if method_len > 128 || id_len > 1024 {
+            return Err(DidResolverError::MalformedDid);
+        }
+        let mut method_buf = [0u8; 128];
+        let mut id_buf = [0u8; 1024];
+        for i in 0..method_len {
+            method_buf[i] = method_bytes.get(i as u32).unwrap();
+        }
+        for i in 0..id_len {
+            id_buf[i] = id_bytes.get(i as u32).unwrap();
+        }
+
+        let method_str = String::from_bytes(env, &method_buf[..method_len]);
+        let id_str = String::from_bytes(env, &id_buf[..id_len]);
 
         // Convert method string to Symbol. `Symbol::new` panics on empty or
         // oversized symbols, so validate the length first and return a typed
@@ -195,7 +220,7 @@ impl DidResolver {
         if method_owned.is_empty() || method_owned.len() > 32 {
             return Err(DidResolverError::MalformedDid);
         }
-        let method_sym = Symbol::new(env, &method_owned);
+        let method_sym = Symbol::new(env, method_owned.as_str());
 
         Ok((method_sym, id_str))
     }
@@ -245,14 +270,13 @@ impl DidResolver {
             return Ok(cached);
         }
 
-        let (method, id) = Self::parse_method(&did)?;
+        let (method, id) = Self::parse_method(env, &did)?;
 
-        let method_str = method.to_string();
-        let doc = if method_str == String::from_slice(env, "soroban") {
+        let doc = if method == Symbol::new(env, "soroban") {
             Self::resolve_soroban(env, &did, &id)?
-        } else if method_str == String::from_slice(env, "web") {
+        } else if method == Symbol::new(env, "web") {
             Self::resolve_web(env, &did, &id)?
-        } else if method_str == String::from_slice(env, "key") {
+        } else if method == Symbol::new(env, "key") {
             Self::resolve_key(env, &did, &id)?
         } else {
             // Custom method: must be registered.
@@ -398,8 +422,8 @@ impl DidResolver {
     /// Decode a base58btc string into bytes.
     fn base58_decode(env: &Env, input: &str) -> Option<Bytes> {
         const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        const MAX_LEN: usize = 64;
 
-        let mut result: Vec<u8> = Vec::new();
         let bytes = input.as_bytes();
 
         // Count leading '1's (zero bytes).
@@ -412,28 +436,37 @@ impl DidResolver {
             }
         }
 
-        // Big-number base conversion.
-        let mut num: Vec<u8> = Vec::new();
+        // Big-number base conversion, little-endian (least significant first).
+        let mut num = [0u8; MAX_LEN];
+        let mut len = 0usize;
         for &c in bytes {
             let mut carry = ALPHABET.iter().position(|&x| x == c)? as u32;
-            for byte in num.iter_mut().rev() {
-                let val = (*byte as u32) * 58 + carry;
-                *byte = (val & 0xff) as u8;
+            for i in (0..len).rev() {
+                let val = (num[i] as u32) * 58 + carry;
+                num[i] = (val & 0xff) as u8;
                 carry = val >> 8;
             }
             while carry > 0 {
-                num.insert(0, (carry & 0xff) as u8);
+                if len >= MAX_LEN {
+                    return None;
+                }
+                num[len] = (carry & 0xff) as u8;
+                len += 1;
                 carry >>= 8;
             }
         }
 
-        // Prepend leading zeros.
-        for _ in 0..leading_zeros {
-            result.push(0u8);
+        // Copy into a big-endian buffer, prefixed with the leading zero bytes.
+        let total = leading_zeros + len;
+        if total > MAX_LEN {
+            return None;
         }
-        result.extend_from_slice(&num);
+        let mut out = [0u8; MAX_LEN];
+        for i in 0..len {
+            out[leading_zeros + (len - 1 - i)] = num[i];
+        }
 
-        Some(Bytes::from_slice(env, &result))
+        Some(Bytes::from_slice(env, &out[..total]))
     }
 
     /// Clear a cached resolution.
@@ -526,7 +559,7 @@ impl DidResolver {
         record: IdentityRecord,
     ) -> Result<(), DidResolverError> {
         // Validate the DID shape before storing.
-        Self::parse_method(&did)?;
+        Self::parse_method(env, &did)?;
         env.storage()
             .persistent()
             .set(&DidResolverKey::IdentityDocument(did), &record);
@@ -539,7 +572,7 @@ impl DidResolver {
         did: &String,
     ) -> Result<IdentityRecord, DidResolverError> {
         // Reject malformed DIDs before touching storage.
-        Self::parse_method(did)?;
+        Self::parse_method(env, did)?;
         env.storage()
             .persistent()
             .get(&DidResolverKey::IdentityDocument(did.clone()))
@@ -600,6 +633,18 @@ impl DidResolver {
         let record = Self::lookup_identity(env, &did)?;
         Self::build_identity_document(env, &did, &record)
     }
+}
+
+/// Resolve a DID and return the name of the method that handled it alongside
+/// the resolved document.
+pub fn resolve_with_method(
+    env: &Env,
+    did: &String,
+) -> Result<(String, DidDocument), DidResolverError> {
+    let (method, _id) = DidResolver::parse_method(env, did)?;
+    let method_str = symbol_to_string(env, &method);
+    let document = DidResolver::resolve_did(env, did.clone())?;
+    Ok((method_str, document))
 }
 
 #[cfg(test)]
