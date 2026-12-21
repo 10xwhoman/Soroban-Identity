@@ -2,6 +2,7 @@ import { shutdownTelemetry } from './tracing/bootstrap.js';
 import http from 'node:http';
 import { loadConfig, validateConfig, logDefaultValues } from './config.js';
 import { createApp } from './app.js';
+import { createGithubAttestationService } from './github-attestation.js';
 import { ensureDataDir } from './storage.js';
 import { ExpiryNotificationJob } from './expiry.js';
 import { MetricsAggregator, MetricsService } from './metrics.js';
@@ -224,6 +225,9 @@ const server = http.createServer(
   createApp({
     config,
     soroban,
+    githubAttestations: config.githubAttestationIssuer
+      ? createGithubAttestationService({ soroban, issuer: config.githubAttestationIssuer })
+      : null,
     dbClient: dbPool,
     metrics,
     metricsAggregator,

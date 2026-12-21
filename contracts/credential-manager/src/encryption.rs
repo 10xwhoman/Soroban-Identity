@@ -7,7 +7,7 @@
 
 use soroban_sdk::{contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, Env};
 
-use crate::{ContractError, Credential, CredentialManager, EVENT_VERSION};
+use crate::{ContractError, Credential, CredentialManager, CredentialManagerArgs, CredentialManagerClient, EVENT_VERSION};
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -165,6 +165,11 @@ impl CredentialManager {
             (EVENT_VERSION, credential_id.clone(), meta.key_version),
         );
         Ok(meta.key_id.clone())
+    }
+}
+
+/// Encrypted claim envelopes and selective disclosure primitives.
+pub mod claims {
 //! Encrypted credential claims and selective disclosure primitives.
 //!
 //! Soroban contracts must not receive plaintext PII or private decryption keys. The
@@ -250,4 +255,5 @@ mod tests {
         assert!(can_decrypt(&grant, &verifier, 9));
         assert!(!can_decrypt(&grant, &verifier, 10));
     }
+}
 }

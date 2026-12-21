@@ -1,10 +1,12 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useCallback, useMemo, useState, type FormEvent } from "react";
 import { nativeToScVal, scValToNative } from "@stellar/stellar-sdk";
 import { getNetworkConfig } from "../network";
 import { useWalletContext } from "../context/WalletContext";
 import { useSorobanInvoke } from "../hooks/useSorobanInvoke";
 import { useToast } from "../context/ToastContext";
 import { handleError } from "../utils/handleError";
+import { useFeeEstimate } from "../hooks/useFeeEstimate";
+import FeeEstimator from "./FeeEstimator";
 
 interface ClaimSubmissionFormProps {
   onSubmitted?: (credentialId: string) => void;
@@ -34,6 +36,46 @@ export default function ClaimSubmissionForm({ onSubmitted }: ClaimSubmissionForm
     () => wallet.connected && !!wallet.publicKey && claimValue.trim().length > 0 && !submitting,
     [claimValue, submitting, wallet.connected, wallet.publicKey]
   );
+
+  const buildArgs = useCallback(() => {
+    if (!wallet.publicKey || !claimValue.trim()) return null;
+    if (evidenceFile && !evidenceHash) return null;
+    const claimsMap: Record<string, string> = {
+      claim_type: claimType,
+      claim_value: claimValue.trim(),
+    };
+    if (evidenceFile && evidenceHash) {
+      claimsMap.evidence_name = evidenceFile.name;
+      claimsMap.evidence_size = String(evidenceFile.size);
+      claimsMap.evidence_sha256 = evidenceHash;
+    }
+
+    // Reuse existing contract flow: issue a self-attested credential carrying
+    // the claim payload and evidence hash. This avoids guessing contract methods
+    // that may not exist in the deployed IdentityManager.
+    const claimsHashHex = evidenceHash
+      ? evidenceHash.padEnd(64, "0").slice(0, 64)
+      : "0000000000000000000000000000000000000000000000000000000000000000";
+    const sigHex = "0".repeat(128);
+
+    return [
+      nativeToScVal(wallet.publicKey, { type: "address" }),
+      nativeToScVal(wallet.publicKey, { type: "address" }),
+      nativeToScVal(claimType, { type: "symbol" }),
+      nativeToScVal(claimsMap, { type: "map" }),
+      nativeToScVal(Uint8Array.from(claimsHashHex.match(/.{2}/g)!.map((b) => parseInt(b, 16))), { type: "bytes" }),
+      nativeToScVal(Uint8Array.from(sigHex.match(/.{2}/g)!.map((b) => parseInt(b, 16))), { type: "bytes" }),
+      nativeToScVal(BigInt(0), { type: "u64" }),
+    ];
+  }, [wallet.publicKey, claimType, claimValue, evidenceFile, evidenceHash]);
+
+  const { estimate, status: feeStatus, xlmUsd, refreshPriceBeforeSubmit } = useFeeEstimate({
+    contractId: getNetworkConfig().credentialManagerId,
+    method: "issue_credential",
+    buildArgs,
+    source: wallet.connected ? wallet.publicKey : null,
+    deps: [claimType, claimValue.trim(), evidenceHash],
+  });
 
   const onEvidenceChange = async (file: File | null) => {
     setEvidenceFile(file);
@@ -67,37 +109,13 @@ export default function ClaimSubmissionForm({ onSubmitted }: ClaimSubmissionForm
     setSubmitting(true);
     setError(null);
     try {
-      const networkConfig = getNetworkConfig();
-      const claimsMap: Record<string, string> = {
-        claim_type: claimType,
-        claim_value: claimValue.trim(),
-      };
-      if (evidenceFile && evidenceHash) {
-        claimsMap.evidence_name = evidenceFile.name;
-        claimsMap.evidence_size = String(evidenceFile.size);
-        claimsMap.evidence_sha256 = evidenceHash;
-      }
-
-      // Reuse existing contract flow: issue a self-attested credential carrying
-      // the claim payload and evidence hash. This avoids guessing contract methods
-      // that may not exist in the deployed IdentityManager.
-      const claimsHashHex = evidenceHash
-        ? evidenceHash.padEnd(64, "0").slice(0, 64)
-        : "0000000000000000000000000000000000000000000000000000000000000000";
-      const sigHex = "0".repeat(128);
-
+      const args = buildArgs();
+      if (!args) throw new Error("Claim is incomplete.");
+      await refreshPriceBeforeSubmit();
       const { returnValue } = await invokeContract({
-        contractId: networkConfig.credentialManagerId,
+        contractId: getNetworkConfig().credentialManagerId,
         method: "issue_credential",
-        args: [
-          nativeToScVal(wallet.publicKey, { type: "address" }),
-          nativeToScVal(wallet.publicKey, { type: "address" }),
-          nativeToScVal(claimType, { type: "symbol" }),
-          nativeToScVal(claimsMap, { type: "map" }),
-          nativeToScVal(Uint8Array.from(claimsHashHex.match(/.{2}/g)!.map((b) => parseInt(b, 16))), { type: "bytes" }),
-          nativeToScVal(Uint8Array.from(sigHex.match(/.{2}/g)!.map((b) => parseInt(b, 16))), { type: "bytes" }),
-          nativeToScVal(BigInt(0), { type: "u64" }),
-        ],
+        args,
       });
 
       const raw = scValToNative(returnValue as any) as Uint8Array;
@@ -174,6 +192,8 @@ export default function ClaimSubmissionForm({ onSubmitted }: ClaimSubmissionForm
             {error}
           </div>
         )}
+
+        <FeeEstimator estimate={estimate} status={feeStatus} xlmUsd={xlmUsd} />
 
         <button type="submit" className="btn-primary" disabled={!canSubmit}>
           {submitting ? "Submitting..." : "Submit Claim"}
