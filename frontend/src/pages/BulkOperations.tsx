@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import React, { useState, useRef, useMemo } from "react";
 import { StrKey } from "@stellar/stellar-sdk";
 import type { CredentialType } from "../../../sdk/src/types";
@@ -824,7 +825,7 @@ export const BulkOperations: React.FC = () => {
                         : "-"}
                     </td>
                     <td style={{ padding: "0.5rem" }}>
-                      {row.expiry === 0 ? "None" : new Date(row.expiry * 1000).toLocaleDateString()}
+                      {row.expiry === 0 ? "None" : new Date(row.expiry * 1000).toLocaleDateString(formatLocale.language)}
                     </td>
                     <td style={{ padding: "0.5rem", color: row.isValid ? "inherit" : "var(--badge-red-text)" }}>
                       {row.errors.length > 0 ? row.errors.join("; ") : "Ready"}

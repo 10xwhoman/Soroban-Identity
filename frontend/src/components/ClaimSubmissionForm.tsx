@@ -1,10 +1,12 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useCallback, useMemo, useState, type FormEvent } from "react";
 import { nativeToScVal, scValToNative } from "@stellar/stellar-sdk";
 import { getNetworkConfig } from "../network";
 import { useWalletContext } from "../context/WalletContext";
 import { useSorobanInvoke } from "../hooks/useSorobanInvoke";
 import { useToast } from "../context/ToastContext";
 import { handleError } from "../utils/handleError";
+import { useFeeEstimate } from "../hooks/useFeeEstimate";
+import FeeEstimator from "./FeeEstimator";
 
 interface ClaimSubmissionFormProps {
   onSubmitted?: (credentialId: string) => void;
@@ -35,7 +37,49 @@ export default function ClaimSubmissionForm({ onSubmitted }: ClaimSubmissionForm
     [claimValue, submitting, wallet.connected, wallet.publicKey]
   );
 
+  const buildArgs = useCallback(() => {
+    if (!wallet.publicKey || !claimValue.trim()) return null;
+    if (evidenceFile && !evidenceHash) return null;
+    const claimsMap: Record<string, string> = {
+      claim_type: claimType,
+      claim_value: claimValue.trim(),
+    };
+    if (evidenceFile && evidenceHash) {
+      claimsMap.evidence_name = evidenceFile.name;
+      claimsMap.evidence_size = String(evidenceFile.size);
+      claimsMap.evidence_sha256 = evidenceHash;
+    }
+
+    // Reuse existing contract flow: issue a self-attested credential carrying
+    // the claim payload and evidence hash. This avoids guessing contract methods
+    // that may not exist in the deployed IdentityManager.
+    const claimsHashHex = evidenceHash
+      ? evidenceHash.padEnd(64, "0").slice(0, 64)
+      : "0000000000000000000000000000000000000000000000000000000000000000";
+    const sigHex = "0".repeat(128);
+
+    return [
+      nativeToScVal(wallet.publicKey, { type: "address" }),
+      nativeToScVal(wallet.publicKey, { type: "address" }),
+      nativeToScVal(claimType, { type: "symbol" }),
+      nativeToScVal(claimsMap, { type: "map" }),
+      nativeToScVal(Uint8Array.from(claimsHashHex.match(/.{2}/g)!.map((b) => parseInt(b, 16))), { type: "bytes" }),
+      nativeToScVal(Uint8Array.from(sigHex.match(/.{2}/g)!.map((b) => parseInt(b, 16))), { type: "bytes" }),
+      nativeToScVal(BigInt(0), { type: "u64" }),
+    ];
+  }, [wallet.publicKey, claimType, claimValue, evidenceFile, evidenceHash]);
+
+  const { estimate, status: feeStatus, xlmUsd, refreshPriceBeforeSubmit } = useFeeEstimate({
+    contractId: getNetworkConfig().credentialManagerId,
+    method: "issue_credential",
+    buildArgs,
+    source: wallet.connected ? wallet.publicKey : null,
+    deps: [claimType, claimValue.trim(), evidenceHash],
+  });
+
   const onEvidenceChange = async (file: File | null) => {
+    if (progress !== null || submitting) return;
+    setCid("");
     setEvidenceFile(file);
     setEvidenceHash(null);
     setError(null);
@@ -44,9 +88,23 @@ export default function ClaimSubmissionForm({ onSubmitted }: ClaimSubmissionForm
       setError("Evidence file is too large. Please upload a file 1MB or smaller.");
       return;
     }
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-    setEvidenceHash(toHex(new Uint8Array(digest)));
+    if (
+      !window.confirm("Upload this file to IPFS? Anyone with the CID may access it permanently.")
+    ) {
+      setEvidenceFile(null);
+      return;
+    }
+    setProgress(0);
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      setCid(await uploadEvidence(file, setProgress));
+      setEvidenceHash(toHex(new Uint8Array(digest)));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setProgress(null);
+    }
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -67,37 +125,13 @@ export default function ClaimSubmissionForm({ onSubmitted }: ClaimSubmissionForm
     setSubmitting(true);
     setError(null);
     try {
-      const networkConfig = getNetworkConfig();
-      const claimsMap: Record<string, string> = {
-        claim_type: claimType,
-        claim_value: claimValue.trim(),
-      };
-      if (evidenceFile && evidenceHash) {
-        claimsMap.evidence_name = evidenceFile.name;
-        claimsMap.evidence_size = String(evidenceFile.size);
-        claimsMap.evidence_sha256 = evidenceHash;
-      }
-
-      // Reuse existing contract flow: issue a self-attested credential carrying
-      // the claim payload and evidence hash. This avoids guessing contract methods
-      // that may not exist in the deployed IdentityManager.
-      const claimsHashHex = evidenceHash
-        ? evidenceHash.padEnd(64, "0").slice(0, 64)
-        : "0000000000000000000000000000000000000000000000000000000000000000";
-      const sigHex = "0".repeat(128);
-
+      const args = buildArgs();
+      if (!args) throw new Error("Claim is incomplete.");
+      await refreshPriceBeforeSubmit();
       const { returnValue } = await invokeContract({
-        contractId: networkConfig.credentialManagerId,
+        contractId: getNetworkConfig().credentialManagerId,
         method: "issue_credential",
-        args: [
-          nativeToScVal(wallet.publicKey, { type: "address" }),
-          nativeToScVal(wallet.publicKey, { type: "address" }),
-          nativeToScVal(claimType, { type: "symbol" }),
-          nativeToScVal(claimsMap, { type: "map" }),
-          nativeToScVal(Uint8Array.from(claimsHashHex.match(/.{2}/g)!.map((b) => parseInt(b, 16))), { type: "bytes" }),
-          nativeToScVal(Uint8Array.from(sigHex.match(/.{2}/g)!.map((b) => parseInt(b, 16))), { type: "bytes" }),
-          nativeToScVal(BigInt(0), { type: "u64" }),
-        ],
+        args,
       });
 
       const raw = scValToNative(returnValue as any) as Uint8Array;
@@ -120,7 +154,8 @@ export default function ClaimSubmissionForm({ onSubmitted }: ClaimSubmissionForm
     <div className="card" style={{ marginTop: "1rem" }}>
       <h2 style={{ marginTop: 0 }}>Submit Claim</h2>
       <p style={{ color: "var(--text-muted)", marginTop: 0 }}>
-        Submit a new claim with a type, value, and optional evidence file. Evidence is hashed locally and the hash is included in the claim payload.
+        Submit a new claim with a type, value, and optional evidence file. Evidence is hashed
+        locally and the hash is included in the claim payload.
       </p>
       <form onSubmit={handleSubmit}>
         <div className="field">
@@ -154,13 +189,36 @@ export default function ClaimSubmissionForm({ onSubmitted }: ClaimSubmissionForm
         </div>
 
         <div className="field">
-          <label htmlFor="claim-evidence">Evidence upload (optional)</label>
-          <input
-            id="claim-evidence"
-            type="file"
-            onChange={(e) => void onEvidenceChange(e.target.files?.[0] ?? null)}
-            disabled={submitting}
-          />
+          <div
+            style={{ padding: 16, border: "2px dashed currentColor" }}
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault();
+              void onEvidenceChange(e.dataTransfer.files[0] ?? null);
+            }}
+          >
+            <label htmlFor="claim-evidence">Drop evidence or choose a file (optional)</label>
+            {progress !== null && <progress max={100} value={progress} />}
+            {cid && evidenceFile && <output>IPFS CID {cid}</output>}
+            <input
+              id="claim-evidence"
+              type="file"
+              onChange={(e) => {
+                void onEvidenceChange(e.target.files?.[0] ?? null);
+                e.target.value = "";
+              }}
+              disabled={submitting}
+            />
+          </div>
+          {evidenceFile && (
+            <button
+              type="button"
+              disabled={submitting || progress !== null}
+              onClick={() => void onEvidenceChange(null)}
+            >
+              Remove file
+            </button>
+          )}
           {evidenceFile && (
             <p style={{ margin: "0.5rem 0 0", fontSize: "0.8rem", color: "var(--text-muted)" }}>
               {evidenceFile.name} ({Math.ceil(evidenceFile.size / 1024)} KB)
@@ -174,6 +232,8 @@ export default function ClaimSubmissionForm({ onSubmitted }: ClaimSubmissionForm
             {error}
           </div>
         )}
+
+        <FeeEstimator estimate={estimate} status={feeStatus} xlmUsd={xlmUsd} />
 
         <button type="submit" className="btn-primary" disabled={!canSubmit}>
           {submitting ? "Submitting..." : "Submit Claim"}

@@ -8,7 +8,25 @@ import { AccountLinksError, AccountLinksService } from "../src/account-links.js"
 
 const SESSION_SECRET = "test-account-link-secret-which-is-at-least-32-bytes";
 
-async function makeFixture({ now = () => Date.now(), fetchImpl, emailTransport } = {}) {
+/** Fake GitHub attestation service (#1548). Records calls; `failIssue`/`failRevoke` make it throw. */
+function fakeAttestations({ failIssue = false, failRevoke = false } = {}) {
+  const calls = { issued: [], revoked: [] };
+  return {
+    calls,
+    async issue(subject, login) {
+      if (failIssue) throw new Error("chain down");
+      calls.issued.push({ subject, login });
+      return `att-${calls.issued.length}`;
+    },
+    async revoke(id) {
+      if (failRevoke) throw new Error("chain down");
+      calls.revoked.push(id);
+      return true;
+    },
+  };
+}
+
+async function makeFixture({ now = () => Date.now(), fetchImpl, emailTransport, githubAttestations = fakeAttestations() } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soroban-account-links-"));
   const filePath = path.join(dir, "links.json");
   const sent = [];
@@ -29,8 +47,9 @@ async function makeFixture({ now = () => Date.now(), fetchImpl, emailTransport }
     emailTransport: mailer,
     fetchImpl: fetchImpl ?? (async () => ({ ok: true, json: async () => ({ access_token: "test-access-token" }) })),
     now,
+    githubAttestations,
   });
-  return { service, filePath, dir, sent, cleanup: () => fs.rm(dir, { recursive: true, force: true }) };
+  return { service, filePath, dir, sent, githubAttestations, cleanup: () => fs.rm(dir, { recursive: true, force: true }) };
 }
 
 async function signedChallenge(service, keypair) {
@@ -171,3 +190,88 @@ test("invalid wallet address is rejected before a challenge can be issued", asyn
   t.after(fixture.cleanup);
   await expectAccountLinksError(fixture.service.issueChallenge("not-a-stellar-key"), 400, "INVALID_WALLET_ADDRESS");
 });
+
+async function linkGithub(fixture, owner, id = 7319, login = "octocat") {
+  const { authorizationUrl } = await fixture.service.beginGithubLink(owner.publicKey());
+  const state = new URL(authorizationUrl).searchParams.get("state");
+  return fixture.service.completeGithubCallback({ code: `code-${id}`, state });
+}
+
+const githubProfileFetch = (id, login) => async (url) => {
+  if (String(url).includes("access_token")) return { ok: true, json: async () => ({ access_token: "t" }) };
+  return { ok: true, json: async () => ({ id, login, avatar_url: null }) };
+};
+
+test("GitHub link records a social.github attestation on chain and stores its id (#1548)", async (t) => {
+  const fixture = await makeFixture({ fetchImpl: githubProfileFetch(101, "alice") });
+  t.after(fixture.cleanup);
+  const owner = Keypair.random();
+  await linkGithub(fixture, owner);
+
+  assert.deepEqual(fixture.githubAttestations.calls.issued, [{ subject: owner.publicKey(), login: "alice" }]);
+  const stored = JSON.stringify(JSON.parse(await fs.readFile(fixture.filePath, "utf8")));
+  assert.ok(stored.includes('"attestationId":"att-1"'));
+});
+
+test("GitHub link is refused when no attestation service is configured, and nothing is stored (#1548)", async (t) => {
+  const fixture = await makeFixture({ fetchImpl: githubProfileFetch(102, "bob"), githubAttestations: null });
+  t.after(fixture.cleanup);
+  const owner = Keypair.random();
+  await expectAccountLinksError(linkGithub(fixture, owner), 503, "GITHUB_ATTESTATION_UNAVAILABLE");
+  assert.equal((await fixture.service.getLinks(owner.publicKey())).github, null);
+});
+
+test("GitHub link fails closed when the on-chain write fails (#1548)", async (t) => {
+  const fixture = await makeFixture({ fetchImpl: githubProfileFetch(103, "carol"), githubAttestations: fakeAttestations({ failIssue: true }) });
+  t.after(fixture.cleanup);
+  const owner = Keypair.random();
+  await expectAccountLinksError(linkGithub(fixture, owner), 502, "GITHUB_ATTESTATION_FAILED");
+  assert.equal((await fixture.service.getLinks(owner.publicKey())).github, null);
+});
+
+test("unlinking GitHub revokes the attestation first and clears the link (#1548)", async (t) => {
+  const fixture = await makeFixture({ fetchImpl: githubProfileFetch(104, "dave") });
+  t.after(fixture.cleanup);
+  const owner = Keypair.random();
+  await linkGithub(fixture, owner);
+  await fixture.service.unlink(owner.publicKey(), "github");
+
+  assert.deepEqual(fixture.githubAttestations.calls.revoked, ["att-1"]);
+  assert.equal((await fixture.service.getLinks(owner.publicKey())).github, null);
+});
+
+test("a failed on-chain revoke keeps the GitHub link so unlinking can be retried (#1548)", async (t) => {
+  const fixture = await makeFixture({ fetchImpl: githubProfileFetch(105, "erin") });
+  t.after(fixture.cleanup);
+  const owner = Keypair.random();
+  await linkGithub(fixture, owner);
+  fixture.service.githubAttestations = fakeAttestations({ failRevoke: true });
+
+  await expectAccountLinksError(fixture.service.unlink(owner.publicKey(), "github"), 502, "GITHUB_ATTESTATION_REVOKE_FAILED");
+  assert.equal((await fixture.service.getLinks(owner.publicKey())).github.login, "erin");
+});
+
+test("a link that loses a race to another wallet revokes its attestation (#1548)", async (t) => {
+  let calls = 0;
+  const fixture = await makeFixture({
+    fetchImpl: async (url) => {
+      if (String(url).includes("access_token")) return { ok: true, json: async () => ({ access_token: "t" }) };
+      return { ok: true, json: async () => ({ id: 106, login: "frank", avatar_url: null }) };
+    },
+  });
+  t.after(fixture.cleanup);
+  const original = fixture.githubAttestations.issue;
+  fixture.githubAttestations.issue = async (subject, login) => {
+    calls += 1;
+    const id = await original(subject, login);
+    // Another wallet links the same GitHub ID while this attestation is being written.
+    const other = Keypair.random();
+    fixture.service.data.accounts[other.publicKey()] = { github: { id: "106", login: "frank" } };
+    return id;
+  };
+  const owner = Keypair.random();
+  await expectAccountLinksError(linkGithub(fixture, owner), 409, "GITHUB_ACCOUNT_ALREADY_LINKED");
+  assert.equal(calls, 1);
+  assert.deepEqual(fixture.githubAttestations.calls.revoked, ["att-1"]);
+});
+

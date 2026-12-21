@@ -1,7 +1,8 @@
-import './environment.js';
+import { shutdownTelemetry } from './tracing/bootstrap.js';
 import http from 'node:http';
 import { loadConfig, validateConfig, logDefaultValues } from './config.js';
 import { createApp } from './app.js';
+import { createGithubAttestationService } from './github-attestation.js';
 import { ensureDataDir } from './storage.js';
 import { ExpiryNotificationJob } from './expiry.js';
 import { MetricsAggregator, MetricsService } from './metrics.js';
@@ -206,6 +207,20 @@ if (config.databaseUrl) {
   dbPool = new pg.Pool({ connectionString: config.databaseUrl, max: config.dbPoolMaxSize ?? 10 });
 }
 
+if (config.indexerEnabled && dbPool) {
+  try {
+    horizonIndexer = new HorizonIndexer({
+      db: dbPool,
+      horizonUrl: config.indexerHorizonUrl,
+      contractIds: config.indexerContractIds,
+      pollIntervalMs: config.indexerPollIntervalMs,
+      logger,
+    });
+  } catch (error) {
+    logger.error({ error: error.message }, 'Failed to initialize Horizon indexer');
+  }
+}
+
 const server = http.createServer(
   createApp({
     nonceStore: config.requestSigningEnabled ? {
@@ -218,6 +233,9 @@ const server = http.createServer(
     } : undefined,
     config,
     soroban,
+    githubAttestations: config.githubAttestationIssuer
+      ? createGithubAttestationService({ soroban, issuer: config.githubAttestationIssuer })
+      : null,
     dbClient: dbPool,
     metrics,
     metricsAggregator,
@@ -378,6 +396,8 @@ function shutdown(signal) {
         logger.info('Closing access log sink');
         await accessLogSink.close();
       }
+
+      await shutdownTelemetry();
 
       logger.info('Shutdown complete');
       process.exit(0);

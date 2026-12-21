@@ -158,6 +158,7 @@ import { cursorPage, offsetMeta, offsetPage, pageNumberMeta } from "./routes/pag
 import { handleEventsRequest } from "./sse.js";
 import { handleLongPollRequest } from "./long-poll.js";
 import { logger } from "./logger.js";
+import { handleGdprDeletion } from "./gdpr-deletion.js";
 import { AnalyticsService, detectCountry } from "./analytics.js";
 import { createRateLimiter } from "./middleware/ratelimit.js";
 import { createIdempotencyMiddleware } from "./middleware/idempotency.js";
@@ -195,6 +196,7 @@ import { createIdentityRouter } from "./routes/identity.js";
 import { verifyJwt } from "./jwt-auth.js";
 import { createIpfsStorage } from "./ipfs-storage.js";
 import { AccountLinksError, AccountLinksService } from "./account-links.js";
+import { ContractMetadataService, UpgradeDecisionLog } from "./contract-metadata.js";
 const SERVER_VERSION = "0.1.0";
 const MIN_SDK_VERSION = "0.1.0";
 const SERVER_FEATURES = [
@@ -287,6 +289,7 @@ export function createApp({
   replayNonceStore = null,
   vcSerializer = createVcSerializer(config, { logger }),
   emailTransport = new EmailTransport(config),
+  githubAttestations = null,
   quotaTracker = null,
   deprecationRegistry = null,
   ddosProtection = null,
@@ -298,8 +301,10 @@ export function createApp({
   cacheManager = null,
   meteringService = null,
   ipfsStorage = createIpfsStorage(config),
-  accountLinksService = new AccountLinksService(config, { emailTransport }),
+  accountLinksService = new AccountLinksService(config, { emailTransport, githubAttestations }),
   delegationVerifier = null,
+  contractMetadataService = null,
+  upgradeDecisionLog = new UpgradeDecisionLog(),
 }) {
   // Expose the key service on config so http-utils.requireAuth can validate
   // issued API keys instead of falling back to the single admin key.
@@ -527,9 +532,6 @@ export function createApp({
     req.cache = cache;
 
     const handler = async () => {
-    // Distributed Tracing with OpenTelemetry (#801)
-    openTelemetryHttpMiddleware()(req, res);
-
     // #1510: embeddable badge requests are served from a dedicated badge
     // subdomain (e.g. `badge.<domain>`) with a permissive CSP so third-party
     // sites can embed the badge in an iframe. Detect them before the main
@@ -689,6 +691,9 @@ export function createApp({
 
     // Identity and attestation REST endpoints (#1273–#1276). Dispatched
     // before the legacy DID routes so /identity/* is owned by the router.
+    // GDPR personal-data deletion (#1560). Off-chain only.
+    if (await handleGdprDeletion(req, res, { pathname, config, db: dbClient, logger })) return;
+
     if (await identityRouter(req, res, { url, pathname, tenantId })) return;
 
     // Session key exchange (#1049). Unauthenticated by design: the key it
@@ -2061,6 +2066,36 @@ export function createApp({
           return sendFormatted(req, res, 200, analytics.getSummary());
         }
 
+        // Contract upgrade diff viewer (#1551): WASM metadata per hash.
+        const wasmMetaMatch = req.method === "GET" && url.pathname.match(/^\/admin\/contracts\/wasm\/([^/]+)\/metadata$/);
+        if (wasmMetaMatch) {
+          if (!await requireAuth(req, res, config, ['admin:read'])) return;
+          contractMetadataService ??= new ContractMetadataService(config);
+          try {
+            return sendFormatted(req, res, 200, await contractMetadataService.getMetadata(decodeURIComponent(wasmMetaMatch[1])));
+          } catch (err) {
+            const status = err.status ?? (/not found/i.test(err.message ?? "") ? 404 : 502);
+            return sendJson(res, status, { error: err.message ?? "failed to load contract metadata" });
+          }
+        }
+
+        if (url.pathname === "/admin/contracts/upgrades") {
+          if (req.method === "GET") {
+            if (!await requireAuth(req, res, config, ['admin:read'])) return;
+            return sendFormatted(req, res, 200, { decisions: upgradeDecisionLog.list() });
+          }
+          if (req.method === "POST") {
+            if (!await requireAuth(req, res, config, ['admin:write'])) return;
+            const body = await readJson(req, config);
+            try {
+              const entry = upgradeDecisionLog.record({ ...body, actor: req.headers["x-actor"] ?? config.adminActor });
+              return sendJson(res, 201, entry);
+            } catch (err) {
+              return sendJson(res, err.status ?? 400, { error: err.message });
+            }
+          }
+        }
+
         if (req.method === "POST" && (pathname === "/credentials" || pathname === "/credentials/issue")) {
           if (!await requireAuth(req, res, config, ['credentials:write'])) return;
           if (validateContentType(req, res)) return;
@@ -3200,7 +3235,15 @@ export function createApp({
         console.log("DEBUG_NOT_FOUND", req.method, pathname);
         return sendError(res, 404, ErrorCodes.NOT_FOUND, "Resource not found.");
     };
-    return dedupe(req, res, () => requestContextStore.run({ requestId, correlationId, tenantId }, handler), config).catch((error) => {
+    return dedupe(
+      req,
+      res,
+      () => requestContextStore.run(
+        { requestId, correlationId, tenantId },
+        () => openTelemetryHttpMiddleware()(req, res, handler),
+      ),
+      config,
+    ).catch((error) => {
         if (error instanceof PayloadEncryptionError) {
           return sendError(res, error.status, error.code, error.message);
         }

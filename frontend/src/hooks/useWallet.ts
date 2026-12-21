@@ -3,6 +3,8 @@ import { useWalletState } from "./useWalletState";
 import { useWalletConnection } from "./useWalletConnection";
 import { useWalletSigning } from "./useWalletSigning";
 import { useFreighterAccountSync } from "./useFreighterAccountSync";
+import { useEffect, useRef } from "react";
+import { trackEvent } from "../services/analytics";
 
 // ── Freighter global types ────────────────────────────────────────────────────
 
@@ -62,6 +64,15 @@ export function useWallet(networkConfig: FrontendNetworkConfig) {
     wcClientRef,
     wcTopicRef,
   });
+
+  // Analytics: record a successful connect (wallet type only — never the address).
+  const wasConnected = useRef(state.connected);
+  useEffect(() => {
+    if (state.connected && !wasConnected.current) {
+      trackEvent("Wallet Connect", { wallet: state.walletType ?? "unknown" });
+    }
+    wasConnected.current = state.connected;
+  }, [state.connected, state.walletType]);
 
   const disconnect = () => _disconnect(state.walletType);
 

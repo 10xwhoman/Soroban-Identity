@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import React, { useEffect, useState } from 'react';
 import type { Credential } from '../../../sdk/src/types';
 import { decryptCredentialData, trackShareEvent } from '../utils/credentialCrypto';
@@ -197,7 +198,7 @@ export const CredentialRecipientVerify: React.FC<CredentialRecipientVerifyProps>
                 fontSize: '0.85rem',
               }}
             >
-              ⚠ Warning: This shared deep link expired at {linkExpiresAt ? new Date(linkExpiresAt).toLocaleString() : 'earlier'}.
+              ⚠ Warning: This shared deep link expired at {linkExpiresAt ? new Date(linkExpiresAt).toLocaleString(formatLocale.language) : 'earlier'}.
             </div>
           )}
 

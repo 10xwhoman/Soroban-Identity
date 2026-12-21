@@ -1,7 +1,13 @@
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
-    contracttype, symbol_short, Address, Bytes, BytesN, Env, Map, String, Symbol, Vec,
+    contractclient, contracttype, symbol_short, Address, Bytes, BytesN, Env, Map, String, Symbol,
+    Vec,
 };
+
+#[contractclient(name = "SchemaRegistryClient")]
+pub trait SchemaRegistryInterface {
+    fn schema_is_active(env: Env, schema_id: BytesN<32>) -> bool;
+}
 
 const ATTESTATION: Symbol = symbol_short!("ATTEST");
 const ATTESTATION_ISSUED: Symbol = symbol_short!("ATISSUE");
@@ -25,6 +31,7 @@ pub const MAX_ATTESTATION_BATCH: u32 = 50;
 #[derive(Clone)]
 pub struct Attestation {
     pub id: BytesN<32>,
+    pub schema_id: BytesN<32>,
     pub subject: Address,
     pub issuer: Address,
     pub claims: Map<String, String>,
@@ -51,6 +58,7 @@ pub struct AttestationInput {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttestationRecord {
     pub id: BytesN<32>,
+    pub schema_id: BytesN<32>,
     pub subject: Address,
     pub issuer: Address,
     pub claims: Map<String, String>,
@@ -167,6 +175,7 @@ pub fn get_record(env: &Env, id: &BytesN<32>) -> Option<AttestationRecord> {
     let revoked_at = u64::from(attestation.revoked_at_ledger);
     Some(AttestationRecord {
         id: attestation.id,
+        schema_id: attestation.schema_id,
         subject: attestation.subject,
         issuer: attestation.issuer,
         claims: attestation.claims,
@@ -381,11 +390,32 @@ pub fn issue_attestation(
     claims: Map<String, String>,
     expires_at_ledger: u32,
 ) -> bool {
+    issue_attestation_with_schema(
+        env,
+        issuer,
+        id,
+        subject,
+        claims,
+        expires_at_ledger,
+        BytesN::from_array(env, &[0u8; 32]),
+    )
+}
+
+pub fn issue_attestation_with_schema(
+    env: &Env,
+    issuer: &Address,
+    id: BytesN<32>,
+    subject: Address,
+    claims: Map<String, String>,
+    expires_at_ledger: u32,
+    schema_id: BytesN<32>,
+) -> bool {
     if get(env, &id).is_some() {
         return false;
     }
     let attestation = Attestation {
         id,
+        schema_id,
         subject,
         issuer: issuer.clone(),
         claims,
@@ -408,6 +438,7 @@ fn publish_issued(env: &Env, attestation: &Attestation, expires_at: u64) {
             attestation.id.clone(),
             attestation.subject.clone(),
             attestation.issuer.clone(),
+            attestation.schema_id.clone(),
             attestation.claims.clone(),
             expires_at,
             attestation.issued_at_ledger,
@@ -474,6 +505,20 @@ pub fn issue_attestations_batch(
     issuer: &Address,
     inputs: &Vec<AttestationInput>,
 ) -> Result<Vec<BytesN<32>>, u32> {
+    issue_attestations_batch_with_schema(
+        env,
+        issuer,
+        inputs,
+        BytesN::from_array(env, &[0u8; 32]),
+    )
+}
+
+pub fn issue_attestations_batch_with_schema(
+    env: &Env,
+    issuer: &Address,
+    inputs: &Vec<AttestationInput>,
+    schema_id: BytesN<32>,
+) -> Result<Vec<BytesN<32>>, u32> {
     issuer.require_auth();
     validate_claim_batch(env, issuer, inputs)?;
     let mut ids = Vec::new(env);
@@ -483,6 +528,7 @@ pub fn issue_attestations_batch(
         claims.set(input.claim_type.clone(), input.value.clone());
         let attestation = Attestation {
             id: id.clone(),
+            schema_id: schema_id.clone(),
             subject: input.subject.clone(),
             issuer: issuer.clone(),
             claims,
@@ -519,6 +565,26 @@ pub fn issue_attestation_for_claim(
     value: &String,
     expiry: u64,
 ) -> Result<BytesN<32>, u32> {
+    issue_attestation_for_claim_with_schema(
+        env,
+        issuer,
+        subject,
+        claim_type,
+        value,
+        expiry,
+        BytesN::from_array(env, &[0u8; 32]),
+    )
+}
+
+pub fn issue_attestation_for_claim_with_schema(
+    env: &Env,
+    issuer: &Address,
+    subject: &Address,
+    claim_type: &String,
+    value: &String,
+    expiry: u64,
+    schema_id: BytesN<32>,
+) -> Result<BytesN<32>, u32> {
     let mut inputs = Vec::new(env);
     inputs.push_back(AttestationInput {
         subject: subject.clone(),
@@ -526,7 +592,8 @@ pub fn issue_attestation_for_claim(
         value: value.clone(),
         expiry,
     });
-    issue_attestations_batch(env, issuer, &inputs).map(|ids| ids.get(0).unwrap())
+    issue_attestations_batch_with_schema(env, issuer, &inputs, schema_id)
+        .map(|ids| ids.get(0).unwrap())
 }
 
 #[cfg(test)]

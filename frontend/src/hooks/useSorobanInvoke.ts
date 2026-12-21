@@ -1,13 +1,8 @@
 import { useCallback } from "react";
-import {
-  BASE_FEE,
-  Contract,
-  SorobanRpc,
-  TransactionBuilder,
-  type xdr,
-} from "@stellar/stellar-sdk";
+import { BASE_FEE, Contract, SorobanRpc, TransactionBuilder, type xdr } from "@stellar/stellar-sdk";
 import { getNetworkConfig } from "../network";
 import { useWalletContext } from "../context/WalletContext";
+import { useXdrPreview } from "../context/XdrPreviewContext";
 
 export interface SorobanInvokeParams {
   contractId: string;
@@ -53,6 +48,7 @@ export function useSorobanInvoke(walletOverride?: SigningWallet) {
   const contextWallet = useWalletContext();
   // IdentityPanel accepts an injected wallet in tests; honour it when given.
   const wallet = walletOverride ?? contextWallet;
+  const requestPreview = useXdrPreview();
 
   return useCallback(
     async ({
@@ -72,9 +68,7 @@ export function useSorobanInvoke(walletOverride?: SigningWallet) {
         ? networkConfig.rpcUrl[0]
         : networkConfig.rpcUrl;
       const server = new SorobanRpc.Server(rpcUrl);
-      const account = await withRetry(() =>
-        server.getAccount(wallet.publicKey as string),
-      );
+      const account = await withRetry(() => server.getAccount(wallet.publicKey as string));
 
       const tx = new TransactionBuilder(account, {
         fee: BASE_FEE,
@@ -84,20 +78,29 @@ export function useSorobanInvoke(walletOverride?: SigningWallet) {
         .setTimeout(timeoutSeconds)
         .build();
 
-      const prepared = await withRetry(() => server.prepareTransaction(tx));
+      const simulation = await withRetry(() => server.simulateTransaction(tx));
+      if ("error" in simulation) throw new Error(simulation.error);
+      if ("restorePreamble" in simulation)
+        throw new Error("Restore archived contract state before submitting");
+      const prepared = SorobanRpc.assembleTransaction(tx, simulation).build();
       const fee = Number.parseInt(prepared.fee, 10);
 
       // Freighter receives the prepared (simulated) XDR together with the
       // active network passphrase; the signed result is what gets submitted.
-      const signedXdr = await wallet.signTransaction(prepared.toXDR());
+      // Show a human-readable breakdown (function, args, fee) and wait for
+      // the user's approval before the wallet is asked to sign (#1457).
+      const preparedXdr = prepared.toXDR();
+      if (requestPreview) {
+        const approved = await requestPreview(preparedXdr, networkConfig.networkPassphrase);
+        if (!approved) throw new Error("Transaction signing was cancelled.");
+      }
+      const signedXdr = await wallet.signTransaction(preparedXdr);
       const signedTx = TransactionBuilder.fromXDR(
         signedXdr,
         networkConfig.networkPassphrase,
       );
 
-      const sent = await withRetry(() =>
-        server.sendTransaction(signedTx as never),
-      );
+      const sent = await withRetry(() => server.sendTransaction(signedTx as never));
       if (sent.status !== "PENDING") {
         throw new Error(`Transaction failed: ${sent.status}`);
       }
@@ -118,6 +121,6 @@ export function useSorobanInvoke(walletOverride?: SigningWallet) {
         returnValue: (txStatus as { returnValue?: unknown }).returnValue,
       };
     },
-    [wallet.connected, wallet.publicKey, wallet.signTransaction],
+    [wallet.connected, wallet.publicKey, wallet.signTransaction, requestPreview],
   );
 }

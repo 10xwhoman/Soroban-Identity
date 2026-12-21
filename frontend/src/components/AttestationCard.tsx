@@ -1,6 +1,7 @@
 import type { Credential } from "../../../sdk/src/types";
 import { formatAddress } from "../utils/formatAddress";
 import { formatTimestamp } from "../utils/formatDate";
+import LedgerCountdown from "./LedgerCountdown";
 
 export type AttestationStatus = "verified" | "expired" | "revoked";
 
@@ -50,6 +51,14 @@ export default function AttestationCard({ credential, onRevoke }: Props) {
         <dd>{credential.credentialType}</dd>
         <dt>Expiry</dt>
         <dd>{expiry === 0 ? "Never" : formatTimestamp(expiry)}</dd>
+        {expiry !== 0 && status === "verified" && (
+          <>
+            <dt>Ledgers left</dt>
+            <dd>
+              <LedgerCountdown credential={credential} />
+            </dd>
+          </>
+        )}
       </dl>
       {onRevoke && status === "verified" && (
         <button className="btn-danger" onClick={() => onRevoke(credential)}>
