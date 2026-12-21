@@ -63,9 +63,10 @@ spec:
         nginx:
           stableIngress: soroban-identity
       steps:
+        # #1563: 10% canary for at least 15 minutes (CANARY_DURATION_MINUTES >= 15).
         - setWeight: 10
         - pause:
-            duration: ${CANARY_DURATION_HOURS}h
+            duration: ${CANARY_DURATION_MINUTES}m
         - analysis:
             templates:
               - templateName: soroban-identity-canary-health
@@ -79,7 +80,17 @@ spec:
             templates:
               - templateName: soroban-identity-canary-health
         - setWeight: 100
+      # Background analysis runs for the whole canary from step 1, so a
+      # breach of the 1% 5xx threshold aborts (and rolls back) mid-pause
+      # instead of waiting for the next step. 30 s interval with
+      # failureLimit 0 aborts within ~1 minute (< 2 minute SLO).
       analysis:
+        templates:
+          - templateName: soroban-identity-canary-error-rate
+        startingStep: 1
+        args:
+          - name: service-name
+            value: soroban-identity-canary
         successfulRunHistoryLimit: 3
         unsuccessfulRunHistoryLimit: 5
 ---
@@ -153,7 +164,7 @@ spec:
       interval: 1m
       count: 5
       failureLimit: 1
-      successCondition: result[0] < 0.02
+      successCondition: result[0] < 0.01
       provider:
         prometheus:
           address: http://prometheus.monitoring.svc.cluster.local:9090
@@ -171,3 +182,24 @@ spec:
           address: http://prometheus.monitoring.svc.cluster.local:9090
           query: |
             histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{service="{{args.service-name}}"}[5m])) by (le))
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: soroban-identity-canary-error-rate
+spec:
+  args:
+    - name: service-name
+      value: soroban-identity-canary
+  metrics:
+    - name: error-rate-1pct
+      interval: 30s
+      failureLimit: 0
+      successCondition: result[0] <= 0.01
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring.svc.cluster.local:9090
+          query: |
+            sum(rate(http_requests_total{service="{{args.service-name}}",status=~"5.."}[1m]))
+            /
+            clamp_min(sum(rate(http_requests_total{service="{{args.service-name}}"}[1m])), 1)
