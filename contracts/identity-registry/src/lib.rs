@@ -10,7 +10,6 @@ use soroban_sdk::xdr::ToXdr;
 pub mod recovery;
 pub mod did_resolver;
 
-pub use did_resolver::{DidMethod, ResolvedDid};
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -92,9 +91,13 @@ pub enum ContractError {
     InvalidCid = 42,
     /// Issue #1561: `set_service_endpoint` would exceed [`MAX_SERVICES`] endpoints.
     TooManyServices = 43,
+    /// Not enough guardian approvals to complete a signer rotation.
     InsufficientGuardianApprovals = 44,
+    /// Caller is not authorized to propose or approve a signer rotation.
     SignerRotationNotAuthorized = 45,
+    /// No signer rotation is pending for this controller.
     NoPendingSignerRotation = 46,
+    /// The signer rotation timelock has not yet elapsed.
     SignerRotationTimelockActive = 47,
     /// Issue #1558: the DID is frozen by the contract owner pending investigation.
     Frozen = 48,

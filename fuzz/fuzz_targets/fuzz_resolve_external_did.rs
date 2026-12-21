@@ -14,14 +14,12 @@ use soroban_sdk::{
 #[derive(Arbitrary, Debug)]
 struct ResolveInput {
     chain_selector: u8,
-    method_selector: u8,
     did: Vec<u8>,
     document: Vec<u8>,
     siblings: Vec<[u8; 32]>,
     on_left: Vec<bool>,
     publish_matching_root: bool,
     fallback_selector: u8,
-    register_custom_resolver: bool,
     cache_first: bool,
 }
 
@@ -62,11 +60,6 @@ libfuzzer_sys::fuzz_target!(|input: ResolveInput| {
         String::from_str(&env, "Polygon")
     };
     let _ = client.try_set_chain(&admin, &chain_id, &name, &true);
-
-    let method = method_name(&env, input.method_selector);
-    // The bridge no longer exposes method/resolver registration; keep the
-    // selectors consumed so existing corpora stay meaningful.
-    let _ = (&method, &resolver, input.register_custom_resolver);
 
     let did = ascii(&env, &input.did);
     let document = Bytes::from_slice(&env, &input.document[..input.document.len().min(128)]);
