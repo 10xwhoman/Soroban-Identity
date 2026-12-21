@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   LineChart,
@@ -470,13 +471,13 @@ const NetworkStatistics: React.FC<NetworkStatisticsProps> = ({
         <div className="network-statistics__stat">
           <span className="network-statistics__stat-label">Total DIDs</span>
           <span className="network-statistics__stat-value">
-            {totalDids.toLocaleString()}
+            {totalDids.toLocaleString(formatLocale.language)}
           </span>
         </div>
         <div className="network-statistics__stat">
           <span className="network-statistics__stat-label">Total Credentials</span>
           <span className="network-statistics__stat-value">
-            {totalCredentials.toLocaleString()}
+            {totalCredentials.toLocaleString(formatLocale.language)}
           </span>
         </div>
         <div className="network-statistics__stat">

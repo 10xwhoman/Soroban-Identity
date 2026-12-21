@@ -208,7 +208,6 @@ pub enum DidEvent {
 ///
 /// These carry the DID identifier, its owner and the metadata hash so that
 /// indexers and subscribers can reconstruct the DID document state.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum DidIdentityEvent {
     /// A new DID was created and its initial metadata hash stored.
@@ -218,7 +217,6 @@ pub enum DidIdentityEvent {
 }
 
 /// Attestation events emitted by the identity contract.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum AttestationEvent {
     /// A trusted issuer issued an attestation for a DID.
@@ -249,7 +247,6 @@ pub enum EscrowEvent {
 }
 
 /// Oracle-related events emitted by oracle integration contracts.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum OracleEvent {
     /// An off-chain data request was submitted to an oracle.
@@ -261,7 +258,6 @@ pub enum OracleEvent {
 }
 
 /// Credential template events emitted by template registry contracts.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum TemplateEvent {
     /// A new credential template was registered.
@@ -273,7 +269,6 @@ pub enum TemplateEvent {
 }
 
 /// Threshold signature events emitted by multi-signature contracts.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum ThresholdEvent {
     /// The signer set or weights were updated.
@@ -283,7 +278,6 @@ pub enum ThresholdEvent {
 }
 
 /// DID resolver events emitted by the decentralized identifier resolver.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum DidResolverEvent {
     /// A new DID method was registered with the resolver.
@@ -293,7 +287,6 @@ pub enum DidResolverEvent {
 }
 
 /// DID resolver events emitted by the DID resolver contract.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum DidResolutionEvent {
     /// A DID was resolved to a document hash.
@@ -305,7 +298,6 @@ pub enum DidResolutionEvent {
 }
 
 /// Credential revocation events emitted by the revocation list contract.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum RevocationEvent {
     /// A batch of credentials was revoked.
@@ -317,7 +309,6 @@ pub enum RevocationEvent {
 }
 
 /// Staking events emitted by the reputation staking contract.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum StakingEvent {
     /// A holder deposited stake.
@@ -333,7 +324,6 @@ pub enum StakingEvent {
 }
 
 /// Verifiable presentation events emitted by the presentation contract.
-#[contracttype]
 #[derive(Clone, Debug)]
 pub enum PresentationEvent {
     /// A verifiable presentation was created.
@@ -588,13 +578,13 @@ impl EventEmitter {
                     DidIdentityEvent::Created(_, _, _, _, _) => symbol_short!("did_crt"),
                     DidIdentityEvent::Updated(_, _, _, _, _) => symbol_short!("did_upd"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Attestation(att_event) => {
                 let topic = match att_event {
                     AttestationEvent::Issued(_, _, _, _, _, _, _) => symbol_short!("att_iss"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Reputation(rep_event) => {
                 let topic = match rep_event {
@@ -618,7 +608,7 @@ impl EventEmitter {
                     OracleEvent::Responded(_, _, _, _, _, _) => symbol_short!("orc_resp"),
                     OracleEvent::FallbackUsed(_, _, _, _, _) => symbol_short!("orc_fb"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Template(template_event) => {
                 let topic = match template_event {
@@ -626,21 +616,21 @@ impl EventEmitter {
                     TemplateEvent::VersionPublished(_, _, _, _, _) => symbol_short!("tpl_ver"),
                     TemplateEvent::Purchased(_, _, _, _, _) => symbol_short!("tpl_buy"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Threshold(threshold_event) => {
                 let topic = match threshold_event {
                     ThresholdEvent::SignerSetUpdated(_, _, _, _) => symbol_short!("thr_set"),
                     ThresholdEvent::Signed(_, _, _, _, _) => symbol_short!("thr_sign"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::DidResolver(resolver_event) => {
                 let topic = match resolver_event {
                     DidResolverEvent::MethodRegistered(_, _, _, _) => symbol_short!("did_mreg"),
                     DidResolverEvent::Resolved(_, _, _, _) => symbol_short!("did_res"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::DidResolution(resolver_event) => {
                 let topic = match resolver_event {
@@ -648,7 +638,7 @@ impl EventEmitter {
                     DidResolutionEvent::ResolutionCached(_, _, _, _, _) => symbol_short!("did_cache"),
                     DidResolutionEvent::PluginRegistered(_, _, _, _) => symbol_short!("did_plug"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Revocation(rev_event) => {
                 let topic = match rev_event {
@@ -656,7 +646,7 @@ impl EventEmitter {
                     RevocationEvent::Reversed(_, _, _, _) => symbol_short!("rev_rev"),
                     RevocationEvent::ProofGenerated(_, _, _, _) => symbol_short!("rev_proof"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Staking(stake_event) => {
                 let topic = match stake_event {
@@ -666,7 +656,7 @@ impl EventEmitter {
                     StakingEvent::RewardsDistributed(_, _, _, _) => symbol_short!("stk_rew"),
                     StakingEvent::DelegationCreated(_, _, _, _, _) => symbol_short!("stk_del"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Presentation(pres_event) => {
                 let topic = match pres_event {
@@ -674,7 +664,7 @@ impl EventEmitter {
                     PresentationEvent::Verified(_, _, _, _) => symbol_short!("pres_vrf"),
                     PresentationEvent::TemplateRegistered(_, _, _, _) => symbol_short!("pres_tpl"),
                 };
-                env.events().publish((topic, emitter, timestamp), payload);
+                env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Custom(msg) => {
                 env.events()

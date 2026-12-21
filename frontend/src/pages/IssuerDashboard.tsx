@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import React, { useState, useMemo, useRef, useCallback } from "react";
 import {
   ResponsiveContainer,
@@ -90,7 +91,7 @@ export const IssuerDashboard: React.FC<IssuerAnalyticsProps> = ({
   const handleEvent = useCallback((type: string, data: any) => {
     setRealtimeEventsCount((prev) => prev + 1);
     const eventName = data?.topic?.[0] || type || "ContractEvent";
-    setLastEvent(`${eventName} received at ${new Date().toLocaleTimeString()}`);
+    setLastEvent(`${eventName} received at ${new Date().toLocaleTimeString(formatLocale.language)}`);
   }, []);
 
   useContractEvents({
@@ -138,7 +139,7 @@ export const IssuerDashboard: React.FC<IssuerAnalyticsProps> = ({
           ? `${d.getUTCMonth() + 1}/${d.getUTCDate()}`
           : granularity === "weekly"
           ? `Wk ${d.getUTCDate()}/${d.getUTCMonth() + 1}`
-          : `${d.toLocaleString("default", { month: "short", timeZone: "UTC" })} ${d.getUTCFullYear()}`;
+          : `${d.toLocaleString(formatLocale.language, { month: "short", timeZone: "UTC" })} ${d.getUTCFullYear()}`;
 
       const issued = Math.floor(20 + Math.sin(i * 1.5) * 15 + i * 2);
       const revoked = Math.floor(1 + (i % 3));
@@ -410,8 +411,8 @@ export const IssuerDashboard: React.FC<IssuerAnalyticsProps> = ({
             }}
           >
             {[
-              { label: "Total Issued", value: metrics.totalIssued.toLocaleString(), color: "#0f172a" },
-              { label: "Active", value: metrics.activeCredentials.toLocaleString(), color: "#2563eb" },
+              { label: "Total Issued", value: metrics.totalIssued.toLocaleString(formatLocale.language), color: "#0f172a" },
+              { label: "Active", value: metrics.activeCredentials.toLocaleString(formatLocale.language), color: "#2563eb" },
               { label: "Revocation Rate", value: metrics.revocationRate, color: "#ef4444" },
               { label: "Reputation", value: `${metrics.reputationScore} / 100`, color: "#059669" },
             ].map((m) => (
@@ -643,7 +644,7 @@ export const IssuerDashboard: React.FC<IssuerAnalyticsProps> = ({
             Total Issued
           </div>
           <div style={{ fontSize: "1.875rem", fontWeight: 700, marginTop: "0.5rem" }}>
-            {metrics.totalIssued.toLocaleString()}
+            {metrics.totalIssued.toLocaleString(formatLocale.language)}
           </div>
           <div style={{ color: "#10b981", fontSize: "0.8rem", marginTop: "0.25rem" }}>
             ↑ Continuous on-chain issuance
@@ -662,7 +663,7 @@ export const IssuerDashboard: React.FC<IssuerAnalyticsProps> = ({
             Active Credentials
           </div>
           <div style={{ fontSize: "1.875rem", fontWeight: 700, marginTop: "0.5rem", color: "#2563eb" }}>
-            {metrics.activeCredentials.toLocaleString()}
+            {metrics.activeCredentials.toLocaleString(formatLocale.language)}
           </div>
           <div style={{ color: "var(--text-muted, #64748b)", fontSize: "0.8rem", marginTop: "0.25rem" }}>
             Valid & unrevoked

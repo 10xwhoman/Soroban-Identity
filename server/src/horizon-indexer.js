@@ -1,4 +1,5 @@
 import { Horizon, xdr, scValToNative } from '@stellar/stellar-sdk';
+import { SpanStatusCode, trace } from '@opentelemetry/api';
 import {
   MAX_EVENT_ATTEMPTS,
   deadLetterPublisherFromEnv,
@@ -22,6 +23,23 @@ const DEFAULT_POLL_INTERVAL_MS = 5000;
 const DEFAULT_PAGE_LIMIT = 200;
 const DEFAULT_BACKOFF_BASE_MS = 1000;
 const DEFAULT_BACKOFF_MAX_MS = 60000;
+const tracer = trace.getTracer('soroban-identity-indexer');
+
+async function inIndexerSpan(name, attributes, operation) {
+  return tracer.startActiveSpan(name, { attributes }, async (span) => {
+    try {
+      const result = await operation(span);
+      span.setStatus({ code: SpanStatusCode.OK });
+      return result;
+    } catch (error) {
+      span.recordException(error);
+      span.setStatus({ code: SpanStatusCode.ERROR, message: error?.message ?? String(error) });
+      throw error;
+    } finally {
+      span.end();
+    }
+  });
+}
 
 /** Schema version emitted by the current contract build. */
 const CURRENT_SCHEMA_VERSION = 1;
@@ -624,25 +642,29 @@ class HorizonIndexer {
    * @returns {Promise<{events: object[], nextCursor: string|null}>}
    */
   async fetchPage(contractId, cursor) {
-    const builder = this.server.contractEvents()
-      .forContract(contractId)
-      .limit(this.pageLimit)
-      .order('asc');
+    return inIndexerSpan(
+      'indexer.horizon.fetch_page',
+      { 'indexer.contract_id': contractId, 'indexer.page.limit': this.pageLimit },
+      async (span) => {
+        const builder = this.server.contractEvents()
+          .forContract(contractId)
+          .limit(this.pageLimit)
+          .order('asc');
 
-    if (cursor) {
-      builder.cursor(cursor);
-    }
+        if (cursor) builder.cursor(cursor);
 
-    const response = await builder.call();
-    const records = (response && response.records) || [];
-    const nextCursor =
-      records.length > 0
-        ? records[records.length - 1].pagingToken ||
-          records[records.length - 1].paging_token ||
-          cursor
-        : cursor;
-
-    return { events: records, nextCursor };
+        const response = await builder.call();
+        const records = (response && response.records) || [];
+        const nextCursor =
+          records.length > 0
+            ? records[records.length - 1].pagingToken ||
+              records[records.length - 1].paging_token ||
+              cursor
+            : cursor;
+        span.setAttribute('indexer.page.event_count', records.length);
+        return { events: records, nextCursor };
+      },
+    );
   }
 
   /**
@@ -704,15 +726,20 @@ class HorizonIndexer {
    * @returns {Promise<void>}
    */
   async pollOnce() {
-    if (!this.contractIds.length) {
-      this.logger.warn('[horizon-indexer] No contract IDs configured; skipping poll.');
-      return;
-    }
-
-    for (const contractId of this.contractIds) {
-      if (this.stopping) break;
-      await this.pollContract(contractId);
-    }
+    return inIndexerSpan(
+      'indexer.poll_once',
+      { 'indexer.contract.count': this.contractIds.length },
+      async () => {
+        if (!this.contractIds.length) {
+          this.logger.warn('[horizon-indexer] No contract IDs configured; skipping poll.');
+          return;
+        }
+        for (const contractId of this.contractIds) {
+          if (this.stopping) break;
+          await this.pollContract(contractId);
+        }
+      },
+    );
   }
 
   /**
@@ -740,7 +767,7 @@ class HorizonIndexer {
     if (!this.running || this.stopping) return;
 
     try {
-      await this.pollOnce();
+      await inIndexerSpan('indexer.poll_cycle', {}, () => this.pollOnce());
       this.currentBackoffMs = this.backoffBaseMs;
       this.scheduleNext(this.pollIntervalMs);
     } catch (err) {

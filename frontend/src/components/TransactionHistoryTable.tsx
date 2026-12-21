@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import React, { useMemo, useState } from "react";
 import type { StreamedContractEvent } from "../hooks/useContractEvents";
 
@@ -19,7 +20,7 @@ function formatFee(transaction: StreamedContractEvent): string {
 
 function formatDate(value: string): string {
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString(formatLocale.language);
 }
 
 export default function TransactionHistoryTable({ transactions }: TransactionHistoryTableProps) {

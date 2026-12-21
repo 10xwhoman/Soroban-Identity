@@ -30,7 +30,7 @@ The application’s two tab panels are route-like surfaces. `IdentityPanel` and 
 
 ## Canary process
 
-The server canary resources use Argo Rollouts with stable and canary Services behind the NGINX ingress. The first step sends 10% of traffic to the canary and pauses for the configured `CANARY_DURATION_HOURS` value, constrained by the dispatch workflow to 1–4 hours. During the pause, the analysis template validates `/health`, limits canary 5xx error rate to 2%, and checks p95 latency. Prometheus and Grafana provide the operational view in `infra/monitoring/grafana/soroban-identity-canary.json`.
+The server canary resources use Argo Rollouts with stable and canary Services behind the NGINX ingress. The first step sends 10% of traffic to the canary and pauses for the configured `CANARY_DURATION_MINUTES` value (minimum 15 minutes). A background analysis rolls back automatically when the canary 5xx rate exceeds 1%; the step analysis validates `/health`, limits canary 5xx error rate to 1%, and checks p95 latency. Prometheus and Grafana provide the operational view in `infra/monitoring/grafana/soroban-identity-canary.json`.
 
 The GitHub Actions canary workflow performs a public health probe, polls the configured metrics endpoint once per minute, and promotes only after the observation window passes. A health failure, error-rate breach, or rollout command failure runs `kubectl argo rollouts abort` and `undo`, returning traffic to the previous stable revision. The workflow reads kubeconfig from Vault and should be protected by a production environment with required reviewers.
 

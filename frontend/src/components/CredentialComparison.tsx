@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import React, { useState, useEffect, useMemo, useCallback } from "react";
 import type { Credential } from "../../../sdk/src/types";
 import { ReputationClient } from "../../../sdk/src/reputation";
@@ -359,7 +360,7 @@ export const CredentialComparison: React.FC<CredentialComparisonProps> = ({
 
     return {
       title: "Credential Comparison Report",
-      subtitle: `Generated on ${new Date().toLocaleString()} • Comparing ${visibleCredentials.length} credentials`,
+      subtitle: `Generated on ${new Date().toLocaleString(formatLocale.language)} • Comparing ${visibleCredentials.length} credentials`,
       columns: visibleCredentials.map((c, i) => `Credential #${i + 1} (${c.id.slice(0, 8)}...)`),
       rows,
       credentials: visibleCredentials,
