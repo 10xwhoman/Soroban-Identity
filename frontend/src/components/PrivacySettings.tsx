@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   loadPrivacySettings,
@@ -553,7 +554,7 @@ const PrivacySettings: React.FC<PrivacySettingsProps> = ({
           <ol className="privacy-settings__audit-list">
             {auditLog.map((entry) => (
               <li key={entry.id ?? `${entry.timestamp}-${entry.type}`}>
-                <time dateTime={entry.timestamp}>{new Date(entry.timestamp).toLocaleString()}</time>
+                <time dateTime={entry.timestamp}>{new Date(entry.timestamp).toLocaleString(formatLocale.language)}</time>
                 {' — '}
                 <span>{entry.detail}</span>
               </li>

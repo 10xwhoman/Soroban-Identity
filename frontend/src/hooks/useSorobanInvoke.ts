@@ -1,11 +1,5 @@
 import { useCallback } from "react";
-import {
-  BASE_FEE,
-  Contract,
-  SorobanRpc,
-  TransactionBuilder,
-  type xdr,
-} from "@stellar/stellar-sdk";
+import { BASE_FEE, Contract, SorobanRpc, TransactionBuilder, type xdr } from "@stellar/stellar-sdk";
 import { getNetworkConfig } from "../network";
 import { useWalletContext } from "../context/WalletContext";
 import { useXdrPreview } from "../context/XdrPreviewContext";
@@ -74,9 +68,7 @@ export function useSorobanInvoke(walletOverride?: SigningWallet) {
         ? networkConfig.rpcUrl[0]
         : networkConfig.rpcUrl;
       const server = new SorobanRpc.Server(rpcUrl);
-      const account = await withRetry(() =>
-        server.getAccount(wallet.publicKey as string),
-      );
+      const account = await withRetry(() => server.getAccount(wallet.publicKey as string));
 
       const tx = new TransactionBuilder(account, {
         fee: BASE_FEE,
@@ -86,7 +78,11 @@ export function useSorobanInvoke(walletOverride?: SigningWallet) {
         .setTimeout(timeoutSeconds)
         .build();
 
-      const prepared = await withRetry(() => server.prepareTransaction(tx));
+      const simulation = await withRetry(() => server.simulateTransaction(tx));
+      if ("error" in simulation) throw new Error(simulation.error);
+      if ("restorePreamble" in simulation)
+        throw new Error("Restore archived contract state before submitting");
+      const prepared = SorobanRpc.assembleTransaction(tx, simulation).build();
       const fee = Number.parseInt(prepared.fee, 10);
 
       // Freighter receives the prepared (simulated) XDR together with the
@@ -104,9 +100,7 @@ export function useSorobanInvoke(walletOverride?: SigningWallet) {
         networkConfig.networkPassphrase,
       );
 
-      const sent = await withRetry(() =>
-        server.sendTransaction(signedTx as never),
-      );
+      const sent = await withRetry(() => server.sendTransaction(signedTx as never));
       if (sent.status !== "PENDING") {
         throw new Error(`Transaction failed: ${sent.status}`);
       }

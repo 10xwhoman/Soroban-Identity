@@ -28,7 +28,7 @@ const ACTIVITY_TYPES: ActivityType[] = ['issued', 'verified', 'revoked'];
 const formatTimestamp = (ts: number): string => {
   const date = new Date(ts);
   if (Number.isNaN(date.getTime())) return '';
-  return date.toLocaleString();
+  return date.toLocaleString(formatLocale.language);
 };
 
 const formatGasCost = (gasCost?: string | number): string => {

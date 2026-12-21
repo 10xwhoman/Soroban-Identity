@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import React, {
   useCallback,
   useEffect,
@@ -67,7 +68,7 @@ function formatDate(value: string): string {
   if (!value) return '';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleDateString();
+  return date.toLocaleDateString(formatLocale.language);
 }
 
 export const AdvancedSearch: React.FC<AdvancedSearchProps> = ({

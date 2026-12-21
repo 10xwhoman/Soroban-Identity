@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   LineChart,
@@ -154,7 +155,7 @@ function writeCache<T>(key: string, data: T): void {
 }
 
 function formatNumber(n: number): string {
-  return new Intl.NumberFormat().format(n);
+  return new Intl.NumberFormat(formatLocale.language).format(n);
 }
 
 function formatPercent(n: number): string {
@@ -789,7 +790,7 @@ const CredentialAnalytics: React.FC = () => {
           </section>
 
           <footer style={{ fontSize: 12, color: '#94a3b8' }}>
-            {lastUpdated && <span>Last updated: {new Date(lastUpdated).toLocaleString()}</span>}
+            {lastUpdated && <span>Last updated: {new Date(lastUpdated).toLocaleString(formatLocale.language)}</span>}
           </footer>
         </>
       )}

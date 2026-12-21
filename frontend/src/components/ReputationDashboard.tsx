@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import { useMemo, useState } from "react";
 import {
   LineChart,
@@ -339,7 +340,7 @@ function RecentEvents({ events }: { events: ReputationEvent[] }) {
                 {event.description}
               </div>
               <div style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: "0.25rem" }}>
-                {new Date(event.timestamp * 1000).toLocaleString()}
+                {new Date(event.timestamp * 1000).toLocaleString(formatLocale.language)}
               </div>
             </div>
             <div style={{ fontSize: "1rem", fontWeight: "bold", color: event.delta > 0 ? "var(--success, #10b981)" : "var(--error, #ef4444)" }}>
@@ -356,7 +357,7 @@ function RecentEvents({ events }: { events: ReputationEvent[] }) {
 function exportToPDF(dashboardData: ReputationDashboardProps) {
   const content = `
 REPUTATION SCORE REPORT
-Generated: ${new Date().toLocaleString()}
+Generated: ${new Date().toLocaleString(formatLocale.language)}
 
 Current Score: ${dashboardData.currentScore}
 ${dashboardData.networkAverage ? `Network Average: ${dashboardData.networkAverage.toFixed(1)}` : ""}
@@ -368,7 +369,7 @@ RECENT EVENTS
 ${dashboardData.recentEvents?.slice(0, 10).map((e) => `${e.title}: ${e.delta > 0 ? "+" : ""}${e.delta.toFixed(1)}`).join("\n")}
 
 HISTORY (Last 30 entries)
-${dashboardData.history.slice(-30).map((e) => `${new Date(e.submittedAt * 1000).toLocaleDateString()}: ${(e as any).score !== undefined ? (e as any).score.toFixed(1) : ''} (${e.delta > 0 ? "+" : ""}${e.delta.toFixed(1)})`).join("\n")}
+${dashboardData.history.slice(-30).map((e) => `${new Date(e.submittedAt * 1000).toLocaleDateString(formatLocale.language)}: ${(e as any).score !== undefined ? (e as any).score.toFixed(1) : ''} (${e.delta > 0 ? "+" : ""}${e.delta.toFixed(1)})`).join("\n")}
   `;
 
   const blob = new Blob([content], { type: "text/plain" });
@@ -446,7 +447,7 @@ export default function ReputationDashboard({
                 <YAxis tick={{ fontSize: 11, fill: "var(--text-muted)" }} domain={[0, 100]} />
                 <Tooltip
                   contentStyle={{ background: "var(--card-bg)", border: "1px solid var(--border-input)" }}
-                  labelFormatter={(ts: any) => ts ? new Date(Number(ts) * 1000).toLocaleString() : ''}
+                  labelFormatter={(ts: any) => ts ? new Date(Number(ts) * 1000).toLocaleString(formatLocale.language) : ''}
                 />
                 <Legend />
                 <Line

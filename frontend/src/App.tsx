@@ -1024,7 +1024,7 @@ function AppContent() {
             data-tour="panel-admin"
             hidden={tab !== Tab.Admin}
           >
-            {tab === Tab.Admin && <AdminIdentityTable />}
+            {tab === Tab.Admin && <><BatchRevoke/><AdminIdentityTable /></>}
           </div>
           </ViewTransition>
           </Suspense>

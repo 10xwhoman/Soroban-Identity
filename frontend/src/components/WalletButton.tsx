@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import { useState, useCallback, useRef, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import type { WalletType } from "../hooks/useWallet";
@@ -48,7 +49,7 @@ function DeviceManagementPanel({
                 <span>{device.name}</span>
                 <span style={{ color: "var(--text-muted)" }}>
                   {t("biometric.devices.registeredAt", "Registered {{date}}", {
-                    date: new Date(device.registeredAt).toLocaleDateString(),
+                    date: new Date(device.registeredAt).toLocaleDateString(formatLocale.language),
                   })}
                 </span>
                 {device.transports && device.transports.length > 0 && (
