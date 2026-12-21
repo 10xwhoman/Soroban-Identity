@@ -24,3 +24,22 @@ export function roleFromToken(token: string | null | undefined): UserRole | null
 export function isAdmin(role: UserRole | null | undefined): boolean {
   return role === 'admin';
 }
+
+/**
+ * Admin wallets from `VITE_ADMIN_ADDRESSES` (comma-separated G-addresses).
+ * The app has no role claim yet, so this list is the role source for UI visibility (#1456).
+ * It is a convenience only: the server must still reject admin-only actions from other wallets.
+ */
+export function adminAddresses(raw: string | undefined = import.meta.env.VITE_ADMIN_ADDRESSES): Set<string> {
+  return new Set(
+    (raw ?? '')
+      .split(',')
+      .map((a) => a.trim())
+      .filter((a) => a.length > 0),
+  );
+}
+
+/** Role for a wallet address, from the configured admin list. Disconnected wallets are 'user'. */
+export function roleForAddress(address: string | null | undefined, admins: Set<string> = adminAddresses()): UserRole {
+  return address && admins.has(address) ? 'admin' : 'user';
+}

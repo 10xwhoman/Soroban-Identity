@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
+  readonly VITE_ADMIN_ADDRESSES?: string;
   readonly VITE_NETWORK?: string;
   readonly VITE_TESTNET_RPC_URL?: string;
   readonly VITE_TESTNET_IDENTITY_REGISTRY_ID?: string;

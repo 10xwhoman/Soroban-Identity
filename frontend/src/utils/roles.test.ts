@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { roleFromToken, isAdmin } from './roles';
+import { roleFromToken, isAdmin, roleForAddress, adminAddresses } from './roles';
 
 function jwt(payload: object): string {
   const enc = (o: object) => globalThis.btoa(JSON.stringify(o)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -28,5 +28,22 @@ describe('roles (#1456)', () => {
   it('never treats a missing role as admin', () => {
     expect(isAdmin(null)).toBe(false);
     expect(isAdmin(undefined)).toBe(false);
+  });
+});
+
+describe('roleForAddress (#1456)', () => {
+  it('returns admin only for a listed wallet', () => {
+    const admins = new Set(['GADMIN']);
+    expect(roleForAddress('GADMIN', admins)).toBe('admin');
+    expect(roleForAddress('GOTHER', admins)).toBe('user');
+  });
+
+  it('treats a disconnected wallet as user', () => {
+    expect(roleForAddress(null, new Set(['GADMIN']))).toBe('user');
+  });
+
+  it('parses VITE_ADMIN_ADDRESSES, ignoring blanks and spaces', () => {
+    expect([...adminAddresses(' GA1 , ,GA2 ')]).toEqual(['GA1', 'GA2']);
+    expect(adminAddresses(undefined).size).toBe(0);
   });
 });

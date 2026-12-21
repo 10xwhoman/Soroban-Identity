@@ -10,6 +10,7 @@ import { REVOCATION_REASONS } from "../../../sdk/src/types";
 import { CredentialClient } from '../../../sdk/src';
 import { validateStellarAddress } from "../../../sdk/src/utils";
 import { getNetworkConfig } from '../network';
+import { isAdmin, roleForAddress } from "../utils/roles";
 import SkeletonCard from "./SkeletonCard";
 import ClaimSubmissionForm from "./ClaimSubmissionForm";
 import FormField from "./FormField";
@@ -1556,7 +1557,7 @@ export default function CredentialsPanel({ verifyId, wallet: propWallet }: { ver
                     ↓
                   </button>
                   <span className="badge badge-green">{cred.credentialType}</span>
-                  {wallet.connected && (
+                  {wallet.connected && isAdmin(roleForAddress(wallet.publicKey)) && (
                     <button
                       className="btn-danger"
                       style={{ padding: "0.2rem 0.6rem", fontSize: "0.75rem" }}
