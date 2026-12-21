@@ -41,6 +41,12 @@ The compatibility check must verify the expand/contract rule: the schema remains
 
 No migration command means there is no schema change and skips the compatibility check. A configured migration with no compatibility checker or rollback command fails before changing the database.
 
+## Database pooling and distributed traces
+
+The Compose stack routes both API colors through private PgBouncer containers in transaction pooling mode. The primary and each regional read replica have a separate pool, preserving the API's existing read/write routing. Configure `POSTGRES_PASSWORD` and `REPLICATION_PASSWORD` in the deployment environment; pool sizing can be adjusted with `PGBOUNCER_MAX_CLIENT_CONN`, `PGBOUNCER_DEFAULT_POOL_SIZE`, and `PGBOUNCER_RESERVE_POOL_SIZE`. PgBouncer ports are not published on the host.
+
+The stack also runs Jaeger all-in-one with OTLP/HTTP ingestion available only on the internal Compose network. Its query UI is available on `http://127.0.0.1:16686`. The API sends traces to `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://jaeger:4318`); use `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` to configure standard OpenTelemetry sampling. The indexer uses the same SDK/exporter and emits polling and event-fetch spans.
+
 ## Operational state and checks
 
 `COLOR_FILE` defaults to `active-color` beside the scripts. If it does not exist, the runner reads `active=` from `router.conf` (which defaults to blue). `DEPLOYMENT_LOCK_FILE` and `COMPOSE_PROJECT` may be overridden for custom hosts. Router and deployment configuration changes should be reviewed and tested before production use. The helper tests can be run with:

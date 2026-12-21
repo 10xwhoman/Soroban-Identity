@@ -8,10 +8,8 @@ use soroban_sdk::{
 use soroban_sdk::xdr::ToXdr;
 
 pub mod recovery;
-pub mod resolver;
 pub mod did_resolver;
 
-pub use did_resolver::{DidMethod, ResolvedDid};
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -91,6 +89,20 @@ pub enum ContractError {
     InvalidServiceUrl = 41,
     /// Issue #1579: the supplied CID is empty or does not match CIDv1 format.
     InvalidCid = 42,
+    /// Issue #1561: `set_service_endpoint` would exceed [`MAX_SERVICES`] endpoints.
+    TooManyServices = 43,
+    /// Not enough guardian approvals to complete a signer rotation.
+    InsufficientGuardianApprovals = 44,
+    /// Caller is not authorized to propose or approve a signer rotation.
+    SignerRotationNotAuthorized = 45,
+    /// No signer rotation is pending for this controller.
+    NoPendingSignerRotation = 46,
+    /// The signer rotation timelock has not yet elapsed.
+    SignerRotationTimelockActive = 47,
+    /// Issue #1558: the DID is frozen by the contract owner pending investigation.
+    Frozen = 48,
+    /// Issue #1558: `unfreeze_identity` was called on a DID that is not frozen.
+    NotFrozen = 49,
 }
 
 /// Version returned by `ping` for deployment health checks.
@@ -108,7 +120,11 @@ const PENDING_ADMIN: Symbol = symbol_short!("PADMIN");
 const DID_COUNT: Symbol = symbol_short!("DIDCNT");
 const TOTAL_DIDS: Symbol = symbol_short!("TOTDIDS");
 const DID_INDEX: Symbol = symbol_short!("DIDIDX");
+const DID_INDEX_BY_CONTROLLER: Symbol = symbol_short!("DIDIBY");
 const PAUSED: Symbol = symbol_short!("PAUSED");
+/// Issue #1558: per-DID freeze flag, kept in persistent storage so it
+/// survives contract upgrades.
+const FROZEN: Symbol = symbol_short!("FROZEN");
 /// Stored schema version, bumped by the admin-only `upgrade` entrypoint.
 const SCHEMA_VERSION: Symbol = symbol_short!("SCHEMAV");
 
@@ -229,6 +245,8 @@ pub struct DidRecord {
     pub version: u32,
     /// Whether the DID is active.
     pub active: bool,
+    /// W3C DID Core `service` array, populated from the owner's DID document on resolve (#1561).
+    pub services: Vec<ServiceEndpoint>,
 }
 
 #[contracttype]
@@ -475,6 +493,57 @@ impl IdentityRegistry {
         Self::create_did_unchecked(&env, &controller, metadata, now)
     }
 
+    /// Atomically transfers an active DID to `new_owner`. Both the current
+    /// controller and the proposed owner must authorize the same invocation.
+    /// The DID identifier remains stable while its controller and indexed
+    /// ownership move to the new address.
+    pub fn transfer_ownership(
+        env: Env,
+        current_controller: Address,
+        new_owner: Address,
+    ) -> Result<(), ContractError> {
+        current_controller.require_auth();
+        new_owner.require_auth();
+        Self::require_not_paused(&env)?;
+
+        if current_controller == new_owner {
+            return Err(ContractError::OwnershipTransferToSelf);
+        }
+
+        let storage = env.storage().persistent();
+        let old_key = Self::did_key(&env, &current_controller);
+        let new_key = Self::did_key(&env, &new_owner);
+        let mut doc: DidDocument = storage
+            .get(&old_key)
+            .ok_or(ContractError::DidNotFound)?;
+        if !doc.active {
+            return Err(ContractError::DidDeactivated);
+        }
+        if storage.has(&new_key) {
+            return Err(ContractError::OwnershipTransferTargetExists);
+        }
+
+        let now = env.ledger().timestamp();
+        Self::move_did_index(&env, &current_controller, &new_owner);
+        Self::move_did_history(&env, &current_controller, &new_owner);
+        Self::move_controller_state(&env, &current_controller, &new_owner);
+
+        doc.controller = new_owner.clone();
+        if doc.parent == current_controller {
+            doc.parent = new_owner.clone();
+        }
+        doc.updated_at = now;
+        storage.set(&new_key, &doc);
+        storage.extend_ttl(&new_key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        storage.remove(&old_key);
+
+        env.events().publish(
+            (IDENTITY, symbol_short!("transfer")),
+            (EVENT_VERSION, current_controller, new_owner, doc.id, now),
+        );
+        Ok(())
+    }
+
     /// Creates multiple DIDs (up to [`MAX_BATCH_DIDS`]) in one transaction;
     /// every controller must sign. Fully validated before any write, so a
     /// rejected batch leaves no partial result. Returns ids in entry order.
@@ -521,6 +590,7 @@ impl IdentityRegistry {
     /// an endpoint with the same `id` is already present.
     pub fn add_service(env: Env, controller: Address, service: ServiceEndpoint) -> Result<(), ContractError> {
         controller.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         Self::require_not_paused(&env)?;
         let storage = env.storage().persistent();
         let key = Self::did_key(&env, &controller);
@@ -547,6 +617,7 @@ impl IdentityRegistry {
 
     pub fn update_did(env: Env, controller: Address, metadata: Map<String, String>) -> Result<(), ContractError> {
         controller.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         Self::require_not_paused(&env)?;
         if metadata.is_empty() {
             return Err(ContractError::EmptyMetadata);
@@ -659,7 +730,7 @@ impl IdentityRegistry {
         // Phase 2: Apply updates for entries that passed validation
         for (i, (controller, metadata)) in entries.iter().enumerate() {
             // Check if validation passed for this entry
-            let validation_passed = validation_results.get(i).unwrap_or(Err(ContractError::DidNotFound));
+            let validation_passed = validation_results.get(i as u32).unwrap_or(Err(ContractError::DidNotFound));
             
             if validation_passed.is_err() {
                 // Validation failed, record the error and skip update
@@ -706,6 +777,7 @@ impl IdentityRegistry {
     /// repeated calls are rejected rather than double-decrementing [`DID_COUNT`].
     pub fn deactivate_did(env: Env, controller: Address) -> Result<(), ContractError> {
         controller.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         Self::require_not_paused(&env)?;
         // Issue #1361: DIDs with a multi-sig policy cannot be deactivated by
         // the controller alone.
@@ -922,6 +994,12 @@ impl IdentityRegistry {
         // Read once and extend the TTL only on a hit, instead of has() + get().
         let doc: DidDocument = env.storage().persistent().get(&key).ok_or(ContractError::DidNotFound)?;
         env.storage().persistent().extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        if Self::frozen(&env, &controller) {
+            // Issue #1558: a frozen DID stays resolvable but reports inactive.
+            let mut doc = doc;
+            doc.active = false;
+            return Ok(doc);
+        }
         if !doc.active {
             return Err(ContractError::DidDeactivated);
         }
@@ -938,6 +1016,7 @@ impl IdentityRegistry {
             .persistent()
             .get(&key)
             .ok_or(ContractError::DidNotFound)?;
+        Self::require_not_frozen(&env, &controller)?;
         if !doc.active {
             return Err(ContractError::DidDeactivated);
         }
@@ -1022,6 +1101,7 @@ impl IdentityRegistry {
             updated_at: now,
             version: 1,
             active: true,
+            services: Vec::new(&env),
         };
         storage.set(&key, &record);
         storage.extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
@@ -1096,7 +1176,7 @@ impl IdentityRegistry {
         }
         Self::validate_identity_did(&env, &did)?;
         let key = Self::identity_key(&env, &did);
-        let record: DidRecord = env
+        let mut record: DidRecord = env
             .storage()
             .persistent()
             .get(&key)
@@ -1107,6 +1187,10 @@ impl IdentityRegistry {
         env.storage()
             .persistent()
             .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        let doc_key = Self::did_key(&env, &record.owner);
+        if let Some(doc) = env.storage().persistent().get::<_, DidDocument>(&doc_key) {
+            record.services = doc.services;
+        }
         Ok(record)
     }
 
@@ -1155,7 +1239,55 @@ impl IdentityRegistry {
         did_resolver::get_methods(&env)
     }
 
+    // ── Identity freeze (#1558) ──────────────────────────────────────────────
+
+    /// Freezes `controller`'s DID pending investigation. Owner (admin) only.
+    /// A frozen DID cannot be updated, deactivated, delegated or recovered,
+    /// and `has_active_did` / `require_active_did` treat it as inactive, so
+    /// dependent contracts refuse to issue, receive or verify attestations.
+    pub fn freeze_identity(env: Env, controller: Address) -> Result<(), ContractError> {
+        let admin: Address = env.storage().instance().get(&ADMIN).ok_or(ContractError::NotInitialized)?;
+        admin.require_auth();
+        if !env.storage().persistent().has(&Self::did_key(&env, &controller)) {
+            return Err(ContractError::DidNotFound);
+        }
+        if Self::frozen(&env, &controller) {
+            return Err(ContractError::AlreadyFrozen);
+        }
+        let key = (FROZEN, controller.clone());
+        env.storage().persistent().set(&key, &true);
+        env.storage().persistent().extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        env.events().publish(
+            (IDENTITY, symbol_short!("frozen")),
+            (EVENT_VERSION, controller, admin, env.ledger().timestamp()),
+        );
+        Ok(())
+    }
+
+    /// Lifts a freeze placed by [`Self::freeze_identity`]. Owner (admin) only.
+    pub fn unfreeze_identity(env: Env, controller: Address) -> Result<(), ContractError> {
+        let admin: Address = env.storage().instance().get(&ADMIN).ok_or(ContractError::NotInitialized)?;
+        admin.require_auth();
+        if !Self::frozen(&env, &controller) {
+            return Err(ContractError::NotFrozen);
+        }
+        env.storage().persistent().remove(&(FROZEN, controller.clone()));
+        env.events().publish(
+            (IDENTITY, symbol_short!("unfrozen")),
+            (EVENT_VERSION, controller, admin, env.ledger().timestamp()),
+        );
+        Ok(())
+    }
+
+    /// Returns `true` if `controller`'s DID is currently frozen.
+    pub fn is_frozen(env: Env, controller: Address) -> bool {
+        Self::frozen(&env, &controller)
+    }
+
     pub fn has_active_did(env: Env, controller: Address) -> bool {
+        if Self::frozen(&env, &controller) {
+            return false;
+        }
         let key = Self::did_key(&env, &controller);
         match env.storage().persistent().get::<_, DidDocument>(&key) {
             Some(doc) => {
@@ -1260,6 +1392,7 @@ impl IdentityRegistry {
         recovery_addr: Address,
     ) -> Result<(), ContractError> {
         controller.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         Self::require_not_paused(&env)?;
         let key = Self::did_key(&env, &controller);
         if !env.storage().persistent().has(&key) {
@@ -1282,6 +1415,7 @@ impl IdentityRegistry {
         new_controller: Address,
     ) -> Result<(), ContractError> {
         recovery_addr.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         Self::require_not_paused(&env)?;
         recovery::initiate(&env, &recovery_addr, &controller, &new_controller)
     }
@@ -1308,6 +1442,10 @@ impl IdentityRegistry {
         if env.storage().persistent().has(&new_key) {
             return Err(ContractError::RecoveryTargetExists);
         }
+
+        Self::move_did_index(&env, &controller, &new_controller);
+        Self::move_did_history(&env, &controller, &new_controller);
+        Self::move_controller_state(&env, &controller, &new_controller);
 
         // Re-key the DID document from old controller to new controller.
         let old_key = Self::did_key(&env, &controller);
@@ -1336,77 +1474,10 @@ impl IdentityRegistry {
         recovery::get_pending(&env, &controller)
     }
 
-    // ── Universal DID resolver (#1120) ────────────────────────────────────────
-
-    /// Resolves any supported DID string (`did:stellar:`, `did:ethr:`, `did:web:`)
-    /// to a validated [`resolver::ResolvedDid`], consulting the resolution cache
-    /// first and falling back through the configured chain on failure.
-    ///
-    /// # Errors
-    /// Returns [`ContractError::InvalidDid`] if the DID string is malformed,
-    /// [`ContractError::UnknownDidMethod`] if no resolver (built-in or plugin)
-    /// handles the method, [`ContractError::InvalidDidDocument`] if the resolved
-    /// document fails validation, or [`ContractError::DidNotFound`] if every
-    /// resolver in the fallback chain fails.
-    pub fn resolve_did_universal(env: Env, did: String) -> Result<resolver::ResolvedDid, ContractError> {
-        if did.len() == 0 {
-            return Err(ContractError::InvalidDid);
-        }
-        // `resolver::resolve_universal` returns `Result` and never panics on an
-        // unknown DID; propagate the error to the caller instead of trapping.
-        resolver::resolve_universal(&env, &did)
-    }
-
-    /// Registers a custom resolver plugin for `method` (e.g. `"did:key"`).
-    /// Admin-only. Re-registering an existing method overwrites its handler.
-    pub fn register_resolver_plugin(
-        env: Env,
-        admin: Address,
-        method: String,
-        handler: Address,
-    ) -> Result<(), ContractError> {
-        admin.require_auth();
-        Self::require_admin(&env, &admin)?;
-        Self::require_not_paused(&env)?;
-        if method.len() == 0 {
-            return Err(ContractError::InvalidDid);
-        }
-        resolver::register_plugin(&env, &method, &handler)
-    }
-
-    /// Sets the ordered fallback chain of method names tried when the primary
-    /// resolution fails. Admin-only. An empty chain disables fallback.
-    pub fn set_fallback_chain(env: Env, admin: Address, chain: Vec<String>) -> Result<(), ContractError> {
-        admin.require_auth();
-        Self::require_admin(&env, &admin)?;
-        Self::require_not_paused(&env)?;
-        if chain.is_empty() {
-            return Err(ContractError::InvalidFallbackChain);
-        }
-        resolver::set_fallback_chain(&env, &chain)
-    }
-
-    /// Returns the cached resolution for `did`, or [`ContractError::CacheMiss`]
-    /// if it is absent or expired.
-    pub fn get_cached_did(env: Env, did: String) -> Result<resolver::ResolvedDid, ContractError> {
-        if did.len() == 0 {
-            return Err(ContractError::InvalidDid);
-        }
-        resolver::get_cached(&env, &did)
-    }
-
-    /// Validates a DID document against the required-field rules. Returns
-    /// [`ContractError::InvalidDidDocument`] when the document is malformed.
-    pub fn validate_did_document(env: Env, doc: resolver::ResolvedDid) -> Result<(), ContractError> {
-        if doc.did.len() == 0 {
-            return Err(ContractError::InvalidDidDocument);
-        }
-        resolver::validate_document(&env, &doc)
-    }
-
     // ── Service endpoints ─────────────────────────────────────────────────────
     pub fn remove_service(env: Env, controller: Address, service_id: String) -> Result<(), ContractError> {
         controller.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         Self::require_not_paused(&env)?;
         if service_id.len() == 0 {
             return Err(ContractError::InvalidDid);
@@ -1434,6 +1505,53 @@ impl IdentityRegistry {
         Ok(())
     }
 
+    /// Registers (or replaces) a W3C DID Core service endpoint on the caller's DID (#1561).
+    ///
+    /// # Errors
+    /// * [`ContractError::InvalidServiceUrl`] if `url` is not a well-formed `https://` URL.
+    /// * [`ContractError::InvalidDid`] if `id` or `type_` is empty.
+    /// * [`ContractError::TooManyServices`] if adding a new id would exceed [`MAX_SERVICES`].
+    pub fn set_service_endpoint(
+        env: Env,
+        controller: Address,
+        id: String,
+        type_: String,
+        url: String,
+    ) -> Result<(), ContractError> {
+        controller.require_auth();
+        Self::require_not_paused(&env)?;
+        if id.len() == 0 || type_.len() == 0 || id.len() > 64 || type_.len() > 64 {
+            return Err(ContractError::InvalidDid);
+        }
+        Self::validate_https_url(&url)?;
+        let storage = env.storage().persistent();
+        let key = Self::did_key(&env, &controller);
+        let mut doc: DidDocument = storage.get(&key).ok_or(ContractError::DidNotFound)?;
+        if !doc.active {
+            return Err(ContractError::DidDeactivated);
+        }
+        let entry = ServiceEndpoint { id: id.clone(), type_, service_endpoint: url };
+        match doc.services.iter().position(|s| s.id == id) {
+            Some(i) => doc.services.set(i as u32, entry),
+            None => {
+                if doc.services.len() >= MAX_SERVICES {
+                    return Err(ContractError::TooManyServices);
+                }
+                doc.services.push_back(entry);
+            }
+        }
+        doc.updated_at = env.ledger().timestamp();
+        storage.set(&key, &doc);
+        storage.extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        env.events().publish((IDENTITY, symbol_short!("svc_set")), (EVENT_VERSION, controller, id));
+        Ok(())
+    }
+
+    /// Removes a service endpoint by id (#1561). Alias of [`Self::remove_service`].
+    pub fn remove_service_endpoint(env: Env, controller: Address, id: String) -> Result<(), ContractError> {
+        Self::remove_service(env, controller, id)
+    }
+
     /// Returns all service endpoints for a DID.
     pub fn get_services(env: Env, controller: Address) -> Result<Vec<ServiceEndpoint>, ContractError> {
         let key = Self::did_key(&env, &controller);
@@ -1455,6 +1573,7 @@ impl IdentityRegistry {
         scope: String,
         expiry_ledger: u32,
     ) -> Result<(), ContractError> {
+        Self::require_not_frozen(&env, &controller)?;
         controller.require_auth();
         Self::require_not_paused(&env)?;
         let did_key = Self::did_key(&env, &controller);
@@ -1525,6 +1644,7 @@ impl IdentityRegistry {
         delegate_key: Address,
     ) -> Result<(), ContractError> {
         controller.require_auth();
+        Self::require_not_frozen(&env, &controller)?;
         let scopes_key = (DELEGATION_CHILDREN, controller.clone(), delegate_key.clone());
         let scopes: Vec<String> = env.storage().persistent().get(&scopes_key).unwrap_or_else(|| Vec::new(&env));
         if scopes.is_empty() { return Err(ContractError::DidNotFound); }
@@ -1545,6 +1665,25 @@ impl IdentityRegistry {
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
+    /// Accepts only `https://<host>...` URLs of at most 256 bytes with no whitespace.
+    fn validate_https_url(url: &String) -> Result<(), ContractError> {
+        const PREFIX: &[u8] = b"https://";
+        let len = url.len() as usize;
+        if len <= PREFIX.len() || len > 256 {
+            return Err(ContractError::InvalidServiceUrl);
+        }
+        let mut buf = [0u8; 256];
+        url.copy_into_slice(&mut buf[..len]);
+        let bytes = &buf[..len];
+        if &bytes[..PREFIX.len()] != PREFIX
+            || bytes[PREFIX.len()] == b'/'
+            || bytes.iter().any(|b| *b <= b' ' || *b == 0x7f)
+        {
+            return Err(ContractError::InvalidServiceUrl);
+        }
+        Ok(())
+    }
+
     fn require_uninitialized(env: &Env) -> Result<(), ContractError> {
         if env.storage().instance().has(&ADMIN) {
             return Err(ContractError::AlreadyInitialized);
@@ -1559,6 +1698,17 @@ impl IdentityRegistry {
     fn require_admin(env: &Env, admin: &Address) -> Result<(), ContractError> {
         let stored: Address = env.storage().instance().get(&ADMIN).ok_or(ContractError::NotInitialized)?;
         if stored != *admin { return Err(ContractError::Unauthorized); }
+        Ok(())
+    }
+
+    fn frozen(env: &Env, controller: &Address) -> bool {
+        env.storage().persistent().get(&(FROZEN, controller.clone())).unwrap_or(false)
+    }
+
+    fn require_not_frozen(env: &Env, controller: &Address) -> Result<(), ContractError> {
+        if Self::frozen(env, controller) {
+            return Err(ContractError::Frozen);
+        }
         Ok(())
     }
 
@@ -1630,6 +1780,12 @@ impl IdentityRegistry {
         let index_key = (DID_INDEX, total);
         storage.set(&index_key, &controller);
         storage.extend_ttl(&index_key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        storage.set(&(DID_INDEX_BY_CONTROLLER, controller.clone()), &total);
+        storage.extend_ttl(
+            &(DID_INDEX_BY_CONTROLLER, controller.clone()),
+            TTL_BUMP_THRESHOLD,
+            TTL_LEDGERS,
+        );
         env.storage().instance().set(&TOTAL_DIDS, &(total + 1));
         env.events().publish((IDENTITY, symbol_short!("created")), (EVENT_VERSION, controller.clone(), now));
         Ok(did_id)
@@ -1669,6 +1825,67 @@ impl IdentityRegistry {
     fn did_key(env: &Env, controller: &Address) -> (Symbol, BytesN<32>) {
         let key_bytes = env.crypto().sha256(&controller.clone().to_xdr(env));
         (IDENTITY, key_bytes.into())
+    }
+
+    /// Update the stable listing slot when a controller changes. Records
+    /// created before the reverse index existed use a one-time lookup.
+    fn move_did_index(env: &Env, old: &Address, new: &Address) {
+        let storage = env.storage().persistent();
+        let reverse_key = (DID_INDEX_BY_CONTROLLER, old.clone());
+        let mut slot = storage.get::<_, u32>(&reverse_key);
+        if let Some(index) = slot {
+            if storage.get::<_, Address>(&(DID_INDEX, index)) != Some(old.clone()) {
+                slot = None;
+            }
+        }
+        if slot.is_none() {
+            let total: u32 = env.storage().instance().get(&TOTAL_DIDS).unwrap_or(0);
+            for index in 0..total {
+                if storage.get::<_, Address>(&(DID_INDEX, index)) == Some(old.clone()) {
+                    slot = Some(index);
+                    break;
+                }
+            }
+        }
+        if let Some(index) = slot {
+            let index_key = (DID_INDEX, index);
+            let reverse_new_key = (DID_INDEX_BY_CONTROLLER, new.clone());
+            storage.set(&index_key, new);
+            storage.extend_ttl(&index_key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+            storage.set(&reverse_new_key, &index);
+            storage.extend_ttl(&reverse_new_key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        }
+        storage.remove(&reverse_key);
+    }
+
+    /// Preserve revision history when its address-derived key changes owner.
+    fn move_did_history(env: &Env, old: &Address, new: &Address) {
+        let storage = env.storage().persistent();
+        let old_key = Self::history_key(env, old);
+        let new_key = Self::history_key(env, new);
+        if storage.has(&old_key) && !storage.has(&new_key) {
+            if let Some(history) = storage.get::<_, Vec<DidVersion>>(&old_key) {
+                storage.set(&new_key, &history);
+                storage.extend_ttl(&new_key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+            }
+        }
+        storage.remove(&old_key);
+    }
+
+    /// Move DID-scoped signer/recovery configuration and invalidate pending
+    /// approvals so old authorization cannot be replayed for the new owner.
+    fn move_controller_state(env: &Env, old: &Address, new: &Address) {
+        let storage = env.storage().persistent();
+        let old_config_key = (DEACT_CFG, old.clone());
+        let new_config_key = (DEACT_CFG, new.clone());
+        if let Some(config) = storage.get::<_, MultiSigConfig>(&old_config_key) {
+            storage.set(&new_config_key, &config);
+            storage.extend_ttl(&new_config_key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        }
+        storage.remove(&old_config_key);
+        storage.remove(&(DEACT_PEND, old.clone()));
+        storage.remove(&(DEACT_PEND, new.clone()));
+        recovery::transfer_controller_state(env, old, new);
     }
 
     fn history_key(env: &Env, controller: &Address) -> (Symbol, BytesN<32>) {
@@ -1801,6 +2018,42 @@ mod tests {
         let doc = client.resolve_did(&user);
         assert!(doc.active);
         assert_eq!(doc.controller, user);
+    }
+
+    #[test]
+    fn test_transfer_ownership_preserves_did_and_moves_controller() {
+        let (env, client) = setup();
+        let old_owner = Address::generate(&env);
+        let new_owner = Address::generate(&env);
+        let recovery = Address::generate(&env);
+        let did_id = client.create_did(&old_owner, &Map::new(&env));
+        client.set_recovery_address(&old_owner, &recovery);
+
+        client.transfer_ownership(&old_owner, &new_owner);
+
+        assert_eq!(client.resolve_did(&new_owner).id, did_id);
+        assert_eq!(client.resolve_did(&new_owner).controller, new_owner);
+        assert!(client.has_active_did(&new_owner));
+        assert!(!client.has_active_did(&old_owner));
+        assert_eq!(client.get_recovery_address(&new_owner), Some(recovery));
+        assert_eq!(client.get_recovery_address(&old_owner), None);
+    }
+
+    #[test]
+    fn test_transfer_ownership_requires_both_signatures() {
+        let (env, client) = setup();
+        let old_owner = Address::generate(&env);
+        let new_owner = Address::generate(&env);
+        client.create_did(&old_owner, &Map::new(&env));
+
+        // Creation used mock auth; the transfer must independently require
+        // both the source controller and the proposed destination controller.
+        env.set_auths(&[]);
+        assert!(client.try_transfer_ownership(&old_owner, &new_owner).is_err());
+
+        env.mock_all_auths();
+        assert!(client.has_active_did(&old_owner));
+        assert!(!client.has_active_did(&new_owner));
     }
 
     // -- Issue #1361: multi-sig deactivation
@@ -3052,6 +3305,29 @@ mod tests {
         );
     }
 
+    /// #1558: freeze → operation attempt → unfreeze flow.
+    #[test]
+    fn test_freeze_blocks_operations_until_unfrozen() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+        let mut md = Map::new(&env);
+        md.set(String::from_str(&env, "k"), String::from_str(&env, "v"));
+        client.create_did(&user, &md);
+
+        client.freeze_identity(&user);
+        assert!(client.is_frozen(&user));
+        assert!(!client.has_active_did(&user));
+        assert_eq!(client.try_update_did(&user, &md), Err(Ok(ContractError::Frozen)));
+        assert_eq!(client.try_deactivate_did(&user), Err(Ok(ContractError::Frozen)));
+        assert_eq!(client.try_require_active_did(&user), Err(Ok(ContractError::Frozen)));
+
+        client.unfreeze_identity(&user);
+        assert!(!client.is_frozen(&user));
+        assert!(client.has_active_did(&user));
+        client.update_did(&user, &md);
+        assert_eq!(client.try_unfreeze_identity(&user), Err(Ok(ContractError::NotFrozen)));
+    }
+
     /// #1573 BUG-62: a second `freeze_identity` call on an already-frozen DID
     /// returns `AlreadyFrozen` and emits no additional event.
     #[test]
@@ -3095,6 +3371,7 @@ mod tests {
             let result = client.try_set_service_endpoint(
                 &user,
                 &String::from_str(&env, "svc"),
+                &String::from_str(&env, "LinkedDomains"),
                 &String::from_str(&env, url),
             );
             assert_eq!(result, Err(Ok(ContractError::InvalidServiceUrl)));
@@ -3104,8 +3381,37 @@ mod tests {
         client.set_service_endpoint(
             &user,
             &String::from_str(&env, "svc"),
+            &String::from_str(&env, "LinkedDomains"),
             &String::from_str(&env, "https://example.com"),
         );
+    }
+
+    /// #1561: add, replace-by-id, remove, and overflow for `set_service_endpoint`.
+    #[test]
+    fn test_set_service_endpoint_lifecycle() {
+        let (env, client) = setup();
+        let user = Address::generate(&env);
+        client.create_did(&user, &Map::new(&env));
+        let ty = String::from_str(&env, "DIDCommMessaging");
+        let url = String::from_str(&env, "https://example.com/a");
+        let ids = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"];
+        for id in ids.iter() {
+            client.set_service_endpoint(&user, &String::from_str(&env, id), &ty, &url);
+        }
+        // Same id replaces instead of duplicating.
+        let url2 = String::from_str(&env, "https://example.com/b");
+        client.set_service_endpoint(&user, &String::from_str(&env, "s0"), &ty, &url2);
+        let services = client.get_services(&user);
+        assert_eq!(services.len(), MAX_SERVICES);
+        assert_eq!(services.get(0).unwrap().service_endpoint, url2);
+        // Overflow.
+        assert_eq!(
+            client.try_set_service_endpoint(&user, &String::from_str(&env, "s10"), &ty, &url),
+            Err(Ok(ContractError::TooManyServices))
+        );
+        // Remove.
+        client.remove_service_endpoint(&user, &String::from_str(&env, "s3"));
+        assert_eq!(client.get_services(&user).len(), MAX_SERVICES - 1);
     }
 
     /// `deactivate_did` requires the controller's authorization.

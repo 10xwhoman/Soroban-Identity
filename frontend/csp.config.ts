@@ -33,6 +33,14 @@ export const ALLOWED_RPC_ORIGINS = [
 /** WalletConnect's relay, required for wallet pairing. */
 export const WALLET_CONNECT_ORIGINS = ["wss://relay.walletconnect.com"];
 
+/**
+ * XLM/USD price feeds used by the fee estimator, and Plausible's event API.
+ * When enabling Plausible from plausible.io, also pass
+ * `extraScriptSrc: ["https://plausible.io"]` (or self-host the script).
+ */
+export const PRICE_FEED_ORIGINS = ["https://api.coingecko.com", "https://api.stellar.expert"];
+export const ANALYTICS_ORIGINS = ["https://plausible.io"];
+
 export interface CspOptions {
   /** `development` relaxes script-src for Vite's dev server. */
   mode: "development" | "production";
@@ -88,6 +96,8 @@ export function buildFrontendCsp(options: CspOptions): string {
       "'self'",
       ...ALLOWED_RPC_ORIGINS,
       ...WALLET_CONNECT_ORIGINS,
+      ...PRICE_FEED_ORIGINS,
+      ...ANALYTICS_ORIGINS,
       ...(options.extraConnectSrc ?? []),
     ]),
     // data: is needed for the inline SVG favicon.

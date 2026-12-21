@@ -232,6 +232,32 @@ describe('Tracing Middleware', () => {
     middleware(req, res, next);
     assert.strictEqual(nextCalled, true);
   });
+
+  it('should retain trace and request context through asynchronous handlers', async () => {
+    const { openTelemetryHttpMiddleware } = await import('../src/tracing/instrumentation.js');
+    const { requestContextStore } = await import('../src/request-context.js');
+    const headers = {};
+    const res = {
+      statusCode: 200,
+      setHeader(name, value) { headers[name.toLowerCase()] = value; },
+      end() { return this; },
+    };
+    const req = { method: 'GET', headers: {}, socket: {} };
+    let requestStore;
+
+    await requestContextStore.run(
+      { requestId: 'trace-test-request', correlationId: 'trace-test-request' },
+      () => openTelemetryHttpMiddleware()(req, res, async () => {
+        await Promise.resolve();
+        requestStore = requestContextStore.getStore();
+      }),
+    );
+
+    assert.equal(req.traceId, headers['x-trace-id']);
+    assert.equal(headers['x-correlation-id'], 'trace-test-request');
+    assert.equal(requestStore.traceId, req.traceId);
+    res.end();
+  });
 });
 
 describe('Soroban Tracing', () => {
