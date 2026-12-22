@@ -9,6 +9,7 @@ use soroban_sdk::xdr::ToXdr;
 
 pub mod recovery;
 pub mod did_resolver;
+pub use did_resolver::{DidMethod, ResolvedDid};
 
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -103,6 +104,10 @@ pub enum ContractError {
     Frozen = 48,
     /// Issue #1558: `unfreeze_identity` was called on a DID that is not frozen.
     NotFrozen = 49,
+    /// `transfer_ownership` was called with the current controller as the new owner.
+    OwnershipTransferToSelf = 50,
+    /// `transfer_ownership` target already controls a DID.
+    OwnershipTransferTargetExists = 51,
 }
 
 /// Version returned by `ping` for deployment health checks.
