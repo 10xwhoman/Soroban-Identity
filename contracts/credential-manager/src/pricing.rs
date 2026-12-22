@@ -8,7 +8,7 @@
 
 use soroban_sdk::{contractimpl, contracttype, symbol_short, token, Address, Env, Symbol, Vec};
 
-use crate::{ContractError, CredentialManager, EVENT_VERSION, CredentialManagerArgs, CredentialManagerClient};
+use crate::{ContractError, CredentialManager, CredentialManagerArgs, CredentialManagerClient, EVENT_VERSION};
 
 const BPS: i128 = 10_000;
 

@@ -4,6 +4,8 @@ import { IdentityClient } from "../../../sdk/src";
 import { getNetworkConfig } from "../network";
 import { fetchClaimStatuses, type ClaimStatus } from "../utils/identityApi";
 import ClaimVerificationBadge from "./ClaimVerificationBadge";
+import JsonTreeViewer from "./JsonTreeViewer";
+import { trackEvent } from "../services/analytics";
 
 /** Public page rendered at `/verify/:did` for third parties to check attestation status (#1356). */
 export default function IdentityVerifyPage({ did }: { did: string }) {
@@ -18,7 +20,12 @@ export default function IdentityVerifyPage({ did }: { did: string }) {
     setLoading(true);
     new IdentityClient(getNetworkConfig())
       .resolveDid(address)
-      .then((d) => !cancelled && setDoc(d))
+      .then((d) => {
+        if (cancelled) return;
+        setDoc(d);
+        // No DID/address in the payload — only that an attestation was viewed.
+        trackEvent("Attestation View", { active: d.active ? "yes" : "no" });
+      })
       .catch((e: unknown) => !cancelled && setError(e instanceof Error ? e.message : "Could not resolve DID"))
       .finally(() => !cancelled && setLoading(false));
     fetchClaimStatuses(did)
@@ -56,6 +63,7 @@ export default function IdentityVerifyPage({ did }: { did: string }) {
               ))}
             </ul>
           )}
+          <JsonTreeViewer data={doc} />
         </>
       )}
       <p><a href="/">Open Soroban Identity</a></p>

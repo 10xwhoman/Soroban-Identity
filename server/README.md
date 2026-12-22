@@ -622,3 +622,17 @@ The log file name is derived by appending the current UTC date to the base log p
 
 ### Cleanup & Retention
 Every time the server starts, it scans the logs folder and deletes any rotated log files that are older than `AUDIT_LOG_RETENTION_DAYS` days (default is 30 days) to prevent disk space exhaustion.
+
+### Runtime profiles and signed requests
+
+Set NODE_ENV to development, staging or production before starting the server.
+dotenv-flow reads .env, .env.local, .env.<profile> and .env.<profile>.local.
+Keep secrets out of version control. Existing process variables take precedence.
+When REQUEST_SIGNING_ENABLED=true, set REDIS_URL to the shared Redis instance.
+Each valid signature reserves its key ID and nonce atomically for at least
+five minutes and the full clock-skew window. Redis errors reject the request.
+
+POST /graphql accepts query, variables and operationName. For example,
+send `{"query":"{ identity(id: \"did:stellar:G...\") { id } }"}`.
+The stellarDriver(client, registry) export in src/stellar-driver.js uses a
+controller-authorized Soroban client for writes and the DID resolver for reads.

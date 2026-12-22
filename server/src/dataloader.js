@@ -154,9 +154,6 @@ export function createDataLoaders({
   readAll = readCredentials,
   readAttestationsForDids = listAttestationsForDids,
 }) {
- * @returns {object}
- */
-export function createDataLoaders({ config, soroban, readAll = readCredentials }) {
   let credentialSnapshot = null;
 
   /**

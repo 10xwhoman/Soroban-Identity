@@ -28,7 +28,8 @@ import {
 } from "./webhooks.js";
 import { startAccessLog } from "./access-log.js";
 import { createDataLoaders } from "./dataloader.js";
-import { executeGraphQL, renderGraphiQLPlayground } from "./graphql.js";
+import { executeApollo, needsWrite } from "./apollo.js";
+import { renderGraphiQLPlayground } from "./graphql.js";
 import {
   resolveApiVersion,
   setVersionHeaders,
@@ -157,6 +158,7 @@ import { cursorPage, offsetMeta, offsetPage, pageNumberMeta } from "./routes/pag
 import { handleEventsRequest } from "./sse.js";
 import { handleLongPollRequest } from "./long-poll.js";
 import { logger } from "./logger.js";
+import { handleGdprDeletion } from "./gdpr-deletion.js";
 import { AnalyticsService, detectCountry } from "./analytics.js";
 import { createRateLimiter } from "./middleware/ratelimit.js";
 import { createIdempotencyMiddleware } from "./middleware/idempotency.js";
@@ -175,7 +177,10 @@ import { DeprecationRegistry, notifyDeprecatedEndpointOwner } from "./deprecatio
 import { DdosProtection, ddosResponse } from "./ddos-protection.js";
 import { TenantRegistry, handleTenantRoutes, resolveTenantId } from "./tenancy/index.js";
 import { openTelemetryHttpMiddleware } from "./tracing/index.js";
-import { EventStore, EventReplayer, createEvent, EventTypes, handleEventSourcingRoutes } from "./events/index.js";
+import {EventStore} from "./events/event-store.js";
+import {EventReplayer} from "./events/event-replay.js";
+import {createEvent,EventTypes} from "./events/event-schema.js";
+import {handleEventSourcingRoutes} from "./events/event-routes.js";
 import { handleMockApiRequest } from "./mock-api.js";
 import { collectHealth, collectReadiness } from "./health.js";
 import {
@@ -183,7 +188,7 @@ import {
   EncryptionSessionStore,
   PayloadEncryptionError,
 } from "./payload-encryption.js";
-import { CacheManager, CACHE_TTL, cacheKey } from "./cache/index.js";
+import { CacheManager } from "./cache/manager.js";
 import { MeteringService, meteringMiddleware, handleBillingRoutes } from "./billing/index.js";
 import { createRequestDeduplication } from "./middleware/dedupe.js";
 import { createDelegationExpiryMiddleware } from "./middleware/delegation-expiry.js";
@@ -191,6 +196,7 @@ import { createIdentityRouter } from "./routes/identity.js";
 import { verifyJwt } from "./jwt-auth.js";
 import { createIpfsStorage } from "./ipfs-storage.js";
 import { AccountLinksError, AccountLinksService } from "./account-links.js";
+import { ContractMetadataService, UpgradeDecisionLog } from "./contract-metadata.js";
 const SERVER_VERSION = "0.1.0";
 const MIN_SDK_VERSION = "0.1.0";
 const SERVER_FEATURES = [
@@ -283,6 +289,7 @@ export function createApp({
   replayNonceStore = null,
   vcSerializer = createVcSerializer(config, { logger }),
   emailTransport = new EmailTransport(config),
+  githubAttestations = null,
   quotaTracker = null,
   deprecationRegistry = null,
   ddosProtection = null,
@@ -294,8 +301,10 @@ export function createApp({
   cacheManager = null,
   meteringService = null,
   ipfsStorage = createIpfsStorage(config),
-  accountLinksService = new AccountLinksService(config, { emailTransport }),
+  accountLinksService = new AccountLinksService(config, { emailTransport, githubAttestations }),
   delegationVerifier = null,
+  contractMetadataService = null,
+  upgradeDecisionLog = new UpgradeDecisionLog(),
 }) {
   // Expose the key service on config so http-utils.requireAuth can validate
   // issued API keys instead of falling back to the single admin key.
@@ -682,6 +691,9 @@ export function createApp({
 
     // Identity and attestation REST endpoints (#1273–#1276). Dispatched
     // before the legacy DID routes so /identity/* is owned by the router.
+    // GDPR personal-data deletion (#1560). Off-chain only.
+    if (await handleGdprDeletion(req, res, { pathname, config, db: dbClient, logger })) return;
+
     if (await identityRouter(req, res, { url, pathname, tenantId })) return;
 
     // Session key exchange (#1049). Unauthenticated by design: the key it
@@ -1410,7 +1422,7 @@ export function createApp({
               return sendJson(res, 400, { errors: [{ message: "Invalid variables JSON." }] });
             }
             const loaders = createDataLoaders({ config, soroban });
-            const result = await executeGraphQL({
+            const result = await executeApollo({
               query: queryParam,
               variables,
               context: { config, soroban, metrics, webhookService, loaders, req, res },
@@ -1429,13 +1441,13 @@ export function createApp({
             const { query, variables = {}, operationName } = validated.data.body;
 
             // Mutations require credentials:write or admin authorization
-            const isMutation = /^\s*mutation\b/i.test(query);
+            const isMutation = needsWrite(query, operationName);
             if (isMutation) {
               if (!await requireAuth(req, res, config, ["credentials:write"])) return;
             }
 
             const loaders = createDataLoaders({ config, soroban });
-            const result = await executeGraphQL({
+            const result = await executeApollo({
               query,
               variables,
               operationName,
@@ -2052,6 +2064,36 @@ export function createApp({
         if (req.method === "GET" && url.pathname === "/admin/analytics") {
           if (!await requireAuth(req, res, config, ['admin:read'])) return;
           return sendFormatted(req, res, 200, analytics.getSummary());
+        }
+
+        // Contract upgrade diff viewer (#1551): WASM metadata per hash.
+        const wasmMetaMatch = req.method === "GET" && url.pathname.match(/^\/admin\/contracts\/wasm\/([^/]+)\/metadata$/);
+        if (wasmMetaMatch) {
+          if (!await requireAuth(req, res, config, ['admin:read'])) return;
+          contractMetadataService ??= new ContractMetadataService(config);
+          try {
+            return sendFormatted(req, res, 200, await contractMetadataService.getMetadata(decodeURIComponent(wasmMetaMatch[1])));
+          } catch (err) {
+            const status = err.status ?? (/not found/i.test(err.message ?? "") ? 404 : 502);
+            return sendJson(res, status, { error: err.message ?? "failed to load contract metadata" });
+          }
+        }
+
+        if (url.pathname === "/admin/contracts/upgrades") {
+          if (req.method === "GET") {
+            if (!await requireAuth(req, res, config, ['admin:read'])) return;
+            return sendFormatted(req, res, 200, { decisions: upgradeDecisionLog.list() });
+          }
+          if (req.method === "POST") {
+            if (!await requireAuth(req, res, config, ['admin:write'])) return;
+            const body = await readJson(req, config);
+            try {
+              const entry = upgradeDecisionLog.record({ ...body, actor: req.headers["x-actor"] ?? config.adminActor });
+              return sendJson(res, 201, entry);
+            } catch (err) {
+              return sendJson(res, err.status ?? 400, { error: err.message });
+            }
+          }
         }
 
         if (req.method === "POST" && (pathname === "/credentials" || pathname === "/credentials/issue")) {

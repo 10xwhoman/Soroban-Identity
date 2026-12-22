@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import React, { useMemo, useState } from 'react';
 
 export interface GeographicHeatMapDatum {
@@ -118,7 +119,7 @@ export const GeographicHeatMap: React.FC<GeographicHeatMapProps> = ({
         <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>{title}</h3>
         <span style={{ fontSize: 12, color: '#6b7280' }}>
           {hoveredRegion
-            ? `${hoveredRegion.label}: ${hoveredCount.toLocaleString()}`
+            ? `${hoveredRegion.label}: ${hoveredCount.toLocaleString(formatLocale.language)}`
             : 'Hover a region for details'}
         </span>
       </div>
@@ -167,7 +168,7 @@ export const GeographicHeatMap: React.FC<GeographicHeatMapProps> = ({
                 {region.code}
               </text>
               <title>
-                {region.label}: {count.toLocaleString()}
+                {region.label}: {count.toLocaleString(formatLocale.language)}
               </title>
             </g>
           );
@@ -206,7 +207,7 @@ export const GeographicHeatMap: React.FC<GeographicHeatMapProps> = ({
             );
           })}
         </svg>
-        <span>{maxCount.toLocaleString()}</span>
+        <span>{maxCount.toLocaleString(formatLocale.language)}</span>
       </div>
     </div>
   );

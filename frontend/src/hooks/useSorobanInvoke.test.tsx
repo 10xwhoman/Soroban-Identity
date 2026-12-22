@@ -22,22 +22,29 @@ const m = vi.hoisted(() => ({
 
 vi.mock("@stellar/stellar-sdk", () => ({
   BASE_FEE: "100",
-  Contract: vi.fn().mockImplementation(() => ({ call: m.contractCall })),
+  Contract: vi.fn().mockImplementation(function () {
+    return { call: m.contractCall };
+  }),
   SorobanRpc: {
-    Server: vi.fn().mockImplementation(() => ({
-      getAccount: m.getAccount,
-      prepareTransaction: m.prepareTransaction,
-      sendTransaction: m.sendTransaction,
-      getTransaction: m.getTransaction,
-    })),
+    assembleTransaction: (_tx: unknown, prepared: unknown) => ({ build: () => prepared }),
+    Server: vi.fn().mockImplementation(function () {
+      return {
+        getAccount: m.getAccount,
+        simulateTransaction: m.prepareTransaction,
+        sendTransaction: m.sendTransaction,
+        getTransaction: m.getTransaction,
+      };
+    }),
   },
   TransactionBuilder: Object.assign(
-    vi.fn().mockImplementation(() => ({
-      addOperation: m.addOperation,
-      setTimeout: m.setTimeout,
-      build: m.build,
-    })),
-    { fromXDR: m.fromXDR },
+    vi.fn().mockImplementation(function () {
+      return {
+        addOperation: m.addOperation,
+        setTimeout: m.setTimeout,
+        build: m.build,
+      };
+    }),
+    { fromXDR: m.fromXDR }
   ),
 }));
 
@@ -66,7 +73,11 @@ describe("useSorobanInvoke (#1257)", () => {
       identityRegistryId: "CREGISTRY",
       credentialManagerId: "CCREDENTIALS",
     });
-    m.useWalletContext.mockReturnValue({ connected: false, publicKey: null, signTransaction: m.signTransaction });
+    m.useWalletContext.mockReturnValue({
+      connected: false,
+      publicKey: null,
+      signTransaction: m.signTransaction,
+    });
     m.getAccount.mockResolvedValue({ accountId: () => "GTEST" });
     m.addOperation.mockReturnValue({ setTimeout: m.setTimeout });
     m.setTimeout.mockReturnValue({ build: m.build });
@@ -76,6 +87,7 @@ describe("useSorobanInvoke (#1257)", () => {
     m.signTransaction.mockResolvedValue("signed-xdr");
     m.sendTransaction.mockResolvedValue({ status: "PENDING", hash: "tx-hash" });
     m.getTransaction.mockResolvedValue({ status: "SUCCESS" });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
     m.prepareTransaction.mockResolvedValue({ fee: "1234", toXDR: () => "prepared-xdr" });
   });
 
@@ -95,10 +107,20 @@ describe("useSorobanInvoke (#1257)", () => {
     expect(outcome).toMatchObject({ hash: "tx-hash", fee: 1234, status: "SUCCESS" });
   });
 
+  it("stops before signing on simulation errors", async () => {
+    m.prepareTransaction.mockResolvedValueOnce({ error: "Preflight failed" });
+    const { result } = renderHook(() => useSorobanInvoke(connectedWallet));
+    await expect(
+      result.current({ contractId: "CREGISTRY", method: "create_did", args: [] })
+    ).rejects.toThrow("Preflight failed");
+    expect(m.signTransaction).not.toHaveBeenCalled();
+    expect(m.sendTransaction).not.toHaveBeenCalled();
+  });
+
   it("refuses to invoke without a connected wallet", async () => {
     const { result } = renderHook(() => useSorobanInvoke());
     await expect(
-      result.current({ contractId: "CREGISTRY", method: "create_did", args: [] }),
+      result.current({ contractId: "CREGISTRY", method: "create_did", args: [] })
     ).rejects.toThrow("Wallet not connected");
     expect(m.signTransaction).not.toHaveBeenCalled();
   });
@@ -108,7 +130,7 @@ describe("useSorobanInvoke (#1257)", () => {
     const { result } = renderHook(() => useSorobanInvoke(connectedWallet));
 
     await expect(
-      result.current({ contractId: "CREGISTRY", method: "create_did", args: [] }),
+      result.current({ contractId: "CREGISTRY", method: "create_did", args: [] })
     ).rejects.toThrow("Transaction signing was cancelled.");
     expect(m.sendTransaction).not.toHaveBeenCalled();
   });

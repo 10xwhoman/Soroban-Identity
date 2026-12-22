@@ -1,3 +1,4 @@
+import formatLocale from "../i18n";
 import { useEffect, useMemo, useState } from "react";
 import {
   fetchListings,
@@ -176,7 +177,7 @@ export default function CredentialMarketplace() {
           <ul>
             {history.map((p) => (
               <li key={p.id}>
-                {new Date(p.purchasedAt).toLocaleString()} — {p.items.map((i) => i.listing.title).join(", ")} — ${p.totalUsd} — {p.status}{" "}
+                {new Date(p.purchasedAt).toLocaleString(formatLocale.language)} — {p.items.map((i) => i.listing.title).join(", ")} — ${p.totalUsd} — {p.status}{" "}
                 {p.status === "completed" && (
                   <button type="button" onClick={() => void handleRefund(p.id)}>Request refund</button>
                 )}

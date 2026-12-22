@@ -2,6 +2,7 @@ import { shutdownTelemetry } from './tracing/bootstrap.js';
 import http from 'node:http';
 import { loadConfig, validateConfig, logDefaultValues } from './config.js';
 import { createApp } from './app.js';
+import { createGithubAttestationService } from './github-attestation.js';
 import { ensureDataDir } from './storage.js';
 import { ExpiryNotificationJob } from './expiry.js';
 import { MetricsAggregator, MetricsService } from './metrics.js';
@@ -222,8 +223,19 @@ if (config.indexerEnabled && dbPool) {
 
 const server = http.createServer(
   createApp({
+    nonceStore: config.requestSigningEnabled ? {
+      consume(nonce, scope) {
+        return didCache.client.setNx(
+          'request-signing:nonce:' + JSON.stringify([scope, nonce]), '1',
+          Math.max(300, config.requestSigningMaxAgeSeconds * 2) * 1000,
+        );
+      },
+    } : undefined,
     config,
     soroban,
+    githubAttestations: config.githubAttestationIssuer
+      ? createGithubAttestationService({ soroban, issuer: config.githubAttestationIssuer })
+      : null,
     dbClient: dbPool,
     metrics,
     metricsAggregator,

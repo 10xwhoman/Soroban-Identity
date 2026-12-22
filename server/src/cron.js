@@ -1,5 +1,4 @@
 import { logger } from './logger.js';
-import { billingService } from './services/billingService.js';
 
 const FIELD_RANGES = [
   { name: 'minute', min: 0, max: 59 },
@@ -213,6 +212,7 @@ export const monthlyBillingJob = new CronJob(
       'Starting monthly billing run',
     );
 
+    const {billingService} = await import("./services/billingService.js");
     const invoices = await billingService.generateMonthlyInvoices({ periodStart, periodEnd });
     logger.info({ invoiceCount: invoices?.length ?? 0 }, 'Monthly invoices generated');
 

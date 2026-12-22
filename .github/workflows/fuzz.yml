@@ -152,7 +152,8 @@ jobs:
           # cargo-fuzz runs libFuzzer from the repository root, so the corpus
           # path must include the fuzz dir (#1536).
           cargo +nightly fuzz run --fuzz-dir fuzz ${{ matrix.target }} \
-            fuzz/corpus/${{ matrix.target }} \
+            --no-default-features --features ${{ matrix.contract }} \
+            corpus/${{ matrix.target }} \
             -- \
             -max_total_time=${{ steps.budget.outputs.seconds }} \
             -rss_limit_mb=2048 \

@@ -1,32 +1,17 @@
-import { useState } from "react";
-import IdentityPanel from "./components/IdentityPanel";
-import CredentialsPanel from "./components/CredentialsPanel";
-import Navbar, { type Tab } from "./components/Navbar";
-import { useWallet } from "./hooks/useWallet";
-import { useTheme } from "./hooks/useTheme";
-
-export default function App() {
-  const [tab, setTab] = useState<Tab>("identity");
-  const wallet = useWallet();
-  const { isDark, toggle } = useTheme();
-
-  return (
-    <>
-      <Navbar tab={tab} onTab={setTab} isDark={isDark} onToggleTheme={toggle} wallet={wallet} />
-      <div className="container">
-        <header>
-          <h1>Soroban Identity</h1>
-          <p>Decentralized Identity for a Trustless World</p>
-        </header>
-
-        {tab === "identity" && <IdentityPanel wallet={wallet} />}
-        {tab === "credentials" && <CredentialsPanel wallet={wallet} />}
-      </div>
-    </>
 import { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { SorobanRpc } from "@stellar/stellar-sdk";
 import LoadingFallback from "./components/LoadingFallback";
+import ChunkErrorBoundary from "./components/ChunkErrorBoundary";
+import { lazyWithPreload, onIdle } from "./utils/lazyWithPreload";
+import { trackVirtualPage } from "./services/analytics";
+import { WalletBalance } from "./components/WalletBalance";
+import IdentityPanel from "./components/IdentityPanel";
+import CredentialsPanel from "./components/CredentialsPanel";
+import DidComparisonPanel from "./components/DidComparisonPanel";
+import Navbar, { type Tab } from "./components/Navbar";
+import { useWallet } from "./hooks/useWallet";
+import { useTheme } from "./hooks/useTheme";
 import KeyboardShortcutsModal from "./components/KeyboardShortcutsModal";
 import { useKeyboardShortcuts, useSequentialShortcuts } from "./hooks/useKeyboardShortcuts";
 import { useKeyboardShortcutsContext } from "./context/KeyboardShortcutsContext";
@@ -39,43 +24,42 @@ import { CollaborationProvider } from "./collaboration/CollaborationProvider";
 import CollaborationPanel from "./collaboration/CollaborationPanel";
 import { COLLABORATION_CONFIG } from "./config/collaboration";
 
-// Tab panels are route-like application surfaces. Keep the initial identity
-// route small and fetch the credentials route only when it is needed.
-const IdentityPanel = lazy(() => import("./components/IdentityPanel"));
-const CredentialsPanel = lazy(() => import("./components/CredentialsPanel"));
-const IssuerDashboard = lazy(() => import("./pages/IssuerDashboard"));
-const CredentialRecipientVerify = lazy(() => import("./components/CredentialRecipientVerify"));
-const NetworkStatistics = lazy(() => import("./pages/NetworkStatistics"));
-const IdentityVerifyPage = lazy(() => import("./components/IdentityVerifyPage"));
-const NetworkStatistics = lazy(() => import("./components/NetworkStatistics"));
-const ActivityFeed = lazy(() => import("./components/ActivityFeed"));
-const CustomizableDashboard = lazy(() => import("./components/CustomizableDashboard"));
-const PrivacySettings = lazy(() => import("./components/privacy/PrivacySettings"));
-const BiometricDeviceManager = lazy(() => import("./components/BiometricDeviceManager"));
-const NotificationPreferences = lazy(() => import("./components/NotificationPreferences"));
+// Tab panels are route-like application surfaces. Each one is split into its
+// own chunk (Vite names chunks after the module; the webpackChunkName hints
+// keep names stable if the bundler is ever swapped). Already-loaded chunks
+// render without a Suspense fallback, and failed chunks can be retried.
+const IdentityPanel = lazyWithPreload(() => import(/* webpackChunkName: "identity" */ "./components/IdentityPanel"));
+const CredentialsPanel = lazyWithPreload(() => import(/* webpackChunkName: "credentials" */ "./components/CredentialsPanel"));
+const IssuerDashboard = lazyWithPreload(() => import(/* webpackChunkName: "issuer-dashboard" */ "./pages/IssuerDashboard"));
+const CredentialRecipientVerify = lazyWithPreload(() => import(/* webpackChunkName: "credential-verify" */ "./components/CredentialRecipientVerify"));
+const IdentityVerifyPage = lazyWithPreload(() => import(/* webpackChunkName: "identity-verify" */ "./components/IdentityVerifyPage"));
+const NetworkStatistics = lazyWithPreload(() => import(/* webpackChunkName: "network-statistics" */ "./components/NetworkStatistics"));
+const ActivityFeed = lazyWithPreload(() => import(/* webpackChunkName: "activity-feed" */ "./components/ActivityFeed"));
+const CustomizableDashboard = lazyWithPreload(() => import(/* webpackChunkName: "dashboard" */ "./pages/CustomizableDashboard"));
+const PrivacySettings = lazyWithPreload(() => import(/* webpackChunkName: "privacy-settings" */ "./components/PrivacySettings"));
+const BiometricDeviceManager = lazyWithPreload(() => import(/* webpackChunkName: "biometric-devices" */ "./components/BiometricDeviceManager"));
+const NotificationPreferences = lazyWithPreload(() => import(/* webpackChunkName: "notification-preferences" */ "./components/NotificationPreferences"));
 const { isShareLinkExpired } = await import("./components/privacy/shareLinks");
 
-const preloadCredentialsPanel = () => {
-  void import("./components/CredentialsPanel");
-};
-const preloadCredentialRecipientVerify = () => {
-  void import("./components/CredentialRecipientVerify");
-};
-const preloadNetworkStatistics = () => {
-  void import("./components/NetworkStatistics");
-};
-const preloadActivityFeed = () => {
-  void import("./components/ActivityFeed");
-};
-const preloadCustomizableDashboard = () => {
-  void import("./components/CustomizableDashboard");
-};
-const preloadPrivacySettings = () => {
-  void import("./components/privacy/PrivacySettings");
-};
-const preloadBiometricDeviceManager = () => {
-  void import("./components/BiometricDeviceManager");
-};
+const preloadCredentialsPanel = () => void CredentialsPanel.preload();
+const preloadCredentialRecipientVerify = () => void CredentialRecipientVerify.preload();
+const preloadNetworkStatistics = () => void NetworkStatistics.preload();
+const preloadActivityFeed = () => void ActivityFeed.preload();
+const preloadCustomizableDashboard = () => void CustomizableDashboard.preload();
+const preloadPrivacySettings = () => void PrivacySettings.preload();
+const preloadBiometricDeviceManager = () => void BiometricDeviceManager.preload();
+
+/** Critical routes (dashboard, profile/identity) are fetched once the browser is idle. */
+function usePreloadCriticalRoutes() {
+  useEffect(
+    () =>
+      onIdle(() => {
+        void IdentityPanel.preload().catch(() => undefined);
+        void CustomizableDashboard.preload().catch(() => undefined);
+      }),
+    [],
+  );
+}
 import WalletButton from "./components/WalletButton";
 import QRScanner from "./components/QRScanner";
 import { TourProvider, useTour } from "./context/TourContext";
@@ -113,7 +97,6 @@ const SUPPORTED_LOCALES: { code: string; label: string }[] = [
 ];
 
 export enum Tab {
-  Dashboard = "dashboard",
   Identity = "identity",
   Credentials = "credentials",
   IssuerAnalytics = "issuerAnalytics",
@@ -122,6 +105,7 @@ export enum Tab {
   CredentialAnalytics = "credentialAnalytics",
   Dashboard = "dashboard",
   Privacy = "privacy",
+  Admin = "admin",
   ConnectedAccounts = "connectedAccounts",
 }
 
@@ -135,6 +119,7 @@ const TAB_ORDER: Tab[] = [
   Tab.Dashboard,
   Tab.Privacy,
   Tab.ConnectedAccounts,
+  Tab.Admin,
 ];
 
 // #1264: dismissible mobile install banner. Hidden when the app is already
@@ -207,7 +192,12 @@ function InstallPromptBanner() {
 }
 
 function AppContent() {
+  usePreloadCriticalRoutes();
   const [tab, setTab] = useState<Tab>(Tab.Identity);
+  // #FE-73: report tab switches as (identifier-free) page views.
+  useEffect(() => {
+    trackVirtualPage(tab);
+  }, [tab]);
   const tabRefs = useRef<Partial<Record<Tab, HTMLButtonElement | null>>>({});
   const [activeNetwork, setActiveNetwork] = useState<NetworkName>(getActiveNetwork);
   const [verifyId, setVerifyId] = useState<string | null>(null);
@@ -561,6 +551,7 @@ function AppContent() {
           <h1>{t("app.title")}</h1>
           <p>{t("app.subtitle")}</p>
         </div>
+        <WalletBalance account={wallet.publicKey} network={activeNetwork} label={networkConfig.label} />
         <button
           ref={menuButtonRef}
           type="button"
@@ -641,7 +632,7 @@ function AppContent() {
               </span>
             </span>
           )}
-          <TourRestartButton />
+          <DiscoveryTour />
           <VoiceCommandButton voice={voice} />
           <button
             type="button"
@@ -857,44 +848,12 @@ function AppContent() {
           >
             {t(`tabs.${name}`)}
           </button>
-        </div>
-      )}
-
-      <div className="tabs">
-        <button
-          className={`tab ${tab === Tab.Dashboard ? "active" : ""}`}
-          onClick={() => setTab(Tab.Dashboard)}
-        >
-          Dashboard
-        </button>
-        <button
-          className={`tab ${tab === Tab.Identity ? "active" : ""}`}
-          onClick={() => setTab(Tab.Identity)}
-        >
-          {t("tabs.identity")}
-        </button>
-        <button
-          className={`tab ${tab === Tab.Credentials ? "active" : ""}`}
-          onClick={() => setTab(Tab.Credentials)}
-        >
-          {t("tabs.credentials")}
-        </button>
-      </div>
-
-      <ErrorBoundary>
-        {tab === Tab.Dashboard && (
-          <DashboardOverview address={wallet.publicKey} config={networkConfig} />
-        )}
-        {tab === Tab.Identity && <IdentityPanel />}
-        {tab === Tab.Credentials && (
-          <CredentialsPanel verifyId={verifyId} />
-        )}
-      </ErrorBoundary>
         ))}
       </div>
 
       <main id="main-content" tabIndex={-1}>
         <ErrorBoundary>
+          <ChunkErrorBoundary resetKey={tab}>
           <Suspense fallback={<LoadingFallback />}>
           <ViewTransition viewKey={tab}>
           <div
@@ -1065,10 +1024,11 @@ function AppContent() {
             data-tour="panel-admin"
             hidden={tab !== Tab.Admin}
           >
-            {tab === Tab.Admin && <AdminIdentityTable />}
+            {tab === Tab.Admin && <><BatchRevoke/><AdminIdentityTable /></>}
           </div>
           </ViewTransition>
           </Suspense>
+          </ChunkErrorBoundary>
         </ErrorBoundary>
       </main>
     </div>
@@ -1077,6 +1037,8 @@ function AppContent() {
 }
 
 export default function App() {
+  const route=publicIdentityRoute(window.location.pathname);
+  if(route) return route;
   // #1356: public `/verify/:did` link for third parties.
   const verifyDid = parseVerifyPath(window.location.pathname);
   if (verifyDid) {
@@ -1086,6 +1048,8 @@ export default function App() {
       </Suspense>
     );
   }
+  return <TourProvider><AppContent/><TourOverlayWrapper/></TourProvider>;
+}
 function TourOverlayWrapper() {
   const { status, path, skip, complete } = useTour();
   return (
@@ -1117,9 +1081,3 @@ function TourRestartButton() {
     </button>
   );
 }
-
-export default function App() {
-  return (
-    <TourProvider>
-      <CollaborationProvider
-        webs

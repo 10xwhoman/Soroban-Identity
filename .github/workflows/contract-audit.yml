@@ -1,0 +1,97 @@
+# Issue #1559: automated contract security audit. Required status check:
+# mark "Contract security audit / audit" as required in branch protection
+# so any finding blocks the merge.
+name: Contract security audit
+on:
+  pull_request:
+    paths: ["contracts/**", "scripts/check_require_auth.py", ".github/workflows/contract-audit.yml"]
+  push:
+    branches: [main]
+    paths: ["contracts/**"]
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: contract-audit-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: clippy }
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: contracts }
+      - uses: taiki-e/install-action@v2
+        with: { tool: cargo-audit }
+
+      - name: cargo-audit (known vulnerable dependencies)
+        id: audit
+        working-directory: contracts
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo audit --deny warnings 2>&1 | tee ../cargo-audit.txt
+          # Every advisory id is linked to https://rustsec.org/advisories/<id>
+          grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' ../cargo-audit.txt | sort -u \
+            | sed 's#.*#- https://rustsec.org/advisories/&#' > ../advisories.txt || true
+
+      - name: cargo-clippy (deny warnings + Soroban lints)
+        id: clippy
+        working-directory: contracts
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --lib -- -D warnings \
+            -D clippy::dbg_macro -D clippy::todo -D clippy::unimplemented \
+            -D clippy::panic_in_result_fn -W clippy::arithmetic_side_effects \
+            2>&1 | tee ../clippy.txt
+
+      - name: Missing require_auth() check
+        id: auth
+        continue-on-error: true
+        env: { AUTH_REPORT: require-auth-report.md }
+        run: python3 scripts/check_require_auth.py contracts
+
+      - name: Build report
+        if: always()
+        run: |
+          {
+            echo "## Contract security audit"
+            echo
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| cargo-audit | ${{ steps.audit.outcome }} |"
+            echo "| cargo-clippy | ${{ steps.clippy.outcome }} |"
+            echo "| require_auth | ${{ steps.auth.outcome }} |"
+            echo
+            if [ -s advisories.txt ]; then echo "### Advisories"; cat advisories.txt; echo; fi
+            if [ "${{ steps.clippy.outcome }}" != "success" ]; then
+              echo "### Clippy (first 40 findings)"; echo '```'
+              grep -E '^(error|warning)' clippy.txt | head -40; echo '```'
+            fi
+            cat require-auth-report.md 2>/dev/null
+          } > audit-report.md
+          cat audit-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post PR review comment
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = require('fs').readFileSync('audit-report.md', 'utf8');
+            const failed = ['${{ steps.audit.outcome }}', '${{ steps.clippy.outcome }}', '${{ steps.auth.outcome }}'].includes('failure');
+            await github.rest.pulls.createReview({
+              ...context.repo,
+              pull_number: context.issue.number,
+              event: 'COMMENT',
+              body: (failed ? ':x: ' : ':white_check_mark: ') + body,
+            });
+
+      - name: Fail on any finding
+        if: steps.audit.outcome == 'failure' || steps.clippy.outcome == 'failure' || steps.auth.outcome == 'failure'
+        run: |
+          echo "::error::Contract security audit failed; see the PR review comment."
+          exit 1

@@ -16,7 +16,7 @@
  *   - hit/miss counters
  */
 
-const { EventEmitter } = require('events');
+import {EventEmitter} from "node:events";
 
 const DEFAULT_TTL_MS = 60 * 1000;
 
@@ -513,7 +513,7 @@ function getCacheStats() {
   return singleton ? singleton.getStats() : null;
 }
 
-module.exports = {
+export {
   CacheManager,
   LruCache,
   TTL_POLICIES,

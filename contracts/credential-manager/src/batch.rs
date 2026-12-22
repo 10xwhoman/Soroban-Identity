@@ -78,9 +78,11 @@ pub struct MerkleProof {
 /// verification, so a proof can never disagree with the tree that produced it.
 /// `left` and `right` are concatenated and hashed with the contract's standard
 /// SHA-256 hashing, matching the hashing used elsewhere for credential ids.
-pub(crate) fn hash_merkle_pair(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
-    let mut bytes = soroban_sdk::Bytes::from_array(env, &left.to_array());
-    bytes.extend_from_array(&right.to_array());
+fn hash_merkle_pair(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
+    let mut buf = [0u8; 64];
+    buf[0..32].copy_from_slice(&left.to_array());
+    buf[32..64].copy_from_slice(&right.to_array());
+    let bytes = soroban_sdk::Bytes::from_array(env, &buf);
     env.crypto().sha256(&bytes).to_bytes()
 }
 

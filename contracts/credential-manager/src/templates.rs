@@ -6,7 +6,7 @@ use soroban_sdk::{
     Symbol, Vec,
 };
 
-use crate::{ContractError, CredentialManager, CredentialManagerClient, CredentialType, CredentialManagerArgs};
+use crate::{ContractError, CredentialManager, CredentialManagerArgs, CredentialManagerClient, CredentialType};
 
 const TMPL: Symbol = symbol_short!("TMPL");
 const TMPLV: Symbol = symbol_short!("TMPLV");
@@ -278,13 +278,15 @@ impl CredentialManager {
 }
 
 impl CredentialManager {
-    /// The newest version of `template_id`, if it exists. Templates live
-    /// under `(TMPLV, id, version)` with `(TMPLL, id)` naming the latest.
-    fn latest_template(env: &Env, template_id: u32) -> Option<CredentialTemplate> {
-        let version: u32 = env.storage().persistent().get(&(TMPLL, template_id))?;
-        env.storage()
-            .persistent()
-            .get(&(TMPLV, template_id, version))
+    /// Copy a rule string into a fixed buffer (no_std has no `to_string`).
+    fn rule_buf(rule: &String) -> Result<([u8; 128], usize), ContractError> {
+        let n = rule.len() as usize;
+        if n > 128 {
+            return Err(ContractError::InvalidTemplateRules);
+        }
+        let mut buf = [0u8; 128];
+        rule.copy_into_slice(&mut buf[..n]);
+        Ok((buf, n))
     }
 
     fn store_template(env: &Env, template: &CredentialTemplate) {
@@ -298,7 +300,11 @@ impl CredentialManager {
 
     fn validate_rules(env: &Env, rules: &Vec<String>) -> Result<(), ContractError> {
         for rule in rules.iter() {
-            Self::split_rule(env, &rule)?;
+            let (buf, n) = Self::rule_buf(&rule)?;
+            let s = &buf[..n];
+            if s.is_empty() || !s.contains(&b':') {
+                return Err(ContractError::InvalidTemplateRules);
+            }
         }
         Ok(())
     }
@@ -340,8 +346,12 @@ impl CredentialManager {
             }
         }
         for rule in template.validation_rules.iter() {
-            let (key, kind) = Self::split_rule(env, &rule)?;
-            if kind == String::from_str(env, "required") && !claims.contains_key(key) {
+            let (buf, n) = Self::rule_buf(&rule)?;
+            let s = &buf[..n];
+            let pos = s.iter().position(|b| *b == b':').ok_or(ContractError::InvalidTemplateRules)?;
+            let (key, kind) = (&s[..pos], &s[pos + 1..]);
+            let key = core::str::from_utf8(key).map_err(|_| ContractError::InvalidTemplateRules)?;
+            if kind == b"required" && !claims.contains_key(String::from_str(env, key)) {
                 return Err(ContractError::TemplateValidationFailed);
             }
         }

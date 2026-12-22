@@ -8,7 +8,7 @@ use soroban_sdk::{
     contractimpl, contracttype, symbol_short, token, vec, Address, BytesN, Env, IntoVal, Symbol, Vec,
 };
 
-use crate::{ContractError, CredentialManager, EVENT_VERSION, CredentialManagerArgs, CredentialManagerClient};
+use crate::{ContractError, CredentialManager, CredentialManagerArgs, CredentialManagerClient, EVENT_VERSION};
 
 /// Cached verification results live for ~1 hour (5s ledgers).
 const CACHE_TTL: u32 = 720;

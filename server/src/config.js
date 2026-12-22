@@ -576,6 +576,8 @@ export function loadConfig(env = process.env) {
     accountLinksAppUrl: env.ACCOUNT_LINKS_APP_URL ?? "",
     githubClientId: env.GITHUB_CLIENT_ID ?? "",
     githubClientSecret: env.GITHUB_CLIENT_SECRET ?? "",
+    // Issuer address the server submits GitHub link attestations as (#1548). Empty disables linking.
+    githubAttestationIssuer: env.SOROBAN_GITHUB_ATTESTATION_ISSUER ?? "",
     githubRedirectUri: env.GITHUB_REDIRECT_URI ?? "",
     notificationEmail: env.NOTIFICATION_EMAIL ?? "",
     subjectNotificationEmails: parseJson(env.SUBJECT_NOTIFICATION_EMAILS, {}),
