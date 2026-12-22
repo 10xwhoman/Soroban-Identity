@@ -1,0 +1,115 @@
+/* In-app notification inbox (#1458). */
+.notification-inbox {
+  position: relative;
+  display: inline-block;
+}
+
+.notification-inbox__toggle {
+  position: relative;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 4px 8px;
+  cursor: pointer;
+  font-size: 1rem;
+}
+
+.notification-inbox__toggle:focus-visible {
+  outline: 2px solid var(--focus-ring, #2563eb);
+  outline-offset: 2px;
+}
+
+.notification-inbox__badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 18px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: var(--error, #dc2626);
+  color: #fff;
+  font-size: 0.7rem;
+  line-height: 18px;
+  text-align: center;
+}
+
+.notification-inbox__panel {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 50;
+  width: min(360px, 90vw);
+  max-height: 420px;
+  overflow-y: auto;
+  background: var(--surface, #fff);
+  color: var(--text, #111827);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.15);
+}
+
+.notification-inbox__header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border, #e5e7eb);
+}
+
+.notification-inbox__empty {
+  margin: 0;
+  padding: 12px;
+  font-size: 0.9rem;
+  opacity: 0.75;
+}
+
+.notification-inbox__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.notification-inbox__item button {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--border, #e5e7eb);
+  padding: 10px 12px;
+  cursor: pointer;
+  color: inherit;
+}
+
+.notification-inbox__item.is-unread .notification-inbox__title {
+  font-weight: 600;
+}
+
+.notification-inbox__item.is-read .notification-inbox__title {
+  font-weight: 400;
+  opacity: 0.7;
+}
+
+.notification-inbox__body {
+  font-size: 0.85rem;
+  opacity: 0.85;
+}
+
+.notification-inbox__item time {
+  font-size: 0.75rem;
+  opacity: 0.6;
+}
+
+.notification-inbox .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
