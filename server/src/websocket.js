@@ -695,7 +695,7 @@ function subjectFromEvent(event, attestationSubjects = new Map()) {
   }
   const tupleSubject = Array.isArray(value)
     ? (topic[0] === 'IDENTITY'
-      ? (['did_crtd', 'did_upd'].includes(topic[1])
+      ? (['did_crtd', 'did_upd', 'meta_upd'].includes(topic[1])
         ? (isVersionedTuple(value) ? value[2] : value[1])
         : (isVersionedTuple(value) ? value[1] : value[0]))
       : ((['ATTEST', 'ATISSUE', 'ATREVOKE'].includes(topic[0]) || (topic[0] === 'CRED' && topic[1] === 'issued')) && isVersionedTuple(value)
@@ -766,7 +766,7 @@ function contractEventAction(event) {
   if (contract === 'IDENTITY') {
     if (action === 'deact' || action === 'deactivated') return 'deactivated';
     if (action === 'did_crtd') return 'created';
-    if (action === 'did_upd') return 'updated';
+    if (action === 'did_upd' || action === 'meta_upd') return 'updated';
     return ['created', 'updated'].includes(action) ? action : undefined;
   }
   if (['ATISSUE', 'issued'].includes(action) || contract === 'ATISSUE') return 'issued';
@@ -777,6 +777,11 @@ function contractEventAction(event) {
 
 function identityPayload(action, value, topicAction) {
   if (Array.isArray(value)) {
+    // #1566: new in event schema v1, so there is no unversioned form to handle.
+    if (topicAction === 'meta_upd') {
+      const [, controller, did, previousCid, cid, version, timestamp] = value;
+      return { controller, did, previousCid: previousCid ?? null, cid, version, timestamp };
+    }
     if (['did_crtd', 'did_upd'].includes(topicAction)) {
       const offset = isVersionedTuple(value) ? 1 : 0;
       return {
