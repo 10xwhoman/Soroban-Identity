@@ -41,7 +41,8 @@ describe("ProfilePictureUpload (#1258)", () => {
     });
     fireEvent.click(screen.getByTestId("avatar-submit"));
 
-    await waitFor(() => expect(onLinked).toHaveBeenCalledWith("bafy-avatar"));
+    // jsdom has no canvas, so no placeholder is built (null).
+    await waitFor(() => expect(onLinked).toHaveBeenCalledWith("bafy-avatar", null));
     expect(m.uploadAvatar).toHaveBeenCalledTimes(1);
     const preview = await screen.findByTestId("avatar-preview");
     expect(preview.getAttribute("src")).toContain("bafy-avatar");

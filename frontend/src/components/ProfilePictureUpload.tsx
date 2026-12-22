@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { AvatarUploadError, uploadAvatar } from "../services/avatarUpload";
+import { buildAvatarPlaceholder } from "../utils/avatarPlaceholder";
 
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 
@@ -16,7 +17,7 @@ interface ProfilePictureUploadProps {
   /** Existing CID, when the DID already has an avatar. */
   currentCid?: string | null;
   /** Persists the CID to the DID. Called only after a successful upload. */
-  onLinked: (cid: string) => Promise<void>;
+  onLinked: (cid: string, placeholder: string | null) => Promise<void>;
   /** Injectable for tests. */
   upload?: typeof uploadAvatar;
 }
@@ -63,8 +64,9 @@ export function ProfilePictureUpload({
     setBusy(true);
     setError(null);
     try {
+      const placeholder = await buildAvatarPlaceholder(file);
       const uploaded = await upload(file);
-      await onLinked(uploaded);
+      await onLinked(uploaded, placeholder);
       setCid(uploaded);
       setFile(null);
     } catch (err) {

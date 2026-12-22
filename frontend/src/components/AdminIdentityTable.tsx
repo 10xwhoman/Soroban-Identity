@@ -1,4 +1,6 @@
 import React, { useMemo, useState } from 'react';
+import { ProgressiveAvatar } from './ProgressiveAvatar';
+import { avatarGatewayUrl } from '../utils/avatarUrl';
 
 export type IdentityStatus = 'active' | 'suspended';
 
@@ -9,6 +11,10 @@ export interface ManagedIdentity {
   label: string;
   status: IdentityStatus;
   createdAt: string;
+  /** IPFS CID of the profile picture, when the DID has one. */
+  avatarCid?: string | null;
+  /** Low-resolution placeholder data URL stored with the avatar (issue #1550). */
+  avatarPlaceholder?: string | null;
 }
 
 export interface AdminIdentityTableProps {
@@ -168,6 +174,14 @@ export default function AdminIdentityTable({
             visible.map((identity) => (
               <tr key={identity.id}>
                 <td>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <ProgressiveAvatar
+                      did={identity.did}
+                      src={avatarGatewayUrl(identity.avatarCid)}
+                      placeholder={identity.avatarPlaceholder ?? null}
+                      size={32}
+                    />
+                  <div>
                   {editingId === identity.id ? (
                     <input
                       value={editDraft.label}
@@ -180,6 +194,8 @@ export default function AdminIdentityTable({
                       <div style={{ fontSize: '0.8rem', opacity: 0.75 }}>{identity.did}</div>
                     </>
                   )}
+                  </div>
+                  </div>
                 </td>
                 <td>
                   {editingId === identity.id ? (
