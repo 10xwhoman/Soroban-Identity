@@ -18,7 +18,11 @@
   "wallet": {
     "connect": "Connecter le Portefeuille",
     "disconnect": "Déconnecter",
-    "connecting": "Connexion…"
+    "connecting": "Connexion…",
+    "disconnectTitle": "Déconnecter le portefeuille ?",
+    "disconnectMessage": "{{address}} sera dissocié de cette application. Vous devrez le reconnecter pour continuer.",
+    "disconnectPrompt": "Saisissez {{word}} pour confirmer",
+    "disconnectCancel": "Annuler"
   },
   "identity": {
     "resolveDid": "Résoudre le DID",
