@@ -89,6 +89,13 @@ test("disconnecting the wallet returns to the connect state", async ({ page }) =
   await page.getByRole("button", { name: /Wallet account GA7Q/ }).click();
   await page.getByRole("menuitem", { name: /Disconnect wallet GA7Q/ }).click();
 
+  // Unlinking needs the word typed out (#1462).
+  const dialog = page.getByRole("alertdialog", { name: "Disconnect wallet?" });
+  const confirm = dialog.getByRole("button", { name: "Disconnect" });
+  await expect(confirm).toBeDisabled();
+  await dialog.getByLabel("Type DISCONNECT to confirm").fill("DISCONNECT");
+  await confirm.click();
+
   await expect(page.getByRole("button", { name: "Connect Freighter wallet" })).toBeVisible();
   await expect(page.getByRole("button", { name: /Wallet account GA7Q/ })).toHaveCount(0);
 });
