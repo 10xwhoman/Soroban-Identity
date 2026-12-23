@@ -193,6 +193,7 @@ import { MeteringService, meteringMiddleware, handleBillingRoutes } from "./bill
 import { createRequestDeduplication } from "./middleware/dedupe.js";
 import { createDelegationExpiryMiddleware } from "./middleware/delegation-expiry.js";
 import { createIdentityRouter } from "./routes/identity.js";
+import { metadataHistoryResponse } from "./metadata-history.js";
 import { verifyJwt } from "./jwt-auth.js";
 import { createIpfsStorage } from "./ipfs-storage.js";
 import { AccountLinksError, AccountLinksService } from "./account-links.js";
@@ -2601,6 +2602,12 @@ export function createApp({
             pagination,
           });
         }
+
+        // GET /identity/:did/metadata-history (#1566)
+        const metadataHistory = await metadataHistoryResponse({
+          method: req.method, url, pathname, config, db: dbClient,
+        });
+        if (metadataHistory) return sendJson(res, metadataHistory.status, metadataHistory.body);
 
         if (req.method === "GET" && pathname === "/notifications/summary") {
           if (!await requireAuth(req, res, config, ['admin:read'])) return;

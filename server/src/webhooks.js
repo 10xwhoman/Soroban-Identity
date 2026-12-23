@@ -157,7 +157,37 @@ export async function writeWebhooks(config, webhooks) {
   await writeAtomic(filePath, JSON.stringify({ webhooks }, null, 2));
 }
 
+/**
+ * Validate that a webhook URL is an absolute HTTPS URL (#1557).
+ *
+ * @param {string} url
+ * @returns {{ ok: true, url: string } | { ok: false, message: string }}
+ */
+export function validateWebhookUrl(url) {
+  if (typeof url !== 'string' || url.trim() === '') {
+    return { ok: false, message: 'Webhook url is required.' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { ok: false, message: 'Webhook url must be a valid absolute URL.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, message: 'Webhook url must use HTTPS.' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
 export async function createWebhookRecord(config, { url, events = ['*'], secret, authToken, description, tenant_id }) {
+  const checked = validateWebhookUrl(url);
+  if (!checked.ok) {
+    const error = new Error(checked.message);
+    error.code = 'INVALID_WEBHOOK_URL';
+    error.statusCode = 400;
+    throw error;
+  }
+  url = checked.url;
   const webhooks = await readWebhooks(config);
   const webhook = {
     id: `whk_${crypto.randomUUID()}`,
@@ -239,7 +269,9 @@ export async function readWebhookLogs(config, { webhookId = null, limit = 50, al
 export class WebhookDeliveryService {
   constructor(config, options = {}) {
     this.config = config;
-    this.maxRetries = options.maxRetries ?? 5;
+    this.maxRetries = options.maxRetries ?? 4;
+    // Fixed retry schedule (#1557): 1m, 5m, 25m after the initial attempt.
+    this.retryDelaysMs = options.retryDelaysMs ?? [60_000, 300_000, 1_500_000];
     this.baseDelayMs = options.baseDelayMs ?? 1000;
     this.maxDelayMs = options.maxDelayMs ?? 60000;
     this.concurrency = options.concurrency ?? 5;
@@ -378,12 +410,11 @@ export class WebhookDeliveryService {
       error: errorMessage,
     });
 
-    // Schedule retry with exponential backoff if failed
-    if (!success && attempt < this.maxRetries) {
-      const backoffDelay = Math.min(
-        this.baseDelayMs * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 200),
-        this.maxDelayMs
-      );
+    // Schedule retry using the fixed 1m / 5m / 25m schedule (#1557).
+    const scheduledDelay = this.retryDelaysMs[attempt - 1];
+    if (!success && scheduledDelay !== undefined) {
+      const backoffDelay = scheduledDelay;
+      // eslint-disable-next-line no-unused-vars
 
       logger.warn({
         deliveryId,

@@ -16,6 +16,7 @@
 @import "./navigation.css";
 @import "./touch.css";
 @import "./transitions.css";
+@import "./notification-inbox.css";
 
 /* ── Custom theming engine (#1107) ───────────────────────────────────────────
    The theme generator writes these custom properties onto :root (or a scoped

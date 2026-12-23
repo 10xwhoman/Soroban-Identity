@@ -24,6 +24,7 @@ Each `contract-event` message includes:
 | `IDENTITY,deact` | `[eventVersion: 1, controller: string, timestamp: number]` |
 | `IDENTITY,did_crtd` | `[eventVersion: 1, owner: string, did: string, metadataHash: bytes, timestamp: number]` |
 | `IDENTITY,did_upd` | `[eventVersion: 1, owner: string, did: string, metadataHash: bytes, timestamp: number]` |
+| `IDENTITY,meta_upd` | `[eventVersion: 1, owner: string, did: string, oldCid: string \| null, newCid: string, version: number, timestamp: number]` — `oldCid` is `null` on the first update; not emitted when the CID is unchanged. Indexed changes are listed by `GET /identity/{did}/metadata-history` |
 | `admin,xfer` | `[oldAdmin: string, newAdmin: string]` |
 
 The stable identity topics are the two-segment normalized topics
@@ -126,6 +127,7 @@ subscribe to explicit event types:
 | --- | --- | --- |
 | `IDENTITY,created` | `identity.created` | `{ controller, timestamp }` |
 | `IDENTITY,updated` | `identity.updated` | `{ controller, metadataHash }` |
+| `IDENTITY,meta_upd` | `identity.updated` | `{ controller, did, previousCid, cid, version, timestamp }` |
 | `IDENTITY,deact` / `IDENTITY,deactivated` | `identity.deactivated` | `{ controller, timestamp }` |
 | `ATTEST,ATISSUE` | `attestation.issued` | `{ id, subject?, claim?, issuer?, expiresAt? }` |
 | `ATTEST,ATREVOKE` | `attestation.revoked` | `{ id, subject? }` |

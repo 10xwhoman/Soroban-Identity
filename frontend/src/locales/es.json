@@ -17,7 +17,11 @@
   "wallet": {
     "connect": "Conectar Billetera",
     "disconnect": "Desconectar",
-    "connecting": "Conectando…"
+    "connecting": "Conectando…",
+    "disconnectTitle": "¿Desconectar la billetera?",
+    "disconnectMessage": "Se desvinculará {{address}} de esta aplicación. Tendrás que volver a conectarla para continuar.",
+    "disconnectPrompt": "Escribe {{word}} para confirmar",
+    "disconnectCancel": "Cancelar"
   },
   "identity": {
     "resolveDid": "Resolver DID",

@@ -1002,9 +1002,9 @@ impl Reputation {
         let dispute_id: u32 = env
             .storage()
             .instance()
-            .get::<_, u32>(&DISPUTE_CNT)
-            .unwrap_or(0)
-            .saturating_add(1);
+            .get(&DISPUTE_CNT)
+            .unwrap_or(0u32)
+            .saturating_add(1u32);
         env.storage().instance().set(&DISPUTE_CNT, &dispute_id);
 
         let dispute = Dispute {

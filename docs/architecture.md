@@ -31,6 +31,7 @@ Manages DID documents on-chain.
 | `accept_admin(new_admin)` | Step 2: accept a pending admin proposal (proposed admin only) |
 | `create_did(controller, metadata)` | Mint a new DID |
 | `update_did(controller, metadata)` | Update metadata |
+| `update_identity_metadata(owner, did, new_cid)` | Point a DID record at new off-chain metadata (owner only) |
 | `deactivate_did(controller)` | Soft-delete a DID |
 | `resolve_did(controller)` | Read a DID document |
 | `has_active_did(controller)` | Boolean check |
@@ -245,6 +246,7 @@ should be applied to any new function that performs a cross-contract call.
 |---|---|---|
 | `(IDENTITY, "created")` | `(controller: Address, timestamp: u64)` | `create_did` |
 | `(IDENTITY, "updated")` | `(controller: Address, metadata_hash: BytesN<32>)` | `update_did` |
+| `(IDENTITY, "meta_upd")` | `(version: u32, owner: Address, did: String, old_cid: Option<String>, new_cid: String, record_version: u32, timestamp: u64)` | `update_identity_metadata` |
 | `(IDENTITY, "deactivated")` | `(controller: Address, timestamp: u64)` | `deactivate_did` |
 
 ### credential-manager

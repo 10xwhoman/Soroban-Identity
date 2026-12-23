@@ -3625,6 +3625,60 @@
         "operationId": "getQuota"
       }
     },
+    "/identity/{did}/metadata-history": {
+      "get": {
+        "summary": "On-chain metadata CID history of a DID (#1566)",
+        "description": "Metadata CID changes stored by the event indexer, newest first. Each entry includes the CID it replaced.",
+        "parameters": [
+          {
+            "name": "did",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" },
+            "description": "DID (`did:stellar:G...`) or bare Stellar address."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Metadata changes, newest first; empty when none are indexed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "did": { "type": "string" },
+                    "count": { "type": "integer" },
+                    "events": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "eventId": { "type": "string" },
+                          "ledger": { "type": "integer" },
+                          "txHash": { "type": "string" },
+                          "owner": { "type": "string" },
+                          "previousCid": { "type": "string", "nullable": true, "description": "Null for the first CID set on a DID." },
+                          "cid": { "type": "string" },
+                          "version": { "type": "integer" },
+                          "timestamp": { "type": "integer", "description": "Ledger time in Unix seconds." }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "Invalid DID" },
+          "503": { "description": "The event index database is not configured" }
+        }
+      }
+    },
     "/events/poll": {
       "get": {
         "summary": "Long-poll for contract events (#750)",

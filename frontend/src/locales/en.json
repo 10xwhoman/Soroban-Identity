@@ -61,7 +61,11 @@
   "wallet": {
     "connect": "Connect Wallet",
     "disconnect": "Disconnect",
-    "connecting": "Connecting…"
+    "connecting": "Connecting…",
+    "disconnectTitle": "Disconnect wallet?",
+    "disconnectMessage": "This will unlink {{address}} from this app. You will need to reconnect it to continue.",
+    "disconnectPrompt": "Type {{word}} to confirm",
+    "disconnectCancel": "Cancel"
   },
   "identity": {
     "resolveDid": "Resolve DID",

@@ -10,6 +10,7 @@ use soroban_sdk::xdr::ToXdr;
 pub mod recovery;
 pub mod did_resolver;
 
+pub use did_resolver::{DidMethod, ResolvedDid};
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -91,18 +92,22 @@ pub enum ContractError {
     InvalidCid = 42,
     /// Issue #1561: `set_service_endpoint` would exceed [`MAX_SERVICES`] endpoints.
     TooManyServices = 43,
-    /// Not enough guardian approvals to complete a signer rotation.
+    /// Issue #879: not enough guardians approved the pending signer rotation.
     InsufficientGuardianApprovals = 44,
-    /// Caller is not authorized to propose or approve a signer rotation.
+    /// Issue #879: the caller is not authorized to approve or perform a signer rotation.
     SignerRotationNotAuthorized = 45,
-    /// No signer rotation is pending for this controller.
+    /// Issue #879: no signer rotation is pending for this controller.
     NoPendingSignerRotation = 46,
-    /// The signer rotation timelock has not yet elapsed.
+    /// Issue #879: the signer rotation is still within its timelock window.
     SignerRotationTimelockActive = 47,
     /// Issue #1558: the DID is frozen by the contract owner pending investigation.
     Frozen = 48,
     /// Issue #1558: `unfreeze_identity` was called on a DID that is not frozen.
     NotFrozen = 49,
+    /// `transfer_ownership` was called with the current controller as the new owner.
+    OwnershipTransferToSelf = 50,
+    /// `transfer_ownership` target already controls a DID.
+    OwnershipTransferTargetExists = 51,
 }
 
 /// Version returned by `ping` for deployment health checks.
@@ -178,6 +183,12 @@ pub const MAX_BATCH_UPDATE_SIZE: u32 = 20;
 /// Older revisions are dropped once this cap is reached (oldest first).
 pub const MAX_DID_HISTORY: u32 = 20;
 
+/// Issue #1566: length of a base32 CIDv1 with a sha2-256 digest, the shortest
+/// form IPFS produces in practice.
+const MIN_CID_LEN: u32 = 59;
+/// Issue #1566: upper bound that still fits a base32 CIDv1 with a 512-bit digest.
+const MAX_CID_LEN: u32 = 128;
+
 // ── Data types ────────────────────────────────────────────────────────────────
 
 #[contracttype]
@@ -247,6 +258,9 @@ pub struct DidRecord {
     pub active: bool,
     /// W3C DID Core `service` array, populated from the owner's DID document on resolve (#1561).
     pub services: Vec<ServiceEndpoint>,
+    /// CIDv1 of the off-chain metadata (name, bio, avatar). `None` until
+    /// [`IdentityRegistry::update_identity_metadata`] is first called (#1566).
+    pub cid: Option<String>,
 }
 
 #[contracttype]
@@ -1102,6 +1116,7 @@ impl IdentityRegistry {
             version: 1,
             active: true,
             services: Vec::new(&env),
+            cid: None,
         };
         storage.set(&key, &record);
         storage.extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
@@ -1165,6 +1180,69 @@ impl IdentityRegistry {
         Ok(())
     }
 
+    /// Points an existing, active DID at new off-chain metadata (#1566). Only
+    /// the owner can call this and must sign the transaction.
+    ///
+    /// Emits `(IDENTITY, "meta_upd")` with
+    /// `(EVENT_VERSION, owner, did, old_cid, new_cid, version, timestamp)`.
+    /// `old_cid` keeps the replaced value auditable; it is `None` the first time.
+    /// Passing the current CID is a no-op: no write, version bump or event.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment.
+    /// * `owner` - The DID owner (must sign).
+    /// * `did` - The DID string to update.
+    /// * `new_cid` - Base32 CIDv1 of the new metadata, e.g. `bafybei...`.
+    ///
+    /// # Errors
+    /// Returns [`ContractError::ContractPaused`] if the contract is paused.
+    /// Returns [`ContractError::InvalidDid`] if `did` is empty or malformed.
+    /// Returns [`ContractError::InvalidCid`] if `new_cid` is not a base32 CIDv1.
+    /// Returns [`ContractError::DidNotFound`] if the DID is not registered.
+    /// Returns [`ContractError::DidDeactivated`] if the DID is inactive.
+    /// Returns [`ContractError::Unauthorized`] if `owner` is not the DID owner.
+    /// Returns [`ContractError::Frozen`] if the owner's DID is frozen.
+    pub fn update_identity_metadata(
+        env: Env,
+        owner: Address,
+        did: String,
+        new_cid: String,
+    ) -> Result<(), ContractError> {
+        owner.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::validate_identity_did(&env, &did)?;
+        Self::validate_cid(&new_cid)?;
+
+        let storage = env.storage().persistent();
+        let key = Self::identity_key(&env, &did);
+        let mut record: DidRecord = storage.get(&key).ok_or(ContractError::DidNotFound)?;
+        if !record.active {
+            return Err(ContractError::DidDeactivated);
+        }
+        if record.owner != owner {
+            return Err(ContractError::Unauthorized);
+        }
+        Self::require_not_frozen(&env, &owner)?;
+
+        let old_cid = record.cid;
+        if old_cid.as_ref() == Some(&new_cid) {
+            return Ok(());
+        }
+
+        let now = env.ledger().timestamp();
+        record.cid = Some(new_cid.clone());
+        record.updated_at = now;
+        record.version = record.version.saturating_add(1);
+        storage.set(&key, &record);
+        storage.extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+
+        env.events().publish(
+            (IDENTITY, symbol_short!("meta_upd")),
+            (EVENT_VERSION, owner, did, old_cid, new_cid, record.version, now),
+        );
+        Ok(())
+    }
+
     /// Resolves a registered DID to its full on-chain document record.
     ///
     /// # Errors
@@ -1210,7 +1288,7 @@ impl IdentityRegistry {
     ) -> Result<(), ContractError> {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
-        did_resolver::register_method(&env, &method)
+        resolver::register_method(&env, &method)
     }
 
     /// Universal string-based DID resolver. Accepts a full DID string such as
@@ -1231,12 +1309,12 @@ impl IdentityRegistry {
         }
         // `did_resolver::resolve` returns `Result` and never panics on an
         // unknown DID; propagate the error to the caller instead of trapping.
-        did_resolver::resolve(&env, &did)
+        resolver::resolve(&env, &did)
     }
 
     /// Returns the list of DID methods currently supported by the resolver.
     pub fn get_did_methods(env: Env) -> Vec<DidMethod> {
-        did_resolver::get_methods(&env)
+        resolver::get_methods(&env)
     }
 
     // ── Identity freeze (#1558) ──────────────────────────────────────────────
@@ -1935,6 +2013,26 @@ impl IdentityRegistry {
             if did_bytes.get(i as u32) != Some(*expected) {
                 return Err(ContractError::UnsupportedDidMethod);
             }
+        }
+        Ok(())
+    }
+
+    /// Accepts only base32 (lowercase, unpadded) CIDv1 strings (#1579).
+    ///
+    /// `b` is the multibase prefix. The next two characters encode the version
+    /// byte `0x01` plus the top bits of the codec, so any CIDv1 with a
+    /// single-byte codec starts with `ba` followed by `e`..=`h`.
+    fn validate_cid(cid: &String) -> Result<(), ContractError> {
+        let len = cid.len();
+        if !(MIN_CID_LEN..=MAX_CID_LEN).contains(&len) {
+            return Err(ContractError::InvalidCid);
+        }
+        let mut buffer = [0u8; MAX_CID_LEN as usize];
+        let bytes = &mut buffer[..len as usize];
+        cid.copy_into_slice(bytes);
+        let is_v1 = bytes.starts_with(b"ba") && matches!(bytes[2], b'e'..=b'h');
+        if !is_v1 || !bytes.iter().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')) {
+            return Err(ContractError::InvalidCid);
         }
         Ok(())
     }
