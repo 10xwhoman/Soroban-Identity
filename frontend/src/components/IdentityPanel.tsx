@@ -26,6 +26,7 @@ import { RecoveryPhraseBackup } from './RecoveryPhraseBackup';
 import { ProfilePictureUpload } from './ProfilePictureUpload';
 import { ProgressiveAvatar } from './ProgressiveAvatar';
 import { avatarGatewayUrl } from '../utils/avatarUrl';
+import { avatarMetadata } from '../utils/avatarPlaceholder';
 import { IdentityClient, ReputationClient } from '../../../sdk/src';
 import { getNetworkConfig } from '../network';
 import ClaimVerificationBadge, { getClaimStatus } from './ClaimVerificationBadge';
@@ -308,7 +309,7 @@ export default function IdentityPanel({
     }
   };
 
-  const handleAvatarLinked = async (cid: string) => {
+  const handleAvatarLinked = async (cid: string, placeholder: string | null) => {
     if (!wallet.connected || !wallet.publicKey) {
       throw new Error('Connect your wallet to link a profile picture.');
     }
@@ -319,7 +320,7 @@ export default function IdentityPanel({
       args: [
         nativeToScVal(wallet.publicKey, { type: 'address' }),
         nativeToScVal(
-          { ...(resolvedDoc?.metadata ?? {}), avatar: `ipfs://${cid}` },
+          avatarMetadata(resolvedDoc?.metadata, cid, placeholder),
           { type: 'map' }
         ),
       ],
@@ -1299,6 +1300,7 @@ export default function IdentityPanel({
           <ProgressiveAvatar
             did={resolvedAddress}
             src={avatarGatewayUrl(resolvedDoc?.metadata?.avatar)}
+            placeholder={resolvedDoc?.metadata?.avatarPlaceholder ?? null}
             size={96}
           />
         )}

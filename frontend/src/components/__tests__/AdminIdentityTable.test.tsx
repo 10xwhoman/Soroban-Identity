@@ -27,6 +27,24 @@ const SAMPLE: ManagedIdentity[] = [
   },
 ];
 
+describe('admin avatars (issue #1550)', () => {
+  it('shows an avatar with the placeholder for an identity that has one', () => {
+    render(
+      <AdminIdentityTable
+        initialIdentities={[{ ...SAMPLE[0], avatarCid: 'bafyALICE', avatarPlaceholder: 'data:image/jpeg;base64,QQ' }]}
+      />,
+    );
+    const img = screen.getByRole('img', { name: 'Avatar for did:stellar:alice' });
+    expect(img).toBeInTheDocument();
+    expect(img.querySelector('img[src="data:image/jpeg;base64,QQ"]')).not.toBeNull();
+  });
+
+  it('shows initials when the identity has no avatar', () => {
+    render(<AdminIdentityTable initialIdentities={[SAMPLE[1]]} />);
+    expect(screen.getByRole('img', { name: 'Avatar for did:stellar:bob' })).toBeInTheDocument();
+  });
+});
+
 describe('filterIdentities', () => {
   it('matches DID, label and owner case-insensitively', () => {
     expect(filterIdentities(SAMPLE, 'BOB')).toHaveLength(1);
