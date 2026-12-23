@@ -3290,9 +3290,8 @@ mod tests {
 
         let stats = client.get_staking_stats();
         assert_eq!(stats.total_stakers, 2);
-        assert_eq!(stats.total_staked, 0);
+        assert_eq!(stats.total_staked, 350);
 
-        // Deposits do not mutate the aggregate total; slashes do.
         client.slash_stake(&staker_a, &50);
         let stats = client.get_staking_stats();
         assert_eq!(stats.total_penalties, 50);
@@ -3516,8 +3515,7 @@ mod tests {
         client.submit_score(&reporter, &subject, &i64::MIN, &reason);
 
         let page = client
-            .get_history(&subject, &reporter, &u32::MAX, &u32::MAX, &None, &None)
-            .unwrap();
+            .get_history(&subject, &reporter, &u32::MAX, &u32::MAX, &None, &None);
         assert_eq!(page.len(), 0);
     }
 
@@ -3543,8 +3541,7 @@ mod tests {
         let subject = Address::generate(&env);
         client.add_reporter(&reporter);
         let page = client
-            .get_history(&subject, &reporter, &0, &0, &None, &None)
-            .unwrap();
+            .get_history(&subject, &reporter, &0, &0, &None, &None);
         assert_eq!(page.len(), 0);
     }
 

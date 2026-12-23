@@ -564,6 +564,23 @@ mod tests {
     // handle_credential_revoked require a running reputation contract
     // instance and are better placed in integration tests.
 
+    /// Asserts `count` events were emitted and each payload starts with the
+    /// current schema version. Reads the XDR form: since soroban-sdk 22,
+    /// `events().all()` no longer yields `(contract, topics, data)` tuples.
+    fn assert_schema_versions(env: &Env, count: usize) {
+        use soroban_sdk::xdr::{ContractEventBody, ScVal};
+        let all = env.events().all();
+        let events = all.events();
+        assert_eq!(events.len(), count);
+        for event in events {
+            let ContractEventBody::V0(body) = &event.body;
+            let ScVal::Vec(Some(items)) = &body.data else {
+                panic!("event payload is not a tuple");
+            };
+            assert_eq!(items.first(), Some(&ScVal::U32(EVENT_SCHEMA_VERSION)));
+        }
+    }
+
     #[test]
     fn test_emit_staking_events() {
         let env = Env::default();
@@ -578,12 +595,7 @@ mod tests {
             emit_penalty_applied(&env, staker.clone(), 25, -3, 500);
         });
 
-        let events = env.events().all();
-        assert_eq!(events.len(), 5);
-        for (_, _, data) in events.iter() {
-            let (schema_version, _): (u32, i32) = data.try_into().unwrap();
-            assert_eq!(schema_version, EVENT_SCHEMA_VERSION);
-        }
+        assert_schema_versions(&env, 5);
     }
 
     #[test]
@@ -592,19 +604,17 @@ mod tests {
         let staker = Address::generate(&env);
         let delegatee = Address::generate(&env);
 
-        emit_stake_deposited(&env, staker.clone(), 1_000, 1_000, 10, 100);
-        emit_unstake_requested(&env, staker.clone(), 400, 1_100, 200);
-        emit_stake_withdrawn(&env, staker.clone(), 400, 600, 4, 1_200);
-        emit_stake_slashed(&env, staker.clone(), 100, 500, -5, 2, 1_300);
-        emit_rewards_distributed(&env, staker.clone(), 25, 500, 1_400);
-        emit_delegation_created(&env, staker.clone(), delegatee.clone(), 300, 1_500);
-        emit_delegation_revoked(&env, staker.clone(), delegatee.clone(), 300, 1_600);
+        let contract_id = env.register_contract(None, Reputation);
+        env.as_contract(&contract_id, || {
+            emit_stake_deposited(&env, staker.clone(), 1_000, 1_000, 10, 100);
+            emit_unstake_requested(&env, staker.clone(), 400, 1_100, 200);
+            emit_stake_withdrawn(&env, staker.clone(), 400, 600, 4, 1_200);
+            emit_stake_slashed(&env, staker.clone(), 100, 500, -5, 2, 1_300);
+            emit_rewards_distributed(&env, staker.clone(), 25, 500, 1_400);
+            emit_delegation_created(&env, staker.clone(), delegatee.clone(), 300, 1_500);
+            emit_delegation_revoked(&env, staker.clone(), delegatee.clone(), 300, 1_600);
+        });
 
-        let events = env.events().all();
-        assert_eq!(events.len(), 7);
-        for (_, _, data) in events.iter() {
-            let (schema_version, _): (u32, soroban_sdk::Val) = data.try_into().unwrap();
-            assert_eq!(schema_version, EVENT_SCHEMA_VERSION);
-        }
+        assert_schema_versions(&env, 7);
     }
 }

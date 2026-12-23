@@ -16,6 +16,9 @@ struct DelegationInput {
     revoke: bool,
 }
 
+/// About one year of 5-second ledgers.
+const MAX_LEDGER_ADVANCE: u32 = 6_307_200;
+
 libfuzzer_sys::fuzz_target!(|input: DelegationInput| {
     let env = Env::default();
     env.mock_all_auths();
@@ -41,7 +44,10 @@ libfuzzer_sys::fuzz_target!(|input: DelegationInput| {
     env.ledger().with_mut(|ledger| {
         ledger.sequence_number = ledger
             .sequence_number
-            .saturating_add(input.advance_after_grant)
+            // Cap the jump at ~1 year of ledgers: a sequence near u32::MAX
+            // makes the host reject every TTL extension as a mis-configured
+            // ledger, which no real network can reach (#1536).
+            .saturating_add(input.advance_after_grant % MAX_LEDGER_ADVANCE)
     });
     let _ = client.try_is_delegated(&controller, &delegate, &scope);
     if input.revoke {

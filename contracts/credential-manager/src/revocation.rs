@@ -1,332 +1,271 @@
-use soroban_sdk::{symbol_short, Address, BytesN, Env, Symbol, Vec};
-use crate::types::Credential;
-use crate::keys::{CRED, cred_key};
-use crate::revocation_registry::{
-    self, RevocationProof, RevocationStats,
-};
-use crate::errors::ContractError;
+//! Per-issuer bitmap revocation list (#1199).
+//!
+//! Every credential an issuer revokes is assigned a stable slot in that
+//! issuer's bitmap the first time it is seen. Slot `n` lives in word `n / 64`
+//! at bit `n % 64`. A proof carries the word containing the credential's bit;
+//! it verifies when that word still matches the stored one, so a proof taken
+//! before a later change to the same word is reported as stale (`false`).
+//!
+//! All functions return `Result` / `Option` instead of panicking so malformed
+//! state surfaces as a `ContractError` the fuzz targets can observe.
 
-pub fn revoke_credential(
-    env: &Env,
-    issuer: Address,
-    credential_id: BytesN<32>,
-) -> Result<(), ContractError> {
-    issuer.require_auth();
+use soroban_sdk::{contracttype, Address, BytesN, Env, Map};
 
-    let key = cred_key(&credential_id);
-    let mut cred: Credential = env
-        .storage()
+use crate::ContractError;
+
+/// Bits per bitmap word.
+pub const BITS_PER_WORD: u32 = 64;
+
+/// TTL for bitmap entries (~1 year of ledgers at 5s).
+const TTL_LEDGERS: u32 = 6_307_200;
+
+#[contracttype]
+#[derive(Clone)]
+enum RevBitKey {
+    /// Slot assigned to a credential in an issuer's bitmap.
+    Slot(Address, BytesN<32>),
+    /// Next free slot for an issuer.
+    NextSlot(Address),
+    /// Bitmap word `index` for an issuer.
+    Word(Address, u32),
+    /// Revocation reason recorded for a credential.
+    Reason(Address, BytesN<32>),
+    /// Aggregate counters for an issuer.
+    Stats(Address),
+}
+
+/// Proof that a credential's bit is (or is not) set in an issuer's bitmap.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevocationProof {
+    pub credential_id: BytesN<32>,
+    /// Slot index assigned to the credential.
+    pub index: u32,
+    /// Index of the bitmap word containing the credential's bit.
+    pub word_index: u32,
+    /// Bit position (0..63) within `word`.
+    pub bit_index: u32,
+    /// The bitmap word at the time the proof was generated.
+    pub word: u64,
+    /// Whether the bit is set (credential revoked).
+    pub revoked: bool,
+    /// Reason code recorded for the revocation, `0` when not revoked.
+    pub reason: u32,
+}
+
+/// Aggregate revocation statistics for an issuer.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevocationStats {
+    pub issuer: Address,
+    /// Number of credentials currently revoked in the bitmap.
+    pub total_revoked: u32,
+    /// Number of bitmap words currently allocated.
+    pub word_count: u32,
+    /// Revocation counts keyed by reason code.
+    pub by_reason: Map<u32, u32>,
+}
+
+/// Low-level bitmap page statistics for an issuer.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevocationBitmapStats {
+    pub issuer: Address,
+    /// Slots assigned so far.
+    pub tracked: u32,
+    /// Words allocated (`ceil(tracked / 64)`).
+    pub word_count: u32,
+    /// Bits currently set across all words.
+    pub set_bits: u32,
+    /// Slots the allocated words could hold.
+    pub capacity: u32,
+}
+
+/// Revocation status of a single credential.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevocationStatus {
+    pub credential_id: BytesN<32>,
+    pub revoked: bool,
+    pub reason_code: u32,
+}
+
+fn bump<K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(env: &Env, key: &K) {
+    env.storage()
         .persistent()
-        .get(&key)
-        .ok_or(ContractError::CredentialNotFound)?;
-
-    if cred.issuer != issuer {
-        return Err(ContractError::Unauthorized);
-    }
-
-    // Idempotent-safe: an already-revoked credential returns an error instead
-    // of panicking or silently succeeding.
-    if cred.revoked {
-        return Err(ContractError::AlreadyRevoked);
-    }
-
-    // Persist the revoked flag on the credential record *before* touching the
-    // bitmap registry. If the registry call were to fail or panic, the
-    // credential would otherwise be left in an inconsistent state where the
-    // record claims it is still valid while the bitmap says it is revoked.
-    cred.revoked = true;
-    env.storage().persistent().set(&key, &cred);
-
-    // Delegate to the bitmap-based revocation registry. The registry allocates
-    // (or reuses) a bitmap index for the credential and sets the bit, which is
-    // far cheaper than rewriting the full credential record.
-    revocation_registry::revoke(env, &issuer, &credential_id, symbol_short!("unspec"));
-
-    env.events().publish((CRED, symbol_short!("revoked")), credential_id);
-    Ok(())
+        .extend_ttl(key, TTL_LEDGERS, TTL_LEDGERS);
 }
 
-/// Issue #602: atomically revoke up to 50 credentials in one call.
-///
-/// Returns an error if `ids` contains more than 50 entries, if any credential
-/// is not found, if the caller is not the issuer of every credential, or if
-/// any credential is already revoked. No partial revocations are written.
-pub fn revoke_credentials_batch(
-    env: &Env,
-    issuer: Address,
-    ids: Vec<BytesN<32>>,
-    reason: Symbol,
-) -> Result<(), ContractError> {
-    issuer.require_auth();
-    if ids.len() > 50 {
-        return Err(ContractError::BatchTooLarge);
-    }
-
-    // Validate the whole batch before writing anything so the operation stays
-    // atomic: no partial revocations are persisted on failure.
-    for id in ids.iter() {
-        let key = cred_key(&id);
-        let cred: Credential = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .ok_or(ContractError::CredentialNotFound)?;
-        if cred.issuer != issuer {
-            return Err(ContractError::Unauthorized);
-        }
-        if cred.revoked {
-            return Err(ContractError::AlreadyRevoked);
-        }
-    }
-
-    // Mark every credential record as revoked first so the persistent state
-    // and the bitmap registry can never disagree, even if the registry call
-    // aborts partway through.
-    for id in ids.iter() {
-        let key = cred_key(&id);
-        let mut cred: Credential = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .ok_or(ContractError::CredentialNotFound)?;
-        cred.revoked = true;
-        env.storage().persistent().set(&key, &cred);
-    }
-
-    // Bitmap revocation is done in a single batched call for gas efficiency.
-    revocation_registry::revoke_batch(env, &issuer, &ids, reason.clone());
-
-    for id in ids.iter() {
-        env.events().publish(
-            (CRED, symbol_short!("revoked")),
-            (id, issuer.clone(), reason.clone()),
-        );
-    }
-    Ok(())
+fn load_stats(env: &Env, issuer: &Address) -> RevocationStats {
+    env.storage()
+        .persistent()
+        .get(&RevBitKey::Stats(issuer.clone()))
+        .unwrap_or(RevocationStats {
+            issuer: issuer.clone(),
+            total_revoked: 0,
+            word_count: 0,
+            by_reason: Map::new(env),
+        })
 }
 
-/// Returns true if the credential is marked revoked in the bitmap registry.
-pub fn is_revoked(env: &Env, issuer: &Address, credential_id: &BytesN<32>) -> bool {
-    revocation_registry::is_revoked(env, issuer, credential_id)
+fn slot_of(env: &Env, issuer: &Address, credential_id: &BytesN<32>) -> Option<u32> {
+    env.storage()
+        .persistent()
+        .get(&RevBitKey::Slot(issuer.clone(), credential_id.clone()))
 }
 
-/// Generates a bitmap-based revocation proof for a credential.
-pub fn generate_revocation_proof(
+fn word_at(env: &Env, issuer: &Address, word_index: u32) -> u64 {
+    env.storage()
+        .persistent()
+        .get(&RevBitKey::Word(issuer.clone(), word_index))
+        .unwrap_or(0)
+}
+
+/// Sets the credential's bit in the issuer's bitmap, assigning a slot on first
+/// use. Idempotent: revoking an already-set bit leaves counters unchanged.
+pub fn mark_revoked(
     env: &Env,
     issuer: &Address,
     credential_id: &BytesN<32>,
-) -> RevocationProof {
-    revocation_registry::generate_proof(env, issuer, credential_id)
-}
-
-/// Verifies a revocation proof against the on-chain bitmap state.
-pub fn verify_revocation_proof(env: &Env, issuer: &Address, proof: &RevocationProof) -> bool {
-    revocation_registry::verify_proof(env, issuer, proof)
-}
-
-/// Returns aggregate revocation statistics for an issuer.
-pub fn revocation_stats(env: &Env, issuer: &Address) -> RevocationStats {
-    revocation_registry::stats(env, issuer)
-}
-
-pub fn verify_credential(env: &Env, credential_id: BytesN<32>) -> bool {
-    let key = cred_key(&credential_id);
-    match env
-        .storage()
-        .persistent()
-        .get::<(Symbol, BytesN<32>), Credential>(&key)
-    {
-        None => false,
-        Some(cred) => {
-            if cred.revoked
-                || revocation_registry::is_revoked(env, &cred.issuer, &credential_id)
-            {
-                return false;
-            }
-            // Expiry edge case: a credential is considered expired once the
-            // ledger timestamp reaches `expires_at` (inclusive), so a
-            // credential expiring at timestamp T is invalid at T.
-            if cred.expires_at > 0 && env.ledger().timestamp() >= cred.expires_at {
-                return false;
-            }
-            true
+    reason: u32,
+) -> Result<(), ContractError> {
+    let slot = match slot_of(env, issuer, credential_id) {
+        Some(s) => s,
+        None => {
+            let next_key = RevBitKey::NextSlot(issuer.clone());
+            let next: u32 = env.storage().persistent().get(&next_key).unwrap_or(0);
+            let following = next.checked_add(1).ok_or(ContractError::InvalidInput)?;
+            env.storage().persistent().set(&next_key, &following);
+            bump(env, &next_key);
+            let slot_key = RevBitKey::Slot(issuer.clone(), credential_id.clone());
+            env.storage().persistent().set(&slot_key, &next);
+            bump(env, &slot_key);
+            next
         }
-    }
-}
-
-/// Verifies a credential on behalf of a delegate without ever panicking.
-///
-/// Returns `false` for missing, revoked, or expired credentials and for
-/// delegates that are not authorized by the credential's issuer.
-pub fn verify_credential_as_delegate(
-    env: &Env,
-    delegate: Address,
-    credential_id: BytesN<32>,
-) -> bool {
-    let key = cred_key(&credential_id);
-    let cred: Credential = match env.storage().persistent().get(&key) {
-        Some(c) => c,
-        None => return false,
     };
 
-    // Revoked credentials must always fail delegated verification, regardless
-    // of whether the delegate is the issuer itself or an authorized delegate.
-    if cred.revoked || revocation_registry::is_revoked(env, &cred.issuer, &credential_id) {
-        return false;
+    let word_index = slot / BITS_PER_WORD;
+    let mask = 1u64 << (slot % BITS_PER_WORD);
+    let word = word_at(env, issuer, word_index);
+    if word & mask != 0 {
+        return Ok(());
     }
 
-    if cred.issuer == delegate {
-        return verify_credential(env, credential_id);
-    }
+    let word_key = RevBitKey::Word(issuer.clone(), word_index);
+    env.storage().persistent().set(&word_key, &(word | mask));
+    bump(env, &word_key);
 
-    if !crate::delegation::is_delegate(env, &cred.issuer, &delegate) {
-        return false;
-    }
+    let reason_key = RevBitKey::Reason(issuer.clone(), credential_id.clone());
+    env.storage().persistent().set(&reason_key, &reason);
+    bump(env, &reason_key);
 
-    verify_credential(env, credential_id)
+    let mut stats = load_stats(env, issuer);
+    stats.total_revoked = stats.total_revoked.saturating_add(1);
+    stats.word_count = stats.word_count.max(word_index.saturating_add(1));
+    let count = stats.by_reason.get(reason).unwrap_or(0);
+    stats.by_reason.set(reason, count.saturating_add(1));
+    let stats_key = RevBitKey::Stats(issuer.clone());
+    env.storage().persistent().set(&stats_key, &stats);
+    bump(env, &stats_key);
+    Ok(())
 }
 
-/// Verifies a batch of credentials without ever panicking.
-///
-/// Returns a `Vec<bool>` aligned with `ids`; each entry is `false` for
-/// missing, revoked, or expired credentials.
-pub fn verify_credentials_batch(env: &Env, ids: Vec<BytesN<32>>) -> Vec<bool> {
-    let mut results: Vec<bool> = Vec::new(env);
-    for id in ids.iter() {
-        results.push_back(verify_credential(env, id));
-    }
-    results
+/// Whether the credential's bit is set. Unknown credentials are not revoked.
+pub fn is_revoked(
+    env: &Env,
+    issuer: &Address,
+    credential_id: &BytesN<32>,
+) -> Result<bool, ContractError> {
+    Ok(match slot_of(env, issuer, credential_id) {
+        Some(slot) => {
+            word_at(env, issuer, slot / BITS_PER_WORD) & (1u64 << (slot % BITS_PER_WORD)) != 0
+        }
+        None => false,
+    })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use soroban_sdk::testutils::Address as _;
-    use soroban_sdk::Env;
-
-    fn setup_credential(
-        env: &Env,
-        issuer: &Address,
-        credential_id: &BytesN<32>,
-        expires_at: u64,
-    ) {
-        let cred = Credential {
-            issuer: issuer.clone(),
-            subject: Address::generate(env),
-            revoked: false,
-            expires_at,
-            issued_at: env.ledger().timestamp(),
-        };
+/// Builds a proof for a credential that has a slot; `None` when the issuer's
+/// bitmap has never tracked it.
+pub fn build_proof(
+    env: &Env,
+    issuer: &Address,
+    credential_id: &BytesN<32>,
+) -> Result<Option<RevocationProof>, ContractError> {
+    let Some(slot) = slot_of(env, issuer, credential_id) else {
+        return Ok(None);
+    };
+    let word_index = slot / BITS_PER_WORD;
+    let bit_index = slot % BITS_PER_WORD;
+    let word = word_at(env, issuer, word_index);
+    let revoked = word & (1u64 << bit_index) != 0;
+    let reason = if revoked {
         env.storage()
             .persistent()
-            .set(&cred_key(credential_id), &cred);
+            .get(&RevBitKey::Reason(issuer.clone(), credential_id.clone()))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(Some(RevocationProof {
+        credential_id: credential_id.clone(),
+        index: slot,
+        word_index,
+        bit_index,
+        word,
+        revoked,
+        reason,
+    }))
+}
+
+/// Checks a proof against the issuer's current bitmap. Rejects proofs whose
+/// slot, coordinates or word no longer match, or that are internally
+/// inconsistent (claimed `revoked` disagrees with the bit in `word`).
+pub fn verify_proof(
+    env: &Env,
+    issuer: &Address,
+    proof: &RevocationProof,
+) -> Result<bool, ContractError> {
+    if proof.bit_index >= BITS_PER_WORD {
+        return Ok(false);
     }
-
-    #[test]
-    fn revoked_credential_fails_delegated_verification() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let issuer = Address::generate(&env);
-        let delegate = Address::generate(&env);
-        let id = BytesN::from_array(&env, &[7u8; 32]);
-
-        setup_credential(&env, &issuer, &id, 0);
-        crate::delegation::add_delegate(&env, &issuer, &delegate);
-
-        assert!(verify_credential_as_delegate(&env, delegate.clone(), id.clone()));
-
-        revoke_credential(&env, issuer.clone(), id.clone()).unwrap();
-
-        assert!(!verify_credential_as_delegate(&env, delegate.clone(), id.clone()));
-        assert!(!verify_credential_as_delegate(&env, issuer.clone(), id.clone()));
-        assert!(!verify_credential(&env, id.clone()));
+    let Some(slot) = slot_of(env, issuer, &proof.credential_id) else {
+        return Ok(false);
+    };
+    if slot != proof.index
+        || proof.word_index != slot / BITS_PER_WORD
+        || proof.bit_index != slot % BITS_PER_WORD
+    {
+        return Ok(false);
     }
-
-    #[test]
-    fn double_revocation_returns_error_without_panicking() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let issuer = Address::generate(&env);
-        let id = BytesN::from_array(&env, &[9u8; 32]);
-
-        setup_credential(&env, &issuer, &id, 0);
-        revoke_credential(&env, issuer.clone(), id.clone()).unwrap();
-        let err = revoke_credential(&env, issuer.clone(), id.clone()).unwrap_err();
-        assert_eq!(err, ContractError::AlreadyRevoked);
+    let bit_set = proof.word & (1u64 << proof.bit_index) != 0;
+    if bit_set != proof.revoked {
+        return Ok(false);
     }
+    Ok(word_at(env, issuer, proof.word_index) == proof.word)
+}
 
-    #[test]
-    fn missing_credential_returns_error_without_panicking() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let issuer = Address::generate(&env);
-        let id = BytesN::from_array(&env, &[3u8; 32]);
+/// Aggregate statistics for an issuer.
+pub fn stats(env: &Env, issuer: &Address) -> RevocationStats {
+    load_stats(env, issuer)
+}
 
-        let err = revoke_credential(&env, issuer.clone(), id.clone()).unwrap_err();
-        assert_eq!(err, ContractError::CredentialNotFound);
-        assert!(!verify_credential(&env, id.clone()));
-        assert!(!verify_credential_as_delegate(&env, issuer, id));
+/// Bitmap occupancy for an issuer.
+pub fn bitmap_stats(env: &Env, issuer: &Address) -> RevocationBitmapStats {
+    let tracked: u32 = env
+        .storage()
+        .persistent()
+        .get(&RevBitKey::NextSlot(issuer.clone()))
+        .unwrap_or(0);
+    let word_count = tracked.div_ceil(BITS_PER_WORD);
+    let mut set_bits = 0u32;
+    for i in 0..word_count {
+        set_bits = set_bits.saturating_add(word_at(env, issuer, i).count_ones());
     }
-
-    #[test]
-    fn expiry_edge_case_is_inclusive() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let issuer = Address::generate(&env);
-        let id = BytesN::from_array(&env, &[5u8; 32]);
-        let now = env.ledger().timestamp();
-
-        setup_credential(&env, &issuer, &id, now + 10);
-        assert!(verify_credential(&env, id.clone()));
-
-        env.ledger().set_timestamp(now + 10);
-        assert!(!verify_credential(&env, id));
-    }
-
-    #[test]
-    fn batch_revocation_is_atomic_on_failure() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let issuer = Address::generate(&env);
-        let id1 = BytesN::from_array(&env, &[1u8; 32]);
-        let id2 = BytesN::from_array(&env, &[2u8; 32]);
-
-        setup_credential(&env, &issuer, &id1, 0);
-        // id2 intentionally missing.
-
-        let mut ids = Vec::new(&env);
-        ids.push_back(id1.clone());
-        ids.push_back(id2.clone());
-
-        let err = revoke_credentials_batch(&env, issuer.clone(), ids, symbol_short!("test"))
-            .unwrap_err();
-        assert_eq!(err, ContractError::CredentialNotFound);
-        // No partial revocation should have been written.
-        assert!(verify_credential(&env, id1));
-    }
-
-    #[test]
-    fn batch_verification_handles_missing_and_revoked() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let issuer = Address::generate(&env);
-        let id1 = BytesN::from_array(&env, &[11u8; 32]);
-        let id2 = BytesN::from_array(&env, &[12u8; 32]);
-        let missing = BytesN::from_array(&env, &[13u8; 32]);
-
-        setup_credential(&env, &issuer, &id1, 0);
-        setup_credential(&env, &issuer, &id2, 0);
-        revoke_credential(&env, issuer.clone(), id2.clone()).unwrap();
-
-        let mut ids = Vec::new(&env);
-        ids.push_back(id1);
-        ids.push_back(id2);
-        ids.push_back(missing);
-
-        let results = verify_credentials_batch(&env, ids);
-        assert_eq!(results.len(), 3);
-        assert!(results.get(0).unwrap());
-        assert!(!results.get(1).unwrap());
-        assert!(!results.get(2).unwrap());
+    RevocationBitmapStats {
+        issuer: issuer.clone(),
+        tracked,
+        word_count,
+        set_bits,
+        capacity: word_count.saturating_mul(BITS_PER_WORD),
     }
 }

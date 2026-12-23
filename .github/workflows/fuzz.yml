@@ -149,6 +149,8 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          # cargo-fuzz runs libFuzzer from the repository root, so the corpus
+          # path must include the fuzz dir (#1536).
           cargo +nightly fuzz run --fuzz-dir fuzz ${{ matrix.target }} \
             --no-default-features --features ${{ matrix.contract }} \
             corpus/${{ matrix.target }} \

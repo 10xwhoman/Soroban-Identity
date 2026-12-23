@@ -18,6 +18,8 @@ const TSALE: Symbol = symbol_short!("TSALE");
 const TPAID: Symbol = symbol_short!("TPAID");
 
 /// Maximum depth of a template inheritance chain.
+/// Longest accepted `key:kind` validation rule, in bytes.
+const MAX_RULE_LEN: usize = 64;
 const MAX_INHERITANCE_DEPTH: u32 = 8;
 
 /// A reusable credential template.
@@ -69,7 +71,7 @@ impl CredentialManager {
         usage_fee: i128,
     ) -> Result<u32, ContractError> {
         owner.require_auth();
-        Self::require_issuer(&env, &owner);
+        Self::require_issuer(&env, &owner)?;
 
         if usage_fee < 0 {
             return Err(ContractError::InvalidTemplateRules);
@@ -77,7 +79,7 @@ impl CredentialManager {
         Self::validate_rules(&env, &validation_rules)?;
 
         if let Some(parent) = parent_id {
-            if !env.storage().persistent().has(&(TMPL, parent)) {
+            if Self::latest_template(&env, parent).is_none() {
                 return Err(ContractError::TemplateParentNotFound);
             }
         }
@@ -304,8 +306,29 @@ impl CredentialManager {
                 return Err(ContractError::InvalidTemplateRules);
             }
         }
-        let _ = env;
         Ok(())
+    }
+
+    /// Splits a `key:kind` rule into its two non-empty parts.
+    fn split_rule(env: &Env, rule: &String) -> Result<(String, String), ContractError> {
+        let len = rule.len() as usize;
+        if len == 0 || len > MAX_RULE_LEN {
+            return Err(ContractError::InvalidTemplateRules);
+        }
+        let mut buf = [0u8; MAX_RULE_LEN];
+        rule.copy_into_slice(&mut buf[..len]);
+        let bytes = &buf[..len];
+        let colon = bytes
+            .iter()
+            .position(|b| *b == b':')
+            .ok_or(ContractError::InvalidTemplateRules)?;
+        if colon == 0 || colon + 1 == len {
+            return Err(ContractError::InvalidTemplateRules);
+        }
+        let key = core::str::from_utf8(&bytes[..colon]).map_err(|_| ContractError::InvalidTemplateRules)?;
+        let kind =
+            core::str::from_utf8(&bytes[colon + 1..]).map_err(|_| ContractError::InvalidTemplateRules)?;
+        Ok((String::from_str(env, key), String::from_str(env, kind)))
     }
 
     fn validate_chain(
@@ -333,10 +356,7 @@ impl CredentialManager {
             }
         }
         if let Some(parent_id) = template.parent_id {
-            let parent: CredentialTemplate = env
-                .storage()
-                .persistent()
-                .get(&(TMPL, parent_id))
+            let parent = Self::latest_template(env, parent_id)
                 .ok_or(ContractError::TemplateParentNotFound)?;
             if parent.id == template.id {
                 return Err(ContractError::TemplateInheritanceCycle);
@@ -381,15 +401,13 @@ mod tests {
         let schema = vec![&env, String::from_str(&env, "name")];
         let rules = vec![&env, String::from_str(&env, "name:required")];
         let id = client
-            .register_template(&issuer, &None, &schema, &rules, &0)
-            .unwrap();
+            .register_template(&issuer, &None, &schema, &rules, &0);
 
         assert_eq!(client.get_template(&id).version, 1);
         assert!(!client.get_template(&id).published);
 
         let v2 = client
-            .publish_template_version(&id, &schema, &rules, &0)
-            .unwrap();
+            .publish_template_version(&id, &schema, &rules, &0);
         assert_eq!(v2, 2);
         assert_eq!(client.get_template(&id).version, 2);
         assert_eq!(client.get_template_version(&id, &1).schema, schema);
@@ -398,7 +416,7 @@ mod tests {
     #[test]
     fn test_invalid_rules_rejected() {
         let (env, issuer, client) = setup();
-        let res = client.register_template(
+        let res = client.try_register_template(
             &issuer,
             &None,
             &vec![&env],
@@ -418,8 +436,7 @@ mod tests {
                 &vec![&env, String::from_str(&env, "name")],
                 &vec![&env],
                 &0,
-            )
-            .unwrap();
+            );
         let child = client
             .register_template(
                 &issuer,
@@ -427,18 +444,17 @@ mod tests {
                 &vec![&env, String::from_str(&env, "dob")],
                 &vec![&env],
                 &0,
-            )
-            .unwrap();
+            );
 
         let mut claims = Map::new(&env);
         claims.set(String::from_str(&env, "name"), String::from_str(&env, "Alice"));
         claims.set(String::from_str(&env, "dob"), String::from_str(&env, "2000"));
-        assert!(client.validate_against_template(&child, &claims).is_ok());
+        assert!(client.try_validate_against_template(&child, &claims).is_ok());
 
         let mut missing = Map::new(&env);
         missing.set(String::from_str(&env, "dob"), String::from_str(&env, "2000"));
         assert_eq!(
-            client.validate_against_template(&child, &missing),
+            client.try_validate_against_template(&child, &missing),
             Err(Ok(ContractError::TemplateValidationFailed))
         );
     }
@@ -446,7 +462,7 @@ mod tests {
     #[test]
     fn test_missing_parent_rejected() {
         let (env, issuer, client) = setup();
-        let res = client.register_template(&issuer, &Some(999), &vec![&env], &vec![&env], &0);
+        let res = client.try_register_template(&issuer, &Some(999), &vec![&env], &vec![&env], &0);
         assert_eq!(res, Err(Ok(ContractError::TemplateParentNotFound)));
     }
 
@@ -460,20 +476,19 @@ mod tests {
                 &vec![&env, String::from_str(&env, "name")],
                 &vec![&env],
                 &100,
-            )
-            .unwrap();
-        client.list_template_for_sale(&id, &500).unwrap();
+            );
+        client.list_template_for_sale(&id, &500);
 
         let token_admin = Address::generate(&env);
         let token = env.register_stellar_asset_contract(token_admin);
         let buyer = Address::generate(&env);
         token::StellarAssetClient::new(&env, &token).mint(&buyer, &1000);
-        client.buy_template(&buyer, &id, &token).unwrap();
+        client.buy_template(&buyer, &id, &token);
         assert_eq!(token::Client::new(&env, &token).balance(&buyer), 500);
 
         let payer = Address::generate(&env);
         token::StellarAssetClient::new(&env, &token).mint(&payer, &1000);
-        client.use_template(&payer, &id, &token).unwrap();
+        client.use_template(&payer, &id, &token);
         assert_eq!(token::Client::new(&env, &token).balance(&payer), 900);
     }
 
@@ -488,8 +503,7 @@ mod tests {
                 &vec![&env, key.clone()],
                 &vec![&env],
                 &0,
-            )
-            .unwrap();
+            );
         let mut claims = Map::new(&env);
         claims.set(key, String::from_str(&env, "Alice"));
 
@@ -512,9 +526,8 @@ mod tests {
                 &vec![&env, String::from_str(&env, "name")],
                 &vec![&env],
                 &0,
-            )
-            .unwrap();
-        let res = client.issue_from_template(
+            );
+        let res = client.try_issue_from_template(
             &issuer, &Address::generate(&env), &id, &Map::new(&env),
             &BytesN::from_array(&env, &[1u8; 32]), &Bytes::new(&env), &0,
         );

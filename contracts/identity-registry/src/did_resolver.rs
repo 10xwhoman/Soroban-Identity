@@ -54,6 +54,7 @@ pub struct ResolvedDid {
     pub did: String,
     pub method: String,
     pub document: DidDocument,
+    pub resolved_at: u64,
 }
 
 fn stellar(env: &Env) -> DidMethod {
