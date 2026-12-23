@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { nativeToScVal, scValToNative } from "@stellar/stellar-sdk";
 import { getNetworkConfig } from "../network";
 import { useWalletContext } from "../context/WalletContext";
@@ -15,6 +15,34 @@ interface ClaimSubmissionFormProps {
 const CLAIM_TYPES = ["Kyc", "Reputation", "Achievement", "Custom"] as const;
 const MAX_EVIDENCE_BYTES = 1024 * 1024; // 1MB UI guard
 
+const STEPS = ["Claim Details", "Evidence Upload", "Review", "Confirm & Sign"] as const;
+const WIZARD_STORAGE_KEY = "claim-wizard-v1";
+
+interface WizardSnapshot {
+  step: number;
+  claimType: (typeof CLAIM_TYPES)[number];
+  claimValue: string;
+}
+
+function readWizardSnapshot(): WizardSnapshot | null {
+  try {
+    const raw = sessionStorage.getItem(WIZARD_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<WizardSnapshot>;
+    const step =
+      typeof parsed.step === "number" && parsed.step >= 0 && parsed.step < STEPS.length
+        ? Math.floor(parsed.step)
+        : 0;
+    const claimType = CLAIM_TYPES.includes(parsed.claimType as (typeof CLAIM_TYPES)[number])
+      ? (parsed.claimType as (typeof CLAIM_TYPES)[number])
+      : "Kyc";
+    const claimValue = typeof parsed.claimValue === "string" ? parsed.claimValue : "";
+    return { step, claimType, claimValue };
+  } catch {
+    return null;
+  }
+}
+
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, "0"))
@@ -25,17 +53,67 @@ export default function ClaimSubmissionForm({ onSubmitted }: ClaimSubmissionForm
   const wallet = useWalletContext();
   const toast = useToast();
   const invokeContract = useSorobanInvoke();
-  const [claimType, setClaimType] = useState<(typeof CLAIM_TYPES)[number]>("Kyc");
-  const [claimValue, setClaimValue] = useState("");
+  const initial = useMemo(() => readWizardSnapshot(), []);
+  const [step, setStep] = useState(initial?.step ?? 0);
+  const [claimType, setClaimType] = useState<(typeof CLAIM_TYPES)[number]>(initial?.claimType ?? "Kyc");
+  const [claimValue, setClaimValue] = useState(initial?.claimValue ?? "");
   const [evidenceFile, setEvidenceFile] = useState<File | null>(null);
   const [evidenceHash, setEvidenceHash] = useState<string | null>(null);
+  const [progress, setProgress] = useState<number | null>(null);
+  const [cid, setCid] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Persist wizard state so it survives a React fast-refresh in development.
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(
+        WIZARD_STORAGE_KEY,
+        JSON.stringify({ step, claimType, claimValue } satisfies WizardSnapshot)
+      );
+    } catch {
+      // Storage unavailable (private mode); wizard still works in memory.
+    }
+  }, [step, claimType, claimValue]);
+
+  // Keep the browser back button inside the wizard instead of leaving the page.
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  useEffect(() => {
+    window.history.pushState({ claimWizardStep: stepRef.current }, "");
+    const onPopState = (e: PopStateEvent) => {
+      const target = (e.state as { claimWizardStep?: number } | null)?.claimWizardStep;
+      if (typeof target === "number") {
+        setStep(Math.max(0, Math.min(STEPS.length - 1, target)));
+      } else {
+        setStep((s) => Math.max(0, s - 1));
+        window.history.pushState({ claimWizardStep: Math.max(0, stepRef.current - 1) }, "");
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const step1Valid = claimValue.trim().length > 0;
+  const step2Valid = !evidenceFile || !!evidenceHash;
+  const step3Valid = step1Valid && step2Valid;
+  const canAdvance = step === 0 ? step1Valid : step === 1 ? step2Valid : step === 2 ? step3Valid : true;
+
   const canSubmit = useMemo(
-    () => wallet.connected && !!wallet.publicKey && claimValue.trim().length > 0 && !submitting,
-    [claimValue, submitting, wallet.connected, wallet.publicKey]
+    () => wallet.connected && !!wallet.publicKey && step1Valid && step2Valid && !submitting,
+    [step1Valid, step2Valid, submitting, wallet.connected, wallet.publicKey]
   );
+
+  const goNext = () => {
+    if (!canAdvance) return;
+    setError(null);
+    setStep((s) => Math.min(STEPS.length - 1, s + 1));
+  };
+
+  const goBack = () => {
+    setError(null);
+    setStep((s) => Math.max(0, s - 1));
+  };
 
   const buildArgs = useCallback(() => {
     if (!wallet.publicKey || !claimValue.trim()) return null;
@@ -140,6 +218,13 @@ export default function ClaimSubmissionForm({ onSubmitted }: ClaimSubmissionForm
       setClaimValue("");
       setEvidenceFile(null);
       setEvidenceHash(null);
+      setCid("");
+      setStep(0);
+      try {
+        sessionStorage.removeItem(WIZARD_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
       onSubmitted?.(credentialId);
     } catch (err) {
       const message = handleError(err);
@@ -157,37 +242,59 @@ export default function ClaimSubmissionForm({ onSubmitted }: ClaimSubmissionForm
         Submit a new claim with a type, value, and optional evidence file. Evidence is hashed
         locally and the hash is included in the claim payload.
       </p>
-      <form onSubmit={handleSubmit}>
-        <div className="field">
-          <label htmlFor="claim-type">Claim type</label>
-          <select
-            id="claim-type"
-            value={claimType}
-            onChange={(e) => setClaimType(e.target.value as (typeof CLAIM_TYPES)[number])}
-            disabled={submitting}
+      <ol className="wizard-steps" aria-label="Claim submission progress">
+        {STEPS.map((label, i) => (
+          <li
+            key={label}
+            className={i === step ? "active" : i < step ? "done" : ""}
+            aria-current={i === step ? "step" : undefined}
           >
-            {CLAIM_TYPES.map((t) => (
-              <option key={t} value={t}>
-                {t}
-              </option>
-            ))}
-          </select>
-        </div>
+            {i + 1}. {label}
+          </li>
+        ))}
+      </ol>
 
-        <div className="field">
-          <label htmlFor="claim-value">Claim value</label>
-          <input
-            id="claim-value"
-            type="text"
-            value={claimValue}
-            onChange={(e) => setClaimValue(e.target.value)}
-            placeholder="e.g. Email verified, GitHub contributor, etc."
-            maxLength={256}
-            disabled={submitting}
-            required
-          />
-        </div>
+      <form onSubmit={handleSubmit}>
+        {step === 0 && (
+          <>
+            <div className="field">
+              <label htmlFor="claim-type">Claim type</label>
+              <select
+                id="claim-type"
+                value={claimType}
+                onChange={(e) => setClaimType(e.target.value as (typeof CLAIM_TYPES)[number])}
+                disabled={submitting}
+              >
+                {CLAIM_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </div>
 
+            <div className="field">
+              <label htmlFor="claim-value">Claim value</label>
+              <input
+                id="claim-value"
+                type="text"
+                value={claimValue}
+                onChange={(e) => setClaimValue(e.target.value)}
+                placeholder="e.g. Email verified, GitHub contributor, etc."
+                maxLength={256}
+                disabled={submitting}
+                required
+              />
+              {!step1Valid && (
+                <p style={{ margin: "0.5rem 0 0", fontSize: "0.8rem", color: "var(--error-text)" }}>
+                  Claim value is required.
+                </p>
+              )}
+            </div>
+          </>
+        )}
+
+        {step === 1 && (
         <div className="field">
           <div
             style={{ padding: 16, border: "2px dashed currentColor" }}

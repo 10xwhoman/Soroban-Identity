@@ -17,6 +17,7 @@ import { useKeyboardShortcuts, useSequentialShortcuts } from "./hooks/useKeyboar
 import { useKeyboardShortcutsContext } from "./context/KeyboardShortcutsContext";
 import ViewTransition from "./components/ViewTransition";
 import ContractStatusIndicator from "./components/ContractStatusIndicator";
+import NotificationInbox from "./components/NotificationInbox";
 import AdminIdentityTable from "./components/AdminIdentityTable";
 import VoiceCommandButton from "./components/VoiceCommandButton";
 import { useVoiceCommands, type VoiceCommand } from "./hooks/useVoiceCommands";
@@ -581,6 +582,7 @@ function AppContent() {
             </div>
           )}
           <ContractStatusIndicator />
+          <NotificationInbox />
           <select
             value={i18n.language}
             onChange={handleLocaleChange}

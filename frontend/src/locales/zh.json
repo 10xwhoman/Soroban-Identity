@@ -17,7 +17,11 @@
   "wallet": {
     "connect": "连接钱包",
     "disconnect": "断开连接",
-    "connecting": "连接中…"
+    "connecting": "连接中…",
+    "disconnectTitle": "断开钱包连接？",
+    "disconnectMessage": "这将从此应用中解除 {{address}} 的关联。您需要重新连接才能继续。",
+    "disconnectPrompt": "输入 {{word}} 以确认",
+    "disconnectCancel": "取消"
   },
   "identity": {
     "resolveDid": "解析 DID",

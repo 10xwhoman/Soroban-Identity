@@ -12,7 +12,6 @@ pub mod did_resolver;
 
 pub use did_resolver::{DidMethod, ResolvedDid};
 
-
 // ── Errors ────────────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -93,13 +92,13 @@ pub enum ContractError {
     InvalidCid = 42,
     /// Issue #1561: `set_service_endpoint` would exceed [`MAX_SERVICES`] endpoints.
     TooManyServices = 43,
-    /// Not enough guardian approvals to complete a signer rotation.
+    /// Issue #879: not enough guardians approved the pending signer rotation.
     InsufficientGuardianApprovals = 44,
-    /// Caller is not authorized to propose or approve a signer rotation.
+    /// Issue #879: the caller is not authorized to approve or perform a signer rotation.
     SignerRotationNotAuthorized = 45,
-    /// No signer rotation is pending for this controller.
+    /// Issue #879: no signer rotation is pending for this controller.
     NoPendingSignerRotation = 46,
-    /// The signer rotation timelock has not yet elapsed.
+    /// Issue #879: the signer rotation is still within its timelock window.
     SignerRotationTimelockActive = 47,
     /// Issue #1558: the DID is frozen by the contract owner pending investigation.
     Frozen = 48,
@@ -1289,7 +1288,7 @@ impl IdentityRegistry {
     ) -> Result<(), ContractError> {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
-        did_resolver::register_method(&env, &method)
+        resolver::register_method(&env, &method)
     }
 
     /// Universal string-based DID resolver. Accepts a full DID string such as
@@ -1310,12 +1309,12 @@ impl IdentityRegistry {
         }
         // `did_resolver::resolve` returns `Result` and never panics on an
         // unknown DID; propagate the error to the caller instead of trapping.
-        did_resolver::resolve(&env, &did)
+        resolver::resolve(&env, &did)
     }
 
     /// Returns the list of DID methods currently supported by the resolver.
     pub fn get_did_methods(env: Env) -> Vec<DidMethod> {
-        did_resolver::get_methods(&env)
+        resolver::get_methods(&env)
     }
 
     // ── Identity freeze (#1558) ──────────────────────────────────────────────
