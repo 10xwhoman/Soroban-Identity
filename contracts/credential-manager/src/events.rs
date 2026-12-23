@@ -36,14 +36,7 @@ pub fn emit_credential_issued(
     credential_type: String,
     issued_at: u64,
 ) {
-    let event = CredentialEvent::Issued {
-        schema_version: EVENT_SCHEMA_VERSION,
-        credential_id: credential_id.clone(),
-        subject: subject.clone(),
-        issuer: issuer.clone(),
-        credential_type,
-        issued_at,
-    };
+    let event = CredentialEvent::Issued(EVENT_SCHEMA_VERSION, credential_id.clone(), subject.clone(), issuer.clone(), credential_type, issued_at);
 
     let payload = EventPayload::Credential(event);
     
@@ -82,14 +75,7 @@ pub fn emit_credential_revoked(
     reason: RevocationReason,
     revoked_at: u64,
 ) {
-    let event = CredentialEvent::Revoked {
-        schema_version: EVENT_SCHEMA_VERSION,
-        credential_id: credential_id.clone(),
-        subject: subject.clone(),
-        issuer: issuer.clone(),
-        reason: reason as u32,
-        revoked_at,
-    };
+    let event = CredentialEvent::Revoked(EVENT_SCHEMA_VERSION, credential_id.clone(), subject.clone(), issuer.clone(), reason as u32, revoked_at);
 
     let payload = EventPayload::Credential(event);
     
@@ -121,15 +107,7 @@ pub fn emit_credential_renewed(
     new_expiry: u64,
     renewed_at: u64,
 ) {
-    let event = CredentialEvent::Renewed {
-        schema_version: EVENT_SCHEMA_VERSION,
-        credential_id: credential_id.clone(),
-        subject: subject.clone(),
-        issuer: issuer.clone(),
-        old_expiry,
-        new_expiry,
-        renewed_at,
-    };
+    let event = CredentialEvent::Renewed(EVENT_SCHEMA_VERSION, credential_id.clone(), subject.clone(), issuer.clone(), old_expiry, new_expiry, renewed_at);
 
     let payload = EventPayload::Credential(event);
     
@@ -159,14 +137,7 @@ pub fn emit_transfer_initiated(
     initiated_at: u64,
     expires_at: u64,
 ) {
-    let event = CredentialEvent::TransferInitiated {
-        schema_version: EVENT_SCHEMA_VERSION,
-        credential_id: credential_id.clone(),
-        from: from.clone(),
-        to: to.clone(),
-        initiated_at,
-        expires_at,
-    };
+    let event = CredentialEvent::TransferInitiated(EVENT_SCHEMA_VERSION, credential_id.clone(), from.clone(), to.clone(), initiated_at, expires_at);
 
     let payload = EventPayload::Credential(event);
 
@@ -193,13 +164,7 @@ pub fn emit_transfer_accepted(
     to: Address,
     accepted_at: u64,
 ) {
-    let event = CredentialEvent::TransferAccepted {
-        schema_version: EVENT_SCHEMA_VERSION,
-        credential_id: credential_id.clone(),
-        from: from.clone(),
-        to: to.clone(),
-        accepted_at,
-    };
+    let event = CredentialEvent::TransferAccepted(EVENT_SCHEMA_VERSION, credential_id.clone(), from.clone(), to.clone(), accepted_at);
 
     let payload = EventPayload::Credential(event);
 
@@ -228,14 +193,7 @@ pub fn emit_transfer_rejected(
     reason: TransferRejectionReason,
     rejected_at: u64,
 ) {
-    let event = CredentialEvent::TransferRejected {
-        schema_version: EVENT_SCHEMA_VERSION,
-        credential_id: credential_id.clone(),
-        from: from.clone(),
-        to: to.clone(),
-        reason: reason as u32,
-        rejected_at,
-    };
+    let event = CredentialEvent::TransferRejected(EVENT_SCHEMA_VERSION, credential_id.clone(), from.clone(), to.clone(), reason as u32, rejected_at);
 
     let payload = EventPayload::Credential(event);
 
@@ -264,14 +222,7 @@ pub fn emit_transfer_completed(
     fee: i128,
     completed_at: u64,
 ) {
-    let event = CredentialEvent::TransferCompleted {
-        schema_version: EVENT_SCHEMA_VERSION,
-        credential_id: credential_id.clone(),
-        from: from.clone(),
-        to: to.clone(),
-        fee,
-        completed_at,
-    };
+    let event = CredentialEvent::TransferCompleted(EVENT_SCHEMA_VERSION, credential_id.clone(), from.clone(), to.clone(), fee, completed_at);
 
     let payload = EventPayload::Credential(event);
 
@@ -334,7 +285,7 @@ mod tests {
         let (_, _, data) = events.get(events.len() - 1).unwrap();
         let payload: EventPayload = EventPayload::try_from_val(&env, &data).unwrap();
         match payload {
-            EventPayload::Credential(CredentialEvent::Issued { schema_version, .. }) => {
+            EventPayload::Credential(CredentialEvent::Issued(schema_version, _, _, _, _, _)) => {
                 assert_eq!(schema_version, EVENT_SCHEMA_VERSION);
             }
             _ => panic!("expected Issued event payload"),
@@ -362,7 +313,7 @@ mod tests {
         let (_, _, data) = events.get(events.len() - 1).unwrap();
         let payload: EventPayload = EventPayload::try_from_val(&env, &data).unwrap();
         match payload {
-            EventPayload::Credential(CredentialEvent::Revoked { schema_version, .. }) => {
+            EventPayload::Credential(CredentialEvent::Revoked(schema_version, _, _, _, _, _)) => {
                 assert_eq!(schema_version, EVENT_SCHEMA_VERSION);
             }
             _ => panic!("expected Revoked event payload"),
@@ -395,7 +346,7 @@ mod tests {
         let (_, _, data) = events.get(events.len() - 1).unwrap();
         let payload: EventPayload = EventPayload::try_from_val(&env, &data).unwrap();
         match payload {
-            EventPayload::Credential(CredentialEvent::Renewed { schema_version, .. }) => {
+            EventPayload::Credential(CredentialEvent::Renewed(schema_version, _, _, _, _, _, _)) => {
                 assert_eq!(schema_version, EVENT_SCHEMA_VERSION);
             }
             _ => panic!("expected Renewed event payload"),
@@ -416,9 +367,7 @@ mod tests {
         let (_, _, data) = events.get(events.len() - 1).unwrap();
         let payload: EventPayload = EventPayload::try_from_val(&env, &data).unwrap();
         match payload {
-            EventPayload::Credential(CredentialEvent::TransferInitiated {
-                schema_version, ..
-            }) => {
+            EventPayload::Credential(CredentialEvent::TransferInitiated(schema_version, _, _, _, _, _)) => {
                 assert_eq!(schema_version, EVENT_SCHEMA_VERSION);
             }
             _ => panic!("expected TransferInitiated event payload"),
@@ -439,9 +388,7 @@ mod tests {
         let (_, _, data) = events.get(events.len() - 1).unwrap();
         let payload: EventPayload = EventPayload::try_from_val(&env, &data).unwrap();
         match payload {
-            EventPayload::Credential(CredentialEvent::TransferAccepted {
-                schema_version, ..
-            }) => {
+            EventPayload::Credential(CredentialEvent::TransferAccepted(schema_version, _, _, _, _)) => {
                 assert_eq!(schema_version, EVENT_SCHEMA_VERSION);
             }
             _ => panic!("expected TransferAccepted event payload"),
@@ -469,9 +416,7 @@ mod tests {
         let (_, _, data) = events.get(events.len() - 1).unwrap();
         let payload: EventPayload = EventPayload::try_from_val(&env, &data).unwrap();
         match payload {
-            EventPayload::Credential(CredentialEvent::TransferRejected {
-                schema_version, ..
-            }) => {
+            EventPayload::Credential(CredentialEvent::TransferRejected(schema_version, _, _, _, _, _)) => {
                 assert_eq!(schema_version, EVENT_SCHEMA_VERSION);
             }
             _ => panic!("expected TransferRejected event payload"),
@@ -492,9 +437,7 @@ mod tests {
         let (_, _, data) = events.get(events.len() - 1).unwrap();
         let payload: EventPayload = EventPayload::try_from_val(&env, &data).unwrap();
         match payload {
-            EventPayload::Credential(CredentialEvent::TransferCompleted {
-                schema_version, ..
-            }) => {
+            EventPayload::Credential(CredentialEvent::TransferCompleted(schema_version, _, _, _, _, _)) => {
                 assert_eq!(schema_version, EVENT_SCHEMA_VERSION);
             }
             _ => panic!("expected TransferCompleted event payload"),
