@@ -3,6 +3,7 @@ import { useState, useCallback, useRef, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import type { WalletType } from "../hooks/useWallet";
 import { useWalletContext } from "../context/WalletContext";
+import DisconnectWalletModal from "./DisconnectWalletModal";
 import { useBiometricAuth, type BiometricDevice } from "../hooks/useBiometricAuth";
 
 function DeviceManagementPanel({
@@ -148,6 +149,7 @@ export default function WalletButton({ wallet: propWallet, className }: WalletBu
   } = activeWallet;
   const [showPicker, setShowPicker] = useState(false);
   const [showDropdown, setShowDropdown] = useState(false);
+  const [showDisconnect, setShowDisconnect] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -160,6 +162,14 @@ export default function WalletButton({ wallet: propWallet, className }: WalletBu
     setShowPicker(false);
     connect(type);
   };
+
+  const closeDisconnect = useCallback(() => setShowDisconnect(false), []);
+
+  // The session can also end on its own (idle timeout, wallet locked). Drop the
+  // prompt then, so it does not reappear on the next connection.
+  useEffect(() => {
+    if (!connected) setShowDisconnect(false);
+  }, [connected]);
 
   // Clear any pending copy-feedback timer on unmount.
   useEffect(
@@ -461,9 +471,13 @@ export default function WalletButton({ wallet: propWallet, className }: WalletBu
                 aria-label={t("wallet.disconnectAccount", "Disconnect wallet {{address}}", {
                   address: short(publicKey),
                 })}
+                aria-haspopup="dialog"
                 onClick={() => {
-                  disconnect();
+                  // This item unmounts with the menu; focus the trigger first
+                  // so the modal has somewhere to return focus on cancel.
+                  triggerRef.current?.focus();
                   setShowDropdown(false);
+                  setShowDisconnect(true);
                 }}
                 style={{
                   justifyContent: "flex-start",
@@ -491,6 +505,19 @@ export default function WalletButton({ wallet: propWallet, className }: WalletBu
                 <span>{t("wallet.disconnect", "Disconnect")}</span>
               </button>
             </div>
+          )}
+
+          {showDisconnect && (
+            <DisconnectWalletModal
+              // Confirmation applies to one account: start over if it changes.
+              key={publicKey}
+              address={short(publicKey)}
+              onCancel={closeDisconnect}
+              onConfirm={() => {
+                closeDisconnect();
+                disconnect();
+              }}
+            />
           )}
         </div>
       ) : reconnecting ? (

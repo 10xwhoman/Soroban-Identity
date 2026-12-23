@@ -285,6 +285,30 @@ export default function IdentityPanel({
     });
   };
 
+  const handleExportCertificate = async () => {
+    if (!resolvedDoc || !resolvedAddress) return;
+    try {
+      const [{ downloadIdentityCertificate }, { getAllCachedCredentials }] =
+        await Promise.all([
+          import('../utils/identityCertificate'),
+          import('../utils/offlineStorage'),
+        ]);
+      const cached = await getAllCachedCredentials();
+      const credentials = cached.filter((credential) => credential.subject === resolvedAddress);
+      await downloadIdentityCertificate({
+        did: resolvedDoc,
+        address: resolvedAddress,
+        network: getNetworkConfig().name,
+        reputation,
+        scoreHistory,
+        credentials,
+      });
+      toast.success('Identity certificate downloaded.');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to generate identity certificate');
+    }
+  };
+
   const handleAvatarLinked = async (cid: string, placeholder: string | null) => {
     if (!wallet.connected || !wallet.publicKey) {
       throw new Error('Connect your wallet to link a profile picture.');
@@ -820,6 +844,14 @@ export default function IdentityPanel({
               title="Download the full identity record, including reputation and credentials"
             >
               Export Identity Data
+            </button>
+            <button
+              onClick={handleExportCertificate}
+              disabled={!resolvedDoc || !resolvedAddress}
+              style={{ marginLeft: '0.5rem' }}
+              title="Download a printable PDF identity certificate with active attestations"
+            >
+              Download Certificate
             </button>
             {!isEditingMetadata && resolvedDoc?.metadata && Object.keys(resolvedDoc.metadata).length > 0 && (
               <button

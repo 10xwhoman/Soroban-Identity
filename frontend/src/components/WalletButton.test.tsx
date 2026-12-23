@@ -227,27 +227,13 @@ describe("WalletButton Copy Functionality", () => {
   });
 
   describe("Disconnect button interaction", () => {
-    it("should show Disconnect button when connected", () => {
+    // The typed confirmation itself is covered in DisconnectWalletModal.test.tsx.
+    it("should show Disconnect in the account menu when connected", () => {
       renderWithContext();
-      const disconnectButton = screen.getByRole("button", {
-        name: /Disconnect/,
-      });
-      expect(disconnectButton).toBeInTheDocument();
-    });
-
-    it("should call disconnect when Disconnect button clicked", async () => {
-      const mockDisconnect = vi.fn();
-      renderWithContext({
-        ...mockWalletContext,
-        disconnect: mockDisconnect,
-      });
-
-      const disconnectButton = screen.getByRole("button", {
-        name: /Disconnect/,
-      });
-      fireEvent.click(disconnectButton);
-
-      expect(mockDisconnect).toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: /wallet.account/i }));
+      expect(
+        screen.getByRole("menuitem", { name: /disconnect/i }),
+      ).toBeInTheDocument();
     });
 
     it("should show 'Transaction pending...' when txLoading is true", () => {

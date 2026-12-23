@@ -108,6 +108,10 @@ pub enum EventType {
     CredentialRevoked,
     /// Credential was renewed with new expiry
     CredentialRenewed,
+    CredentialTransferInitiated,
+    CredentialTransferAccepted,
+    CredentialTransferRejected,
+    CredentialTransferCompleted,
     /// DID was registered in identity registry
     DidRegistered,
     /// DID was updated (metadata changed)
@@ -180,56 +184,24 @@ pub enum EventType {
 
 /// Credential-related events emitted by credential-manager contract.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum CredentialEvent {
-    Issued {
-        schema_version: u32,
-        credential_id: BytesN<32>,
-        subject: Address,
-        issuer: Address,
-        credential_type: String,
-        issued_at: u64,
-    },
-    Revoked {
-        schema_version: u32,
-        credential_id: BytesN<32>,
-        subject: Address,
-        issuer: Address,
-        reason: u32,
-        revoked_at: u64,
-    },
-    Renewed {
-        schema_version: u32,
-        credential_id: BytesN<32>,
-        subject: Address,
-        issuer: Address,
-        old_expiry: u64,
-        new_expiry: u64,
-        renewed_at: u64,
-    },
+    Issued(u32, BytesN<32>, Address, Address, String, u64),
+    Revoked(u32, BytesN<32>, Address, Address, u32, u64),
+    Renewed(u32, BytesN<32>, Address, Address, u64, u64, u64),
+    TransferInitiated(u32, BytesN<32>, Address, Address, u64, u64),
+    TransferAccepted(u32, BytesN<32>, Address, Address, u64),
+    TransferRejected(u32, BytesN<32>, Address, Address, u32, u64),
+    TransferCompleted(u32, BytesN<32>, Address, Address, i128, u64),
 }
 
 /// DID-related events emitted by identity-registry contract.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum DidEvent {
-    Registered {
-        schema_version: u32,
-        did: String,
-        controller: Address,
-        created_at: u64,
-    },
-    Updated {
-        schema_version: u32,
-        did: String,
-        controller: Address,
-        updated_at: u64,
-        metadata_hash: BytesN<32>,
-    },
-    Deactivated {
-        schema_version: u32,
-        did: String,
-        controller: Address,
-        deactivated_at: u64,
-    },
+    Registered(u32, String, Address, u64),
+    Updated(u32, String, Address, u64, BytesN<32>),
+    Deactivated(u32, String, Address, u64),
 }
 
 /// DID identity events emitted by the identity contract.
@@ -239,348 +211,132 @@ pub enum DidEvent {
 #[derive(Clone, Debug)]
 pub enum DidIdentityEvent {
     /// A new DID was created and its initial metadata hash stored.
-    Created {
-        schema_version: u32,
-        did: String,
-        owner: Address,
-        metadata_hash: BytesN<32>,
-        created_at: u64,
-    },
+    Created(u32, String, Address, BytesN<32>, u64),
     /// A DID's metadata hash was updated.
-    Updated {
-        schema_version: u32,
-        did: String,
-        owner: Address,
-        metadata_hash: BytesN<32>,
-        updated_at: u64,
-    },
+    Updated(u32, String, Address, BytesN<32>, u64),
 }
 
 /// Attestation events emitted by the identity contract.
 #[derive(Clone, Debug)]
 pub enum AttestationEvent {
     /// A trusted issuer issued an attestation for a DID.
-    Issued {
-        schema_version: u32,
-        attestation_id: BytesN<32>,
-        did: String,
-        issuer: Address,
-        claim_type: String,
-        expiry: u64,
-        issued_at: u64,
-    },
+    Issued(u32, BytesN<32>, String, Address, String, u64, u64),
 }
 
 /// Reputation-related events emitted by reputation contract.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum ReputationEvent {
-    ScoreSubmitted {
-        schema_version: u32,
-        subject: Address,
-        reporter: Address,
-        score: i32,
-        timestamp: u64,
-    },
+    ScoreSubmitted(u32, Address, Address, i32, u64),
 }
 
 /// Escrow-related events emitted by the credential escrow contract.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum EscrowEvent {
     /// Funds were deposited into escrow.
-    Deposited {
-        schema_version: u32,
-        escrow_id: BytesN<32>,
-        depositor: Address,
-        beneficiary: Address,
-        amount: i128,
-        /// Release condition: time, payment, or approval
-        condition: u32,
-        /// Deadline for time-based conditions (0 if not applicable)
-        release_at: u64,
-        deposited_at: u64,
-    },
+    Deposited(u32, BytesN<32>, Address, Address, i128, u32, u64, u64),
     /// Escrowed funds were released to the beneficiary.
-    Released {
-        schema_version: u32,
-        escrow_id: BytesN<32>,
-        beneficiary: Address,
-        amount: i128,
-        released_at: u64,
-    },
+    Released(u32, BytesN<32>, Address, i128, u64),
     /// An escrow was disputed by a party.
-    Disputed {
-        schema_version: u32,
-        escrow_id: BytesN<32>,
-        disputer: Address,
-        reason: String,
-        disputed_at: u64,
-    },
+    Disputed(u32, BytesN<32>, Address, String, u64),
     /// A dispute was resolved by the arbiter.
-    Resolved {
-        schema_version: u32,
-        escrow_id: BytesN<32>,
-        arbiter: Address,
-        /// Whether funds were released to the beneficiary (true) or refunded (false)
-        release_to_beneficiary: bool,
-        resolved_at: u64,
-    },
+    Resolved(u32, BytesN<32>, Address, bool, u64),
     /// Escrowed funds were refunded to the depositor after failed conditions.
-    Refunded {
-        schema_version: u32,
-        escrow_id: BytesN<32>,
-        depositor: Address,
-        amount: i128,
-        reason: u32,
-        refunded_at: u64,
-    },
+    Refunded(u32, BytesN<32>, Address, i128, u32, u64),
 }
 
 /// Oracle-related events emitted by oracle integration contracts.
 #[derive(Clone, Debug)]
 pub enum OracleEvent {
     /// An off-chain data request was submitted to an oracle.
-    Requested {
-        schema_version: u32,
-        request_id: BytesN<32>,
-        requester: Address,
-        /// Identifier of the data feed schema being queried
-        feed_id: BytesN<32>,
-        /// Oracle contract address handling the request
-        oracle: Address,
-        requested_at: u64,
-    },
+    Requested(u32, BytesN<32>, Address, BytesN<32>, Address, u64),
     /// An oracle responded with off-chain data.
-    Responded {
-        schema_version: u32,
-        request_id: BytesN<32>,
-        oracle: Address,
-        /// Hash of the returned data payload for verification
-        data_hash: BytesN<32>,
-        /// Ledger timestamp at which the oracle observed the data
-        observed_at: u64,
-        responded_at: u64,
-    },
+    Responded(u32, BytesN<32>, Address, BytesN<32>, u64, u64),
     /// A fallback oracle was used because the primary oracle failed.
-    FallbackUsed {
-        schema_version: u32,
-        request_id: BytesN<32>,
-        /// Primary oracle that failed
-        primary: Address,
-        /// Fallback oracle that served the request
-        fallback: Address,
-        used_at: u64,
-    },
+    FallbackUsed(u32, BytesN<32>, Address, Address, u64),
 }
 
 /// Credential template events emitted by template registry contracts.
 #[derive(Clone, Debug)]
 pub enum TemplateEvent {
     /// A new credential template was registered.
-    Registered {
-        schema_version: u32,
-        template_id: BytesN<32>,
-        owner: Address,
-        /// Parent template this one inherits from (zero hash if none)
-        parent_id: BytesN<32>,
-        registered_at: u64,
-    },
+    Registered(u32, BytesN<32>, Address, BytesN<32>, u64),
     /// A new version of a credential template was published.
-    VersionPublished {
-        schema_version: u32,
-        template_id: BytesN<32>,
-        version: u32,
-        /// Hash of the template schema for this version
-        schema_hash: BytesN<32>,
-        published_at: u64,
-    },
+    VersionPublished(u32, BytesN<32>, u32, BytesN<32>, u64),
     /// A credential template was purchased from the marketplace.
-    Purchased {
-        schema_version: u32,
-        template_id: BytesN<32>,
-        buyer: Address,
-        /// Usage fee paid to the template owner
-        fee: i128,
-        purchased_at: u64,
-    },
+    Purchased(u32, BytesN<32>, Address, i128, u64),
 }
 
 /// Threshold signature events emitted by multi-signature contracts.
 #[derive(Clone, Debug)]
 pub enum ThresholdEvent {
     /// The signer set or weights were updated.
-    SignerSetUpdated {
-        schema_version: u32,
-        /// Hash identifying the signer set configuration
-        set_id: BytesN<32>,
-        /// New threshold required for approvals
-        threshold: u32,
-        updated_at: u64,
-    },
+    SignerSetUpdated(u32, BytesN<32>, u32, u64),
     /// A threshold signature operation was completed.
-    Signed {
-        schema_version: u32,
-        /// Identifier of the signed operation
-        operation_id: BytesN<32>,
-        /// Number of signers that contributed
-        signer_count: u32,
-        /// Aggregated signature hash
-        signature_hash: BytesN<32>,
-        signed_at: u64,
-    },
+    Signed(u32, BytesN<32>, u32, BytesN<32>, u64),
 }
 
 /// DID resolver events emitted by the decentralized identifier resolver.
 #[derive(Clone, Debug)]
 pub enum DidResolverEvent {
     /// A new DID method was registered with the resolver.
-    MethodRegistered {
-        schema_version: u32,
-        /// Method name (e.g. "stellar", "key")
-        method: String,
-        /// Resolver contract implementing the method
-        resolver: Address,
-        registered_at: u64,
-    },
+    MethodRegistered(u32, String, Address, u64),
     /// A DID was resolved through the resolver.
-    Resolved {
-        schema_version: u32,
-        did: String,
-        /// Hash of the resolved DID document
-        document_hash: BytesN<32>,
-        resolved_at: u64,
-    },
+    Resolved(u32, String, BytesN<32>, u64),
 }
 
 /// DID resolver events emitted by the DID resolver contract.
 #[derive(Clone, Debug)]
 pub enum DidResolutionEvent {
     /// A DID was resolved to a document hash.
-    Resolved {
-        schema_version: u32,
-        did: String,
-        /// Numeric identifier of the DID method (e.g. stellar, ethr, web).
-        method: u32,
-        document_hash: BytesN<32>,
-        resolved_at: u64,
-    },
+    Resolved(u32, String, u32, BytesN<32>, u64),
     /// A resolution result was written to the cache.
-    ResolutionCached {
-        schema_version: u32,
-        did: String,
-        document_hash: BytesN<32>,
-        expires_at: u64,
-        cached_at: u64,
-    },
+    ResolutionCached(u32, String, BytesN<32>, u64, u64),
     /// A custom resolver plugin was registered.
-    PluginRegistered {
-        schema_version: u32,
-        /// Numeric identifier of the DID method handled by the plugin.
-        method: u32,
-        plugin: Address,
-        registered_at: u64,
-    },
+    PluginRegistered(u32, u32, Address, u64),
 }
 
 /// Credential revocation events emitted by the revocation list contract.
 #[derive(Clone, Debug)]
 pub enum RevocationEvent {
     /// A batch of credentials was revoked.
-    RevokedBatch {
-        schema_version: u32,
-        issuer: Address,
-        /// Number of credentials revoked in this batch.
-        count: u32,
-        reason: u32,
-        revoked_at: u64,
-    },
+    RevokedBatch(u32, Address, u32, u32, u64),
     /// A credential revocation was reversed.
-    Reversed {
-        schema_version: u32,
-        credential_id: BytesN<32>,
-        issuer: Address,
-        reversed_at: u64,
-    },
+    Reversed(u32, BytesN<32>, Address, u64),
     /// A revocation proof was generated.
-    ProofGenerated {
-        schema_version: u32,
-        credential_id: BytesN<32>,
-        proof_hash: BytesN<32>,
-        generated_at: u64,
-    },
+    ProofGenerated(u32, BytesN<32>, BytesN<32>, u64),
 }
 
 /// Staking events emitted by the reputation staking contract.
 #[derive(Clone, Debug)]
 pub enum StakingEvent {
     /// A holder deposited stake.
-    Deposited {
-        schema_version: u32,
-        staker: Address,
-        amount: i128,
-        deposited_at: u64,
-    },
+    Deposited(u32, Address, i128, u64),
     /// A holder withdrew stake after the cooldown period.
-    Withdrawn {
-        schema_version: u32,
-        staker: Address,
-        amount: i128,
-        withdrawn_at: u64,
-    },
+    Withdrawn(u32, Address, i128, u64),
     /// A stake was slashed for fraud.
-    Slashed {
-        schema_version: u32,
-        staker: Address,
-        amount: i128,
-        reason: u32,
-        slashed_at: u64,
-    },
+    Slashed(u32, Address, i128, u32, u64),
     /// Staking rewards were distributed.
-    RewardsDistributed {
-        schema_version: u32,
-        staker: Address,
-        amount: i128,
-        distributed_at: u64,
-    },
+    RewardsDistributed(u32, Address, i128, u64),
     /// A stake delegation was created.
-    DelegationCreated {
-        schema_version: u32,
-        delegator: Address,
-        delegatee: Address,
-        amount: i128,
-        created_at: u64,
-    },
+    DelegationCreated(u32, Address, Address, i128, u64),
 }
 
 /// Verifiable presentation events emitted by the presentation contract.
 #[derive(Clone, Debug)]
 pub enum PresentationEvent {
     /// A verifiable presentation was created.
-    Created {
-        schema_version: u32,
-        presentation_id: BytesN<32>,
-        holder: Address,
-        /// Number of credentials bundled in the presentation.
-        credential_count: u32,
-        created_at: u64,
-    },
+    Created(u32, BytesN<32>, Address, u32, u64),
     /// A verifiable presentation was verified.
-    Verified {
-        schema_version: u32,
-        presentation_id: BytesN<32>,
-        verifier: Address,
-        verified_at: u64,
-    },
+    Verified(u32, BytesN<32>, Address, u64),
     /// A presentation template was registered.
-    TemplateRegistered {
-        schema_version: u32,
-        template_id: BytesN<32>,
-        issuer: Address,
-        registered_at: u64,
-    },
+    TemplateRegistered(u32, BytesN<32>, Address, u64),
 }
 
 /// Top-level event payload that wraps all event types.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum EventPayload {
     Credential(CredentialEvent),
     Did(DidEvent),
@@ -799,110 +555,114 @@ impl EventEmitter {
         match &payload {
             EventPayload::Credential(cred_event) => {
                 let topic = match cred_event {
-                    CredentialEvent::Issued { .. } => symbol_short!("cred_iss"),
-                    CredentialEvent::Revoked { .. } => symbol_short!("cred_rev"),
-                    CredentialEvent::Renewed { .. } => symbol_short!("cred_ren"),
+                    CredentialEvent::Issued(_, _, _, _, _, _) => symbol_short!("cred_iss"),
+                    CredentialEvent::Revoked(_, _, _, _, _, _) => symbol_short!("cred_rev"),
+                    CredentialEvent::Renewed(_, _, _, _, _, _, _) => symbol_short!("cred_ren"),
+                    CredentialEvent::TransferInitiated(_, _, _, _, _, _) => symbol_short!("xfer_i"),
+                    CredentialEvent::TransferAccepted(_, _, _, _, _) => symbol_short!("xfer_a"),
+                    CredentialEvent::TransferRejected(_, _, _, _, _, _) => symbol_short!("xfer_r"),
+                    CredentialEvent::TransferCompleted(_, _, _, _, _, _) => symbol_short!("xfer_c"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Did(did_event) => {
                 let topic = match did_event {
-                    DidEvent::Registered { .. } => symbol_short!("did_reg"),
-                    DidEvent::Updated { .. } => symbol_short!("did_upd"),
-                    DidEvent::Deactivated { .. } => symbol_short!("did_deact"),
+                    DidEvent::Registered(_, _, _, _) => symbol_short!("did_reg"),
+                    DidEvent::Updated(_, _, _, _, _) => symbol_short!("did_upd"),
+                    DidEvent::Deactivated(_, _, _, _) => symbol_short!("did_deact"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::DidIdentity(did_event) => {
                 let topic = match did_event {
-                    DidIdentityEvent::Created { .. } => symbol_short!("did_crt"),
-                    DidIdentityEvent::Updated { .. } => symbol_short!("did_upd"),
+                    DidIdentityEvent::Created(_, _, _, _, _) => symbol_short!("did_crt"),
+                    DidIdentityEvent::Updated(_, _, _, _, _) => symbol_short!("did_upd"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Attestation(att_event) => {
                 let topic = match att_event {
-                    AttestationEvent::Issued { .. } => symbol_short!("att_iss"),
+                    AttestationEvent::Issued(_, _, _, _, _, _, _) => symbol_short!("att_iss"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Reputation(rep_event) => {
                 let topic = match rep_event {
-                    ReputationEvent::ScoreSubmitted { .. } => symbol_short!("rep_score"),
+                    ReputationEvent::ScoreSubmitted(_, _, _, _, _) => symbol_short!("rep_score"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Escrow(escrow_event) => {
                 let topic = match escrow_event {
-                    EscrowEvent::Deposited { .. } => symbol_short!("esc_dep"),
-                    EscrowEvent::Released { .. } => symbol_short!("esc_rel"),
-                    EscrowEvent::Disputed { .. } => symbol_short!("esc_disp"),
-                    EscrowEvent::Resolved { .. } => symbol_short!("esc_res"),
-                    EscrowEvent::Refunded { .. } => symbol_short!("esc_ref"),
+                    EscrowEvent::Deposited(_, _, _, _, _, _, _, _) => symbol_short!("esc_dep"),
+                    EscrowEvent::Released(_, _, _, _, _) => symbol_short!("esc_rel"),
+                    EscrowEvent::Disputed(_, _, _, _, _) => symbol_short!("esc_disp"),
+                    EscrowEvent::Resolved(_, _, _, _, _) => symbol_short!("esc_res"),
+                    EscrowEvent::Refunded(_, _, _, _, _, _) => symbol_short!("esc_ref"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Oracle(oracle_event) => {
                 let topic = match oracle_event {
-                    OracleEvent::Requested { .. } => symbol_short!("orc_req"),
-                    OracleEvent::Responded { .. } => symbol_short!("orc_resp"),
-                    OracleEvent::FallbackUsed { .. } => symbol_short!("orc_fb"),
+                    OracleEvent::Requested(_, _, _, _, _, _) => symbol_short!("orc_req"),
+                    OracleEvent::Responded(_, _, _, _, _, _) => symbol_short!("orc_resp"),
+                    OracleEvent::FallbackUsed(_, _, _, _, _) => symbol_short!("orc_fb"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Template(template_event) => {
                 let topic = match template_event {
-                    TemplateEvent::Registered { .. } => symbol_short!("tpl_reg"),
-                    TemplateEvent::VersionPublished { .. } => symbol_short!("tpl_ver"),
-                    TemplateEvent::Purchased { .. } => symbol_short!("tpl_buy"),
+                    TemplateEvent::Registered(_, _, _, _, _) => symbol_short!("tpl_reg"),
+                    TemplateEvent::VersionPublished(_, _, _, _, _) => symbol_short!("tpl_ver"),
+                    TemplateEvent::Purchased(_, _, _, _, _) => symbol_short!("tpl_buy"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Threshold(threshold_event) => {
                 let topic = match threshold_event {
-                    ThresholdEvent::SignerSetUpdated { .. } => symbol_short!("thr_set"),
-                    ThresholdEvent::Signed { .. } => symbol_short!("thr_sign"),
+                    ThresholdEvent::SignerSetUpdated(_, _, _, _) => symbol_short!("thr_set"),
+                    ThresholdEvent::Signed(_, _, _, _, _) => symbol_short!("thr_sign"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::DidResolver(resolver_event) => {
                 let topic = match resolver_event {
-                    DidResolverEvent::MethodRegistered { .. } => symbol_short!("did_mreg"),
-                    DidResolverEvent::Resolved { .. } => symbol_short!("did_res"),
+                    DidResolverEvent::MethodRegistered(_, _, _, _) => symbol_short!("did_mreg"),
+                    DidResolverEvent::Resolved(_, _, _, _) => symbol_short!("did_res"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::DidResolution(resolver_event) => {
                 let topic = match resolver_event {
-                    DidResolutionEvent::Resolved { .. } => symbol_short!("did_res"),
-                    DidResolutionEvent::ResolutionCached { .. } => symbol_short!("did_cache"),
-                    DidResolutionEvent::PluginRegistered { .. } => symbol_short!("did_plug"),
+                    DidResolutionEvent::Resolved(_, _, _, _, _) => symbol_short!("did_res"),
+                    DidResolutionEvent::ResolutionCached(_, _, _, _, _) => symbol_short!("did_cache"),
+                    DidResolutionEvent::PluginRegistered(_, _, _, _) => symbol_short!("did_plug"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Revocation(rev_event) => {
                 let topic = match rev_event {
-                    RevocationEvent::RevokedBatch { .. } => symbol_short!("rev_batch"),
-                    RevocationEvent::Reversed { .. } => symbol_short!("rev_rev"),
-                    RevocationEvent::ProofGenerated { .. } => symbol_short!("rev_proof"),
+                    RevocationEvent::RevokedBatch(_, _, _, _, _) => symbol_short!("rev_batch"),
+                    RevocationEvent::Reversed(_, _, _, _) => symbol_short!("rev_rev"),
+                    RevocationEvent::ProofGenerated(_, _, _, _) => symbol_short!("rev_proof"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Staking(stake_event) => {
                 let topic = match stake_event {
-                    StakingEvent::Deposited { .. } => symbol_short!("stk_dep"),
-                    StakingEvent::Withdrawn { .. } => symbol_short!("stk_wd"),
-                    StakingEvent::Slashed { .. } => symbol_short!("stk_slash"),
-                    StakingEvent::RewardsDistributed { .. } => symbol_short!("stk_rew"),
-                    StakingEvent::DelegationCreated { .. } => symbol_short!("stk_del"),
+                    StakingEvent::Deposited(_, _, _, _) => symbol_short!("stk_dep"),
+                    StakingEvent::Withdrawn(_, _, _, _) => symbol_short!("stk_wd"),
+                    StakingEvent::Slashed(_, _, _, _, _) => symbol_short!("stk_slash"),
+                    StakingEvent::RewardsDistributed(_, _, _, _) => symbol_short!("stk_rew"),
+                    StakingEvent::DelegationCreated(_, _, _, _, _) => symbol_short!("stk_del"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
             EventPayload::Presentation(pres_event) => {
                 let topic = match pres_event {
-                    PresentationEvent::Created { .. } => symbol_short!("pres_crt"),
-                    PresentationEvent::Verified { .. } => symbol_short!("pres_vrf"),
-                    PresentationEvent::TemplateRegistered { .. } => symbol_short!("pres_tpl"),
+                    PresentationEvent::Created(_, _, _, _, _) => symbol_short!("pres_crt"),
+                    PresentationEvent::Verified(_, _, _, _) => symbol_short!("pres_vrf"),
+                    PresentationEvent::TemplateRegistered(_, _, _, _) => symbol_short!("pres_tpl"),
                 };
                 env.events().publish((topic.clone(), emitter, timestamp), topic);
             }
@@ -917,71 +677,75 @@ impl EventEmitter {
     pub fn event_type_from_payload(payload: &EventPayload) -> EventType {
         match payload {
             EventPayload::Credential(cred) => match cred {
-                CredentialEvent::Issued { .. } => EventType::CredentialIssued,
-                CredentialEvent::Revoked { .. } => EventType::CredentialRevoked,
-                CredentialEvent::Renewed { .. } => EventType::CredentialRenewed,
+                CredentialEvent::Issued(_, _, _, _, _, _) => EventType::CredentialIssued,
+                CredentialEvent::Revoked(_, _, _, _, _, _) => EventType::CredentialRevoked,
+                CredentialEvent::Renewed(_, _, _, _, _, _, _) => EventType::CredentialRenewed,
+                CredentialEvent::TransferInitiated(_, _, _, _, _, _) => EventType::CredentialTransferInitiated,
+                CredentialEvent::TransferAccepted(_, _, _, _, _) => EventType::CredentialTransferAccepted,
+                CredentialEvent::TransferRejected(_, _, _, _, _, _) => EventType::CredentialTransferRejected,
+                CredentialEvent::TransferCompleted(_, _, _, _, _, _) => EventType::CredentialTransferCompleted,
             },
             EventPayload::Did(did) => match did {
-                DidEvent::Registered { .. } => EventType::DidRegistered,
-                DidEvent::Updated { .. } => EventType::DidUpdated,
-                DidEvent::Deactivated { .. } => EventType::DidDeactivated,
+                DidEvent::Registered(_, _, _, _) => EventType::DidRegistered,
+                DidEvent::Updated(_, _, _, _, _) => EventType::DidUpdated,
+                DidEvent::Deactivated(_, _, _, _) => EventType::DidDeactivated,
             },
             EventPayload::DidIdentity(did) => match did {
-                DidIdentityEvent::Created { .. } => EventType::DidRegistered,
-                DidIdentityEvent::Updated { .. } => EventType::DidUpdated,
+                DidIdentityEvent::Created(_, _, _, _, _) => EventType::DidRegistered,
+                DidIdentityEvent::Updated(_, _, _, _, _) => EventType::DidUpdated,
             },
             EventPayload::Attestation(att) => match att {
-                AttestationEvent::Issued { .. } => EventType::AttestationIssued,
+                AttestationEvent::Issued(_, _, _, _, _, _, _) => EventType::AttestationIssued,
             },
             EventPayload::Reputation(rep) => match rep {
-                ReputationEvent::ScoreSubmitted { .. } => EventType::ReputationScoreSubmitted,
+                ReputationEvent::ScoreSubmitted(_, _, _, _, _) => EventType::ReputationScoreSubmitted,
             },
             EventPayload::Escrow(escrow) => match escrow {
-                EscrowEvent::Deposited { .. } => EventType::EscrowDeposited,
-                EscrowEvent::Released { .. } => EventType::EscrowReleased,
-                EscrowEvent::Disputed { .. } => EventType::EscrowDisputed,
-                EscrowEvent::Resolved { .. } => EventType::EscrowResolved,
-                EscrowEvent::Refunded { .. } => EventType::EscrowRefunded,
+                EscrowEvent::Deposited(_, _, _, _, _, _, _, _) => EventType::EscrowDeposited,
+                EscrowEvent::Released(_, _, _, _, _) => EventType::EscrowReleased,
+                EscrowEvent::Disputed(_, _, _, _, _) => EventType::EscrowDisputed,
+                EscrowEvent::Resolved(_, _, _, _, _) => EventType::EscrowResolved,
+                EscrowEvent::Refunded(_, _, _, _, _, _) => EventType::EscrowRefunded,
             },
             EventPayload::Oracle(oracle) => match oracle {
-                OracleEvent::Requested { .. } => EventType::OracleRequested,
-                OracleEvent::Responded { .. } => EventType::OracleResponded,
-                OracleEvent::FallbackUsed { .. } => EventType::OracleFallbackUsed,
+                OracleEvent::Requested(_, _, _, _, _, _) => EventType::OracleRequested,
+                OracleEvent::Responded(_, _, _, _, _, _) => EventType::OracleResponded,
+                OracleEvent::FallbackUsed(_, _, _, _, _) => EventType::OracleFallbackUsed,
             },
             EventPayload::Template(template) => match template {
-                TemplateEvent::Registered { .. } => EventType::TemplateRegistered,
-                TemplateEvent::VersionPublished { .. } => EventType::TemplateVersionPublished,
-                TemplateEvent::Purchased { .. } => EventType::TemplatePurchased,
+                TemplateEvent::Registered(_, _, _, _, _) => EventType::TemplateRegistered,
+                TemplateEvent::VersionPublished(_, _, _, _, _) => EventType::TemplateVersionPublished,
+                TemplateEvent::Purchased(_, _, _, _, _) => EventType::TemplatePurchased,
             },
             EventPayload::Threshold(threshold) => match threshold {
-                ThresholdEvent::SignerSetUpdated { .. } => EventType::SignerSetUpdated,
-                ThresholdEvent::Signed { .. } => EventType::ThresholdSigned,
+                ThresholdEvent::SignerSetUpdated(_, _, _, _) => EventType::SignerSetUpdated,
+                ThresholdEvent::Signed(_, _, _, _, _) => EventType::ThresholdSigned,
             },
             EventPayload::DidResolver(resolver) => match resolver {
-                DidResolverEvent::MethodRegistered { .. } => EventType::DidMethodRegistered,
-                DidResolverEvent::Resolved { .. } => EventType::DidResolved,
+                DidResolverEvent::MethodRegistered(_, _, _, _) => EventType::DidMethodRegistered,
+                DidResolverEvent::Resolved(_, _, _, _) => EventType::DidResolved,
             },
             EventPayload::DidResolution(resolver) => match resolver {
-                DidResolutionEvent::Resolved { .. } => EventType::DidResolved,
-                DidResolutionEvent::ResolutionCached { .. } => EventType::DidResolutionCached,
-                DidResolutionEvent::PluginRegistered { .. } => EventType::DidResolverPluginRegistered,
+                DidResolutionEvent::Resolved(_, _, _, _, _) => EventType::DidResolved,
+                DidResolutionEvent::ResolutionCached(_, _, _, _, _) => EventType::DidResolutionCached,
+                DidResolutionEvent::PluginRegistered(_, _, _, _) => EventType::DidResolverPluginRegistered,
             },
             EventPayload::Revocation(revocation) => match revocation {
-                RevocationEvent::RevokedBatch { .. } => EventType::CredentialRevokedBatch,
-                RevocationEvent::Reversed { .. } => EventType::RevocationReversed,
-                RevocationEvent::ProofGenerated { .. } => EventType::RevocationProofGenerated,
+                RevocationEvent::RevokedBatch(_, _, _, _, _) => EventType::CredentialRevokedBatch,
+                RevocationEvent::Reversed(_, _, _, _) => EventType::RevocationReversed,
+                RevocationEvent::ProofGenerated(_, _, _, _) => EventType::RevocationProofGenerated,
             },
             EventPayload::Staking(staking) => match staking {
-                StakingEvent::Deposited { .. } => EventType::StakeDeposited,
-                StakingEvent::Withdrawn { .. } => EventType::StakeWithdrawn,
-                StakingEvent::Slashed { .. } => EventType::StakeSlashed,
-                StakingEvent::RewardsDistributed { .. } => EventType::RewardsDistributed,
-                StakingEvent::DelegationCreated { .. } => EventType::DelegationCreated,
+                StakingEvent::Deposited(_, _, _, _) => EventType::StakeDeposited,
+                StakingEvent::Withdrawn(_, _, _, _) => EventType::StakeWithdrawn,
+                StakingEvent::Slashed(_, _, _, _, _) => EventType::StakeSlashed,
+                StakingEvent::RewardsDistributed(_, _, _, _) => EventType::RewardsDistributed,
+                StakingEvent::DelegationCreated(_, _, _, _, _) => EventType::DelegationCreated,
             },
             EventPayload::Presentation(presentation) => match presentation {
-                PresentationEvent::Created { .. } => EventType::PresentationCreated,
-                PresentationEvent::Verified { .. } => EventType::PresentationVerified,
-                PresentationEvent::TemplateRegistered { .. } => {
+                PresentationEvent::Created(_, _, _, _, _) => EventType::PresentationCreated,
+                PresentationEvent::Verified(_, _, _, _) => EventType::PresentationVerified,
+                PresentationEvent::TemplateRegistered(_, _, _, _) => {
                     EventType::PresentationTemplateRegistered
                 }
             },
