@@ -53,6 +53,16 @@ pub trait IdentityRegistryInterface {
         metadata_hash: BytesN<32>,
     ) -> Result<(), ContractError>;
 
+    /// Point the DID owned by `owner` at new off-chain metadata (#1566).
+    ///
+    /// Passing the current CID is a no-op.
+    fn update_identity_metadata(
+        env: Env,
+        owner: Address,
+        did: String,
+        new_cid: String,
+    ) -> Result<(), ContractError>;
+
     /// Resolve a DID string to its full DID document.
     ///
     /// Returns `Err(ContractError::DidNotFound)` (rather than panicking) when
@@ -220,6 +230,15 @@ impl IdentityRegistryInterface for IdentityRegistry {
         metadata_hash: BytesN<32>,
     ) -> Result<(), ContractError> {
         Self::update_identity(env, owner, did, metadata_hash)
+    }
+
+    fn update_identity_metadata(
+        env: Env,
+        owner: Address,
+        did: String,
+        new_cid: String,
+    ) -> Result<(), ContractError> {
+        Self::update_identity_metadata(env, owner, did, new_cid)
     }
 
     fn resolve_identity(env: Env, did: String) -> Result<DidDocument, ContractError> {

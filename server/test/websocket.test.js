@@ -699,6 +699,33 @@ test('identity state events decode tuple payloads and reach only the matching DI
   }, { soroban });
 });
 
+test('metadata updates expose the previous and new CID to the matching DID room (#1566)', async () => {
+  const did = `did:stellar:${ACCOUNT_A}`;
+  const encode = (...cids) => nativeToScVal([1, ACCOUNT_A, did, ...cids, 105n]).toXDR('base64');
+  const soroban = {
+    getEvents: async () => [
+      { id: 'meta-first', topic: ['IDENTITY', 'meta_upd'], value: encode(null, 'cid-1', 2), ledger: 40 },
+      { id: 'meta-second', topic: ['IDENTITY', 'meta_upd'], value: encode('cid-1', 'cid-2', 3), ledger: 41 },
+    ],
+  };
+
+  await withHub(async ({ connect, hub }) => {
+    const didListener = await connect(`?token=${API_KEY}&did=${ACCOUNT_A}`);
+    assert.equal(await hub.pollOnce(), 2);
+    for (const [previousCid, cid, version] of [[null, 'cid-1', 2], ['cid-1', 'cid-2', 3]]) {
+      assert.equal((await didListener.next()).type, 'contract.event');
+      const typed = await didListener.next();
+      assert.equal(typed.type, 'identity.updated');
+      assert.equal(typed.subject, did);
+      const { version: actualVersion, timestamp, ...rest } = typed.payload;
+      assert.deepEqual(rest, { controller: ACCOUNT_A, did, previousCid, cid });
+      assert.equal(Number(actualVersion), version);
+      assert.equal(Number(timestamp), 105);
+    }
+    didListener.close();
+  }, { soroban });
+});
+
 test('versioned identity contract tuples expose the controller as the subject', async () => {
   const soroban = {
     getEvents: async () => [
